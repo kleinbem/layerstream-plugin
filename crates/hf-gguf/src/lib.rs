@@ -1038,7 +1038,7 @@ fn download_with_resume(
     let resp_etag = extract_etag(resp.headers());
     let expected_sha256 =
         extract_expected_sha256(resp.headers(), hub_redirected, hub_sha256.as_deref())
-            .or(saved_meta.sha256.clone());
+            .or(saved_meta.sha256);
 
     // If the server returned 206 with a different ETag (ignoring If-Range), restart from byte 0!
     let mut resuming = status == 206 && existing_len > 0;

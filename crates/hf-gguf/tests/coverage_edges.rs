@@ -1,4 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::undocumented_unsafe_blocks)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::undocumented_unsafe_blocks,
+    reason = "integration tests panic on failure and serialize env var mutation"
+)]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -31,10 +35,8 @@ impl HfEnvGuard {
 
 impl Drop for HfEnvGuard {
     fn drop(&mut self) {
-        unsafe {
-            std::env::remove_var("HF_ENDPOINT");
-            std::env::remove_var("HF_TOKEN");
-        }
+        unsafe { std::env::remove_var("HF_ENDPOINT") };
+        unsafe { std::env::remove_var("HF_TOKEN") };
     }
 }
 

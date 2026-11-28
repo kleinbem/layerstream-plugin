@@ -72,7 +72,7 @@ fn resumable_range_download_etag_sha256_and_offline_cache_hit() {
     let pv1 = payload_v1.clone();
     let pv2 = payload_v2.clone();
     let ev1 = etag_v1.clone();
-    let ev2 = etag_v2.clone();
+    let ev2 = etag_v2;
 
     // Request sequence:
     // 1: Range + matching If-Range(v1) -> 206 Partial Content of v1
@@ -210,6 +210,10 @@ fn resumable_range_download_etag_sha256_and_offline_cache_hit() {
 }
 
 #[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "serialized test env var batch"
+)]
 fn stalls_time_out_cleanly() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     use std::net::TcpListener;
@@ -392,8 +396,8 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
     let body_sha = to_hex_lower(&Sha256::digest(&body));
     let req_count = Arc::new(AtomicUsize::new(0));
     let body_srv = body.clone();
-    let sha_srv = body_sha.clone();
-    let cnt_srv = req_count.clone();
+    let sha_srv = body_sha;
+    let cnt_srv = req_count;
 
     let server = std::thread::spawn(move || {
         for stream_res in listener.incoming() {
@@ -559,6 +563,10 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
 }
 
 #[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "serialized test env var batch"
+)]
 fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

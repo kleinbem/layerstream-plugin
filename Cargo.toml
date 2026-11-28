@@ -21,6 +21,13 @@ license = "Apache-2.0"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+wildcard_imports = "warn"
+redundant_clone = "warn"
+string_add = "warn"
+struct_excessive_bools = "warn"
 dbg_macro = "warn"
 todo = "warn"
 

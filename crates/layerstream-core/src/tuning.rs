@@ -458,7 +458,7 @@ mod tests {
         );
 
         // Mismatched schema version returns Ok(None)
-        let mut stale = tuned.clone();
+        let mut stale = tuned;
         stale.schema_version = 999;
         stale.fingerprint = "stale-schema".to_string();
         stale.save(&dir).expect("save stale");
@@ -485,10 +485,9 @@ mod tests {
             PathBuf::from("/tmp/ls-xdg-test/layerstream/tuning")
         );
         // SAFETY: unit tests in coverage run with `--test-threads 1`.
-        unsafe {
-            std::env::remove_var("XDG_CONFIG_HOME");
-            std::env::set_var("HOME", "/tmp/ls-home-test");
-        }
+        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+        // SAFETY: unit tests in coverage run with `--test-threads 1`.
+        unsafe { std::env::set_var("HOME", "/tmp/ls-home-test") };
         assert_eq!(
             default_tuning_dir(),
             PathBuf::from("/tmp/ls-home-test/.config/layerstream/tuning")
@@ -498,14 +497,13 @@ mod tests {
             std::env::remove_var("HOME");
         }
         assert!(default_tuning_dir().ends_with(Path::new("layerstream").join("tuning")));
-        // SAFETY: restore original environment variables.
-        unsafe {
-            if let Some(v) = prev_xdg {
-                std::env::set_var("XDG_CONFIG_HOME", v);
-            }
-            if let Some(v) = prev_home {
-                std::env::set_var("HOME", v);
-            }
+        if let Some(v) = prev_xdg {
+            // SAFETY: restore original environment variables.
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
+        }
+        if let Some(v) = prev_home {
+            // SAFETY: restore original environment variables.
+            unsafe { std::env::set_var("HOME", v) };
         }
     }
 }

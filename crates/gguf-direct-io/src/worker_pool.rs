@@ -88,6 +88,9 @@ impl ScopedWorkerPool {
                 });
             if let Ok(handle) = h {
                 handles.push(handle);
+            } else {
+                // Keep worker_id contiguous in 1..=handles.len() so active_bg matches spawned workers.
+                break;
             }
         }
         Self {

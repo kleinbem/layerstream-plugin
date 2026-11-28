@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    Arc, BufRead, BufReader, Child, ChildStdin, Command, Context, DownloadProgress, Duration,
+    EngineStatsSnapshot, GenerateSummary, HashMap, IncomingChatMessage, Instant, JoinHandle, Mutex,
+    ParsedAssistantOutput, ProgressCallback, Result, Stdio, TcpListener, TcpStream, Value,
+    WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStreamEvent, Write, anyhow, bail,
+    generate_auth_token, json, mpsc, send_json_line, thread,
+};
 
 pub(super) struct WorkerState {
     pub(super) child: Option<Child>,

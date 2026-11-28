@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Arc, BTreeMap, DEFAULT_HF_ENDPOINT, Deserialize, DownloadProgress, Duration, HF_PREFIX,
+    HfError, HfSpec, PathBuf, ProgressCallback, Result, Serialize, default_cache_dir,
+    ensure_hf_downloaded_with_progress, fmt, fs, load_hf_token, url_origin,
+};
 
 /// Parses a Hugging Face repository reference (`org/repo`, `org/repo@rev`,
 /// `hf://org/repo[@rev]`, or `https://huggingface.co/org/repo`) into `(repo_id, revision)`.

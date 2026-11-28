@@ -1,4 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::undocumented_unsafe_blocks)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::undocumented_unsafe_blocks,
+    reason = "C ABI integration tests panic on failure"
+)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Write;
@@ -277,12 +281,10 @@ fn standalone_c_abi_helpers_and_null_guards() {
     assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
     // NULL-safe frees and cancel
-    unsafe {
-        layerstream_string_free(ptr::null_mut());
-        layerstream_cancel_token_cancel(ptr::null());
-        layerstream_cancel_token_free(ptr::null_mut());
-        layerstream_engine_free(ptr::null_mut());
-    }
+    unsafe { layerstream_string_free(ptr::null_mut()) };
+    unsafe { layerstream_cancel_token_cancel(ptr::null()) };
+    unsafe { layerstream_cancel_token_free(ptr::null_mut()) };
+    unsafe { layerstream_engine_free(ptr::null_mut()) };
 
     // GPU probe (CPU-only returns valid JSON)
     let gpu_json: JsonValue =

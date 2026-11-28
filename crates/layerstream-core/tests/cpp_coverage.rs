@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::undocumented_unsafe_blocks)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "C++ FFI integration tests panic on failure"
+)]
 
 //! Comprehensive C++ FFI, sampler, grammar, chat-template, KV-state, profiling,
 //! cancellation, and error-path tests targeting `crates/layerstream-core/cpp/`.

@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests panic on assertion failure"
+)]
 
 //! End-to-end Rust coverage tests for `layerstream_core::speculator` and `layerstream_core::sdk`.
 
@@ -444,7 +447,7 @@ fn sdk_pull_model_recommend_repo_and_worker_spawn_edges() {
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
-    let payload = gguf_bytes.clone();
+    let payload = gguf_bytes;
     let srv = std::thread::spawn(move || {
         // Serve up to 16 requests then exit.
         for _ in 0..16 {
@@ -625,12 +628,12 @@ fn sdk_pull_model_recommend_repo_and_worker_spawn_edges() {
 
     // Restore HF_ENDPOINT
     // SAFETY: test runs with `--test-threads 1`.
-    unsafe {
-        if let Some(v) = prev_ep {
-            std::env::set_var("HF_ENDPOINT", v);
-        } else {
-            std::env::remove_var("HF_ENDPOINT");
-        }
+    if let Some(v) = prev_ep {
+        // SAFETY: serialized test env var restore.
+        unsafe { std::env::set_var("HF_ENDPOINT", v) };
+    } else {
+        // SAFETY: serialized test env var restore.
+        unsafe { std::env::remove_var("HF_ENDPOINT") };
     }
     drop(srv);
 }
@@ -658,7 +661,7 @@ fn worker_ipc_subprocess_spawn_handshake_generate_and_unload() {
         "LAYERSTREAM_TEST_WORKER_PORT=$3 exec \"$1\" --exact worker_ipc_subprocess_child_entry --nocapture"
             .to_string(),
         "_".to_string(),
-        exe_str.clone(),
+        exe_str,
     ];
 
     // 1. Happy path: spawn real subprocess, perform token handshake, open model, generate, unload.

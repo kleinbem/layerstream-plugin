@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests panic on assertion failure"
+)]
 
 use std::io::Write;
 use std::path::PathBuf;

@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests panic on assertion failure"
+)]
 
 //! Comprehensive HTTP server, ModelRegistry, AppState, and `serve_with_state_until`
 //! coverage tests using a tiny deterministic synthetic GGUF (0 external files).
@@ -308,12 +311,8 @@ fn model_registry_from_sources_shards_aliases_and_draft_validation() {
 
     // Incompatible draft fails closed at startup.
     assert!(
-        ModelRegistry::from_sources(
-            &[format!("m={}", shard1.display())],
-            None,
-            Some(incompat.clone()),
-        )
-        .is_err()
+        ModelRegistry::from_sources(&[format!("m={}", shard1.display())], None, Some(incompat),)
+            .is_err()
     );
 
     // Explicit alias + bare path + directory discovery (skips shard2, corrupt, duplicate ID).

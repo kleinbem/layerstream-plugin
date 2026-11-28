@@ -260,7 +260,6 @@ impl UringReader {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -268,8 +267,10 @@ mod tests {
 
     #[test]
     fn uring_respects_disable_env_and_handles_batch_and_errors() {
+        // SAFETY: Test-only env var toggle; no other tests in this crate read `LAYERSTREAM_IO_URING`.
         unsafe { std::env::set_var("LAYERSTREAM_IO_URING", "0") };
         assert!(UringReader::try_new().is_none());
+        // SAFETY: Restores env state after the disable check above.
         unsafe { std::env::remove_var("LAYERSTREAM_IO_URING") };
 
         let Some(mut reader) = UringReader::try_new() else {

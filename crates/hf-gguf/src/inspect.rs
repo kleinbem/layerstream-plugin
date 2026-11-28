@@ -725,10 +725,9 @@ mod tests {
         let prev_ep = std::env::var_os("HF_ENDPOINT");
         let prev_tok = std::env::var_os("HF_TOKEN");
         // SAFETY: serialized via ENV_LOCK around a single synchronous request.
-        unsafe {
-            std::env::set_var("HF_ENDPOINT", format!("http://{hub_addr}"));
-            std::env::set_var("HF_TOKEN", "hf_secret_test_token");
-        }
+        unsafe { std::env::set_var("HF_ENDPOINT", format!("http://{hub_addr}")) };
+        // SAFETY: serialized via ENV_LOCK around a single synchronous request.
+        unsafe { std::env::set_var("HF_TOKEN", "hf_secret_test_token") };
         let spec = HfSpec::parse("hf://org/repo:model.gguf").unwrap();
         let meta = inspect_remote_gguf(&spec).expect("redirected inspect");
         match prev_ep {

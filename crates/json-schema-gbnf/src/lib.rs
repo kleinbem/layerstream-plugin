@@ -1624,7 +1624,13 @@ impl<'a> SchemaCompiler<'a> {
 }
 
 mod gbnf;
-use gbnf::*;
+use gbnf::{
+    build_homogeneous_array_expr, collect_zero_input_targets, expr_is_nullable,
+    extract_explicit_types, extract_literals_if_present, extract_pure_literals,
+    extract_required_list, gbnf_json_char_excluding, gbnf_json_char_matching,
+    gbnf_json_value_literal, gbnf_string_token, intersect_type_sets, is_plain_single_type, max_opt,
+    min_opt, schemas_provably_disjoint,
+};
 
 #[cfg(test)]
 mod tests;
