@@ -54,6 +54,10 @@ struct WorkerModelSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "worker launch spec mirrors EngineConfig flags"
+)]
 struct WorkerSpec {
     models: Vec<WorkerModelSpec>,
     n_ctx: u32,

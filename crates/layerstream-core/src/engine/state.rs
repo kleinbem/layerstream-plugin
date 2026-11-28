@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    CStr, CString, Context, Path, Result, StreamEngine, bail, c_char, ls_engine_kv_trim,
+    ls_engine_load_state, ls_engine_save_state,
+};
 
 impl StreamEngine {
     /// Saves the engine's current KV cache memory and committed token sequence to `path` on disk

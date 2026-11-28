@@ -19,6 +19,10 @@ pub const MIN_STREAMING_STORAGE_MIB_S: f64 = 150.0;
 pub const OVERSIZE_GUARD_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public session options struct mirrors CLI/FFI flags"
+)]
 pub struct OpenSessionOptions {
     pub draft_model: Option<String>,
     pub quant: Option<String>,
@@ -54,6 +58,10 @@ pub struct LoadedSession {
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public stats snapshot struct mirrors engine telemetry booleans"
+)]
 pub struct EngineStatsSnapshot {
     pub loaded: bool,
     pub isolated_worker: bool,

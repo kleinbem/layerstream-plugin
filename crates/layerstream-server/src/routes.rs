@@ -45,6 +45,10 @@ fn next_random_seed() -> u32 {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public server config struct mirrors CLI flags"
+)]
 pub struct ServerConfig {
     pub registry: ModelRegistry,
     pub n_ctx: u32,

@@ -81,6 +81,10 @@ fn groups_shards_skips_mmproj_and_ranks_quants() {
 }
 
 #[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "serialized test env var batch"
+)]
 fn xet_redirect_uses_hub_x_linked_etag_not_cdn_xet_etag() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     use std::io::{BufRead, BufReader};
@@ -124,7 +128,7 @@ fn xet_redirect_uses_hub_x_linked_etag_not_cdn_xet_etag() {
 
     let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let hub_addr = hub_listener.local_addr().unwrap();
-    let hub_sha = real_sha256.clone();
+    let hub_sha = real_sha256;
     let hub_thread = std::thread::spawn(move || {
         let (mut sock, _) = hub_listener.accept().unwrap();
         let mut reader = BufReader::new(sock.try_clone().unwrap());
@@ -211,7 +215,7 @@ fn resolve_pretrained_gguf_repo_and_base_repo_sibling() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let srv_payload = payload.clone();
-    let srv_sha = sha.clone();
+    let srv_sha = sha;
     let server = std::thread::spawn(move || {
         // Handle 5 HTTP requests across the test cases.
         for stream in listener.incoming().take(5) {
@@ -329,7 +333,7 @@ fn auto_draft_family_mapping_and_progress_callbacks() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let srv_payload = payload.clone();
-    let srv_sha = sha.clone();
+    let srv_sha = sha;
     let server = std::thread::spawn(move || {
         for stream in listener.incoming().take(2) {
             let Ok(mut sock) = stream else { break };
@@ -617,7 +621,7 @@ fn covers_resolve_url_form_auto_draft_fallbacks_and_link_edge_cases() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let bad_srv = bad_draft_bytes.clone();
+    let bad_srv = bad_draft_bytes;
     let server = std::thread::spawn(move || {
         for stream_res in listener.incoming() {
             let Ok(mut stream) = stream_res else { break };
@@ -867,7 +871,7 @@ fn resolve_auto_draft_model_with_probe_covers_guards_matching_and_incompatibilit
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let draft_srv = draft_ok_bytes.clone();
+    let draft_srv = draft_ok_bytes;
     let server = std::thread::spawn(move || {
         for stream_res in listener.incoming() {
             let Ok(mut stream) = stream_res else { break };
@@ -948,7 +952,7 @@ fn resolve_auto_draft_model_with_probe_covers_guards_matching_and_incompatibilit
     // 3. Explicit `hf://` URI with revision override + `-GGUF` repo with no files -> NotFound.
     let mut uri_opts = PretrainedResolveOptions {
         revision: Some("v1".into()),
-        cache_dir: Some(cache.clone()),
+        cache_dir: Some(cache),
         use_gpu: true,
         ..Default::default()
     };
@@ -1063,6 +1067,10 @@ fn parse_collection_slug_accepts_forms_and_rejects_bad_inputs() {
 }
 
 #[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "serialized test env var batch"
+)]
 fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;

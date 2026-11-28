@@ -12,6 +12,7 @@ const MIN_STREAMING_STORAGE_MIB_S: f64 = 150.0;
 const OVERSIZE_GUARD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 #[derive(Debug, Clone, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "clap CLI flags struct")]
 pub struct EngineArgs {
     /// GGUF model path or `hf://org/repo:file.gguf` (optionally prefixed with `alias=`). Repeatable.
     #[arg(long = "model", value_name = "SPEC")]
@@ -451,7 +452,6 @@ mod tests {
         args.vram_budget_mb = "2048".to_string();
         args.no_gpu = false;
         let (cfg, deferred) = args
-            .clone()
             .into_server_config_with_deferred(false, Some(45))
             .expect("valid numeric vram budget");
         assert!(deferred.is_none());

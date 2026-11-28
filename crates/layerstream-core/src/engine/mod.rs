@@ -78,6 +78,10 @@ impl std::str::FromStr for KvCacheType {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public config struct mirrors CLI/FFI flags"
+)]
 pub struct EngineConfig {
     pub model_path: PathBuf,
     pub n_ctx: u32,

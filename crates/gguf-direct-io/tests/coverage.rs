@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests panic on assertion failure"
+)]
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -169,6 +172,10 @@ fn storage_probes_handle_tiny_missing_and_empty_directories() {
 }
 
 #[test]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "serialized test env var batch"
+)]
 fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
     let dir = tempfile::tempdir().unwrap();
     let shard_path = dir.path().join("big_layer.gguf");

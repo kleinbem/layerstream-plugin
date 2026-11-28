@@ -739,7 +739,7 @@ mod tests {
             Some(probe.clone()),
             None,
             "auto",
-            Some(tune_dir.clone()),
+            Some(tune_dir),
             false,
             true,
             false,
