@@ -123,14 +123,25 @@ enum Command {
 }
 
 fn validate_cli(cli: &Cli) -> Result<()> {
+    let args = &cli.plugin_args;
     if cli.command.is_some()
-        && (!cli.plugin_args.models.is_empty()
-            || cli.plugin_args.in_process
-            || cli.plugin_args.no_gpu
-            || cli.plugin_args.allow_slow
-            || cli.plugin_args.low_vram
-            || cli.plugin_args.idle_timeout_secs.is_some()
-            || cli.plugin_args.threads.is_some())
+        && (!args.models.is_empty()
+            || args.models_dir.is_some()
+            || args.draft_model.is_some()
+            || args.cache_dir.is_some()
+            || args.ctx_size != 4096
+            || args.vram_budget_mb != "auto"
+            || args.kv_cache_type != "q8_0"
+            || args.in_process
+            || args.no_gpu
+            || args.allow_slow
+            || args.low_vram
+            || args.profile != "auto"
+            || args.expert_cache_mb.is_some()
+            || args.batch_size.is_some()
+            || args.idle_timeout_secs.is_some()
+            || args.threads.is_some()
+            || args.max_draft_tokens != 8)
     {
         anyhow::bail!(
             "engine flags (such as --model, --in-process, --idle-timeout-secs) must be placed after the subcommand (for example: 'layerstream-plugin serve --model ...')"
