@@ -131,7 +131,13 @@ pub async fn run_worker_process() -> Result<()> {
 
     let mut registry = ModelRegistry::default();
     for m in &spec.models {
-        registry.register_file(&m.path, Some(m.id.clone()), m.draft_path.clone())?;
+        if let Err(err) = registry.register_file(&m.path, Some(m.id.clone()), m.draft_path.clone())
+        {
+            tracing::warn!(model_id = %m.id, path = %m.path.display(), "skipping unavailable model in worker: {err:#}");
+        }
+    }
+    if !spec.models.is_empty() && registry.list().is_empty() {
+        bail!("all configured models failed to register in worker");
     }
 
     let cfg = ServerConfig {
@@ -1009,7 +1015,13 @@ async fn coord_proxy_inference(
                                 }
                             }
                             Some(Err(err)) => {
-                                let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = state_bg.wait_shutdown() => {
+                                        shutdown_hit = true;
+                                    }
+                                    _ = tx.send(Err(std::io::Error::other(err.to_string()))) => {}
+                                }
                                 break;
                             }
                             None => break,

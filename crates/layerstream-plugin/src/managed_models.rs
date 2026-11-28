@@ -339,7 +339,10 @@ pub async fn prepare_managed_models(
     allow_slow: bool,
     on_status: impl Fn(String),
 ) -> Result<ModelRegistry> {
-    let default_draft_path = match default_draft_spec {
+    let needs_default_draft = plans
+        .iter()
+        .any(|p| matches!(p.draft_source, ManagedDraftSource::DefaultCli));
+    let default_draft_path = match default_draft_spec.filter(|_| needs_default_draft) {
         Some(spec) => {
             let cache = cache_root.clone();
             Some(

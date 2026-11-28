@@ -733,13 +733,17 @@ async fn chat_completions(
         },
         None => None,
     };
+    let (expects_json, grammar) = match compiled_rf {
+        Some(c) => (c.expects_json, c.grammar),
+        None => (false, None),
+    };
     let opts = GenerateOptions {
         max_tokens,
         sample,
         stop: req.stop.map(StopSpec::into_vec).unwrap_or_default(),
         enable_ngram_speculation: state.config.enable_ngram_speculation,
         max_draft_tokens: state.config.max_draft_tokens,
-        grammar: compiled_rf.and_then(|c| c.grammar),
+        grammar,
     };
 
     let req_id = format!("chatcmpl-ls-{}", unix_now_nanos());
@@ -831,7 +835,15 @@ async fn chat_completions(
                         if cancel_worker.load(Ordering::Relaxed) {
                             return false;
                         }
-                        if allow_tool_calls {
+                        if expects_json {
+                            emit_stream_deltas(
+                                vec![StreamDelta::Content(piece.to_string())],
+                                &req_id_bg,
+                                created,
+                                &model_bg,
+                                &tx_stream,
+                            )
+                        } else if allow_tool_calls {
                             let deltas = tag_parser.push(piece);
                             emit_stream_deltas(deltas, &req_id_bg, created, &model_bg, &tx_stream)
                         } else {
@@ -850,19 +862,24 @@ async fn chat_completions(
                         if summary.finish_reason == "cancelled" {
                             false
                         } else {
-                            let flushed: Vec<_> = if allow_tool_calls {
-                                tag_parser.flush()
-                            } else {
-                                tag_parser
-                                    .flush()
-                                    .into_iter()
-                                    .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
-                                    .collect()
-                            };
-                            let _ = emit_stream_deltas(
-                                flushed, &req_id_bg, created, &model_bg, &tx_stream,
-                            );
-                            let finish_reason = if allow_tool_calls && tag_parser.has_tool_calls() {
+                            if !expects_json {
+                                let flushed: Vec<_> = if allow_tool_calls {
+                                    tag_parser.flush()
+                                } else {
+                                    tag_parser
+                                        .flush()
+                                        .into_iter()
+                                        .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
+                                        .collect()
+                                };
+                                let _ = emit_stream_deltas(
+                                    flushed, &req_id_bg, created, &model_bg, &tx_stream,
+                                );
+                            }
+                            let finish_reason = if !expects_json
+                                && allow_tool_calls
+                                && tag_parser.has_tool_calls()
+                            {
                                 "tool_calls".to_string()
                             } else {
                                 summary.finish_reason
@@ -961,7 +978,15 @@ async fn chat_completions(
             if summary.finish_reason == "cancelled" {
                 return api_error(StatusCode::SERVICE_UNAVAILABLE, "request cancelled");
             }
-            let parsed = parse_assistant_output(&raw_output);
+            let parsed = if expects_json {
+                layerstream_core::ParsedAssistantOutput {
+                    content: raw_output,
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                }
+            } else {
+                parse_assistant_output(&raw_output)
+            };
             let tool_calls = if allow_tool_calls {
                 parsed.tool_calls
             } else {
