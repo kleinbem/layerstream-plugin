@@ -1363,4 +1363,57 @@ mod tests {
         let err = bad_msg.to_chat_message().unwrap_err();
         assert!(err.contains("image_url"), "unexpected error: {err}");
     }
+
+    #[test]
+    fn app_state_shutdown_cancels_active_and_late_requests_and_reaper_skips_zero_timeout() {
+        let cfg = ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 2048,
+            n_batch: 256,
+            n_threads: 1,
+            resident_layers: None,
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::F16,
+            use_gpu: false,
+            prefer_direct_io: false,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: false,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        };
+        let state = AppState::new(cfg);
+
+        assert!(state.spawn_reaper().is_none());
+        assert_eq!(state.model_count(), 0);
+        assert!(state.registry_snapshot().is_empty());
+
+        let active_flag = Arc::new(AtomicBool::new(false));
+        let _guard = state.register_active_cancel(active_flag.clone());
+        assert!(!active_flag.load(Ordering::SeqCst));
+
+        state.request_shutdown();
+        assert!(active_flag.load(Ordering::SeqCst));
+
+        // Registering a cancel flag after shutdown immediately marks it cancelled.
+        let late_flag = Arc::new(AtomicBool::new(false));
+        let _late_guard = state.register_active_cancel(late_flag.clone());
+        assert!(late_flag.load(Ordering::SeqCst));
+
+        // Loading status / error transitions and resolve_model error paths.
+        state.set_loading_status(Some("downloading".to_string()));
+        assert!(resolve_model(&state, None).is_err());
+        state.set_loading_failed("network error".to_string());
+        assert!(state.loading_status().is_none());
+        assert!(resolve_model(&state, None).is_err());
+        state.set_loading_error(None);
+        assert!(resolve_model(&state, Some("missing")).is_err());
+        assert!(resolve_model(&state, None).is_err());
+    }
 }

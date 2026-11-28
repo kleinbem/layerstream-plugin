@@ -470,6 +470,15 @@ mod tests {
         bad_kv.kv_cache_type = "fp99".to_string();
         assert!(bad_kv.into_server_config().is_err());
 
+        // Uncached hf:// draft model with no uncached target models still triggers has_uncached_hf()
+        let mut draft_only_hf = base_args();
+        draft_only_hf.models.clear();
+        draft_only_hf.draft_model = Some("hf://org/nonexistent-repo:draft.gguf".to_string());
+        assert!(!draft_only_hf.has_model_sources());
+        assert!(draft_only_hf.has_uncached_hf());
+        draft_only_hf.draft_model = None;
+        assert!(!draft_only_hf.has_uncached_hf());
+
         // Uncached hf:// model + draft triggers deferred pull plan
         let mut hf_args = base_args();
         hf_args.models = vec!["hf://org/nonexistent-repo:model.gguf".to_string()];
