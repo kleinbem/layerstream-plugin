@@ -278,9 +278,9 @@ pub fn expand_gguf_shard_filename(filename: &str) -> Vec<String> {
 }
 
 // Host-managed `[[models]]` (`provider = "layerstream"`) use `model_assets.v1` and share
-// mesh-llm's Hugging Face cache directly. Standalone CLI / `--model hf://...` args fall back
-// to `LAYERSTREAM_CACHE_DIR` / XDG cache (tracking: Mesh-LLM/mesh-llm#3192,
-// upstream: Mesh-LLM/mesh-llm#3215).
+// mesh-llm's Hugging Face cache directly; spawned plugins also inherit `HF_HUB_CACHE` /
+// `HF_XET_CACHE` from `mesh-llm` (read by `hf_hub_cache_roots`). Standalone CLI downloads
+// fall back to `LAYERSTREAM_CACHE_DIR` / XDG cache.
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LAYERSTREAM_CACHE_DIR")
         && !dir.trim().is_empty()
