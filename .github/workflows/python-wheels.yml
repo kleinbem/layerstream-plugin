@@ -3,6 +3,7 @@ name: Python Wheels
 on:
   pull_request:
     paths:
+      - "benchmarks/**"
       - "bindings/python/**"
       - "bindings/python-cuda13/**"
       - "crates/layerstream-core/**"
@@ -13,6 +14,7 @@ on:
     branches:
       - main
     paths:
+      - "benchmarks/**"
       - "bindings/python/**"
       - "bindings/python-cuda13/**"
       - "crates/layerstream-core/**"
@@ -69,6 +71,7 @@ jobs:
           ruff check python tests ../python-cuda13/python ../python-cuda13/scripts ../../benchmarks
           ruff format --check python tests ../python-cuda13/python ../python-cuda13/scripts ../../benchmarks
           pyright python/layerstream tests
+          pytest -q ../../benchmarks/tests/test_hf_tools.py
           pip-audit --strict
 
       - name: Smoke-test layerstream-cuda13 companion wheel packaging & metadata
