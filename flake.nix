@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/0bb2eedc20e4739f29e8045034f2828ad7054f8f";
     llama-cpp-src = {
-      url = "github:ggml-org/llama.cpp/918fe468dbaae80bcdaf975c1b368023f2578ead";
+      url = "github:ggml-org/llama.cpp/db1165480c214ae0634bb6ad8a6ddc3783f6022b";
       flake = false;
     };
   };
