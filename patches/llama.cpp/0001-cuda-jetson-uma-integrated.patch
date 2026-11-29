@@ -17,6 +17,6 @@ diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
          total_vram += device_vram;
 -        info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
 +        info.devices[id].integrated = prop.integrated;
+         info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
          info.devices[id].nsm        = prop.multiProcessorCount;
          info.devices[id].smpb       = prop.sharedMemPerBlock;
-         info.devices[id].warp_size  = prop.warpSize;

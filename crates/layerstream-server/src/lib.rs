@@ -79,3 +79,44 @@ pub async fn serve_with_state_and_token(
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abort_on_drop_and_graceful_shutdown_work() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let guard = AbortOnDrop(Some(handle));
+        drop(guard);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 256,
+            n_batch: 64,
+            n_threads: 1,
+            io_threads: Some(1),
+            resident_layers: Some(0),
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            use_gpu: false,
+            prefer_direct_io: false,
+            kv_cache_type: layerstream_core::KvCacheType::F16,
+            moe_active_streaming: true,
+            expert_cache_bytes: Some(0),
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            idle_timeout: std::time::Duration::from_secs(0),
+            enable_ngram_speculation: false,
+            max_draft_tokens: 4,
+            max_queued_requests: 8,
+        });
+        serve_with_state_until(listener, state, None, async {})
+            .await
+            .unwrap();
+    }
+}
