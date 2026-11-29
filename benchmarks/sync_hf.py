@@ -55,20 +55,28 @@ def main() -> None:
         default="kleinbem/layerstream-benchmarks",
     )
     ap.add_argument("--skip-space", action="store_true")
+    ap.add_argument(
+        "--allow-dirty-swap",
+        action="store_true",
+        help="Allow exporting/publishing records flagged with dirty swap (> 64 MiB)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--message", default="Sync updated LayerStream multi-hardware benchmarks")
     args = ap.parse_args()
 
     export_script = repo_root / "benchmarks/export_hf_dataset.py"
+    export_cmd = [
+        sys.executable,
+        str(export_script),
+        "--results-dir",
+        str(args.results_dir),
+        "--out-dir",
+        str(args.dataset_dir),
+    ]
+    if not args.allow_dirty_swap:
+        export_cmd.append("--strict-clean-host")
     subprocess.run(  # noqa: S603 — explicit argv list invoking repo-local export script
-        [
-            sys.executable,
-            str(export_script),
-            "--results-dir",
-            str(args.results_dir),
-            "--out-dir",
-            str(args.dataset_dir),
-        ],
+        export_cmd,
         check=True,
     )
 

@@ -93,6 +93,58 @@ def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path
             assert row.get("engine_version") != "0.1.0"
 
 
+def test_export_hf_dataset_strict_clean_host_rejects_dirty_swap(tmp_path: Path) -> None:
+    round_dir = tmp_path / "results/round99_test"
+    round_dir.mkdir(parents=True)
+    dirty_rec = [
+        {
+            "engine": "layerstream-plugin",
+            "model": "OLMoE-1B-7B-0125-Instruct-Q2_K.gguf",
+            "workload": "code_edit",
+            "decode_tok_per_s": 13.6,
+            "swap_used_before_mib": 788.0,
+            "dirty_swap_override": True,
+        }
+    ]
+    (round_dir / "dirty.json").write_text(json.dumps(dirty_rec), encoding="utf-8")
+
+    proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "export_hf_dataset.py"),
+            "--results-dir",
+            str(tmp_path / "results"),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--strict-clean-host",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Refusing to export dirty-swap" in proc.stderr
+
+    # Clean record passes --strict-clean-host
+    dirty_rec[0]["swap_used_before_mib"] = 12.0
+    dirty_rec[0]["dirty_swap_override"] = False
+    (round_dir / "dirty.json").write_text(json.dumps(dirty_rec), encoding="utf-8")
+    subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "export_hf_dataset.py"),
+            "--results-dir",
+            str(tmp_path / "results"),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--strict-clean-host",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
 def test_sync_hf_dry_run_generates_dataset_and_plans_upload(tmp_path: Path) -> None:
     proc = subprocess.run(  # noqa: S603 — repo-local CLI smoke test
         [

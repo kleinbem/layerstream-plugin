@@ -270,6 +270,7 @@ fn main() -> Result<()> {
     let mut max_tokens_override: Option<usize> = None;
     let mut hardware_label: Option<String> = None;
     let mut hardware_id: Option<String> = None;
+    let mut allow_dirty_swap = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -366,9 +367,27 @@ fn main() -> Result<()> {
                 i += 1;
                 max_tokens_override = Some(args[i].parse().context("parse --max-tokens")?);
             }
+            "--allow-dirty-swap" => allow_dirty_swap = true,
             other => bail!("unknown argument: {other}"),
         }
         i += 1;
+    }
+
+    const MAX_CLEAN_SWAP_MIB: f64 = 64.0;
+    let swap_used_start = swap_used_mib();
+    let dirty_swap_override = swap_used_start > MAX_CLEAN_SWAP_MIB;
+    if dirty_swap_override {
+        if allow_dirty_swap {
+            eprintln!(
+                "WARNING: pre-flight SwapUsed is {swap_used_start:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
+                 continuing due to --allow-dirty-swap (results tagged dirty_swap_override=true)"
+            );
+        } else {
+            bail!(
+                "pre-flight check failed: SwapUsed is {swap_used_start:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
+                 residual zram/swap skews MoE benchmarks by 10-15%. Reboot or reclaim swap, or pass --allow-dirty-swap to override."
+            );
+        }
     }
 
     let model_path = model_path.context("--model <path.gguf> is required")?;
@@ -656,7 +675,9 @@ fn main() -> Result<()> {
             "mem_avail_loaded_mib": round1(mem_avail_loaded),
             "mem_avail_before_mib": round1(last.mem_avail_before),
             "mem_avail_after_mib": round1(last.mem_avail_after),
+            "swap_used_before_mib": round1(last.swap_before),
             "swap_delta_mib": round1(last.swap_after - last.swap_before),
+            "dirty_swap_override": dirty_swap_override,
             "idle_watts": idle_watts.map(round2),
             "avg_watts": med_watts.map(round2),
             "net_watts": net_watts.map(round2),
