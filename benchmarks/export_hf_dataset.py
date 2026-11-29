@@ -135,7 +135,9 @@ def normalize_record(
         "current_rss_mib": rec.get("current_rss_mib"),
         "mem_avail_before_mib": rec.get("mem_avail_before_mib"),
         "mem_avail_after_mib": rec.get("mem_avail_after_mib"),
+        "swap_used_before_mib": rec.get("swap_used_before_mib"),
         "swap_delta_mib": rec.get("swap_delta_mib"),
+        "dirty_swap_override": rec.get("dirty_swap_override"),
         "cuda_max_allocated_mib": rec.get("cuda_max_allocated_mib"),
         "page_cache_delta_mib": rec.get("page_cache_delta_mib"),
         "page_cache_delta_since_start_mib": rec.get("page_cache_delta_since_start_mib"),
@@ -173,13 +175,41 @@ def collect_records(results_dir: Path) -> list[dict[str, Any]]:
     return records
 
 
+MAX_CLEAN_SWAP_MIB = 64.0
+
+
+def find_dirty_swap_records(records: list[dict[str, Any]]) -> list[str]:
+    bad: list[str] = []
+    for rec in records:
+        swap_before = rec.get("swap_used_before_mib")
+        override = bool(rec.get("dirty_swap_override"))
+        if override or (isinstance(swap_before, (int, float)) and swap_before > MAX_CLEAN_SWAP_MIB):
+            bad.append(
+                f"{rec.get('round')}/{rec.get('source_file')} "
+                f"(swap_used_before_mib={swap_before}, dirty_swap_override={override})"
+            )
+    return bad
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--results-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument(
+        "--strict-clean-host",
+        action="store_true",
+        help="Fail if any record has dirty_swap_override=true or swap_used_before_mib > 64 MiB",
+    )
     args = parser.parse_args()
 
     records = collect_records(args.results_dir)
+    if args.strict_clean_host:
+        dirty = find_dirty_swap_records(records)
+        if dirty:
+            raise SystemExit(
+                "Refusing to export dirty-swap benchmark record(s) for publication:\n  - "
+                + "\n  - ".join(dirty)
+            )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     data_dir = args.out_dir / "data"
