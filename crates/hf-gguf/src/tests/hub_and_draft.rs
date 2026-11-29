@@ -1080,16 +1080,34 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
     let addr = listener.local_addr().unwrap();
 
     let server = std::thread::spawn(move || {
-        for _ in 0..4 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             let mut first_line = String::new();
             let _ = reader.read_line(&mut first_line);
+            let mut has_auth = false;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if hdr.to_ascii_lowercase().starts_with("authorization:") {
+                    has_auth = true;
+                }
+            }
             let target = first_line.split_whitespace().nth(1).unwrap_or("");
             let (status, body) = match target {
                 "/api/collections/kleinbem/ok-col" => (
                     "200 OK",
                     r#"{"slug":"kleinbem/ok-col","title":"Edge Benchmarks","description":"desc","items":[{"id":"Qwen/Qwen2.5-14B-Instruct","type":"model","note":{"text":"4.87 tok/s"}},{"id":"kleinbem/layerstream-benchmarks","type":"space"},{"id":"allenai/OLMoE-1B-7B-0125-Instruct","type":"model"}]}"#,
+                ),
+                "/api/collections/kleinbem/retry-col" if has_auth => (
+                    "403 Forbidden",
+                    r#"{"error":"fine-grained token lacks collection.read"}"#,
+                ),
+                "/api/collections/kleinbem/retry-col" => (
+                    "200 OK",
+                    r#"{"slug":"kleinbem/retry-col","title":"Public Collection","items":[]}"#,
                 ),
                 "/api/collections/kleinbem/missing-col" => ("404 Not Found", "not found"),
                 "/api/collections/kleinbem/err-col" => ("500 Internal Server Error", "boom"),
@@ -1121,6 +1139,11 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
             "allenai/OLMoE-1B-7B-0125-Instruct"
         ]
     );
+    let retried =
+        fetch_hf_collection_inner("kleinbem/retry-col", &endpoint, &agent, Some("scoped-tok"))
+            .expect("403 with scoped token should fall back anonymously for public collections");
+    assert_eq!(retried.title, "Public Collection");
+
     assert!(matches!(
         fetch_hf_collection_with_agent("kleinbem/missing-col", &endpoint, &agent),
         Err(HfError::NotFound(_))

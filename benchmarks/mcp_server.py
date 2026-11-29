@@ -8,6 +8,7 @@ backed by the bare-metal Jetson Orin Nano benchmark dataset
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
 import urllib.error
@@ -23,6 +24,18 @@ import plotly.graph_objects as go
 
 DATASET_REPO = "kleinbem/layerstream-orin-nano-benchmarks"
 LOCAL_BENCHMARKS = Path(__file__).resolve().parent / "benchmarks.json"
+REPO_BENCHMARKS = Path(__file__).resolve().parent / "hf-dataset/data/benchmarks.json"
+
+
+def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {"User-Agent": "layerstream-hf-space/0.6.3"}
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if extra:
+        headers.update(extra)
+    return headers
+
 
 KNOWN_QUANTS = (
     "UD-IQ1_S",
@@ -82,8 +95,9 @@ ROUND_NUM_RE = re.compile(r"round(\d+)")
 
 
 def _load_records() -> list[dict[str, Any]]:
-    if LOCAL_BENCHMARKS.is_file():
-        return json.loads(LOCAL_BENCHMARKS.read_text(encoding="utf-8"))
+    for candidate in (LOCAL_BENCHMARKS, REPO_BENCHMARKS):
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding="utf-8"))
     try:
         from huggingface_hub import hf_hub_download
 
@@ -129,10 +143,7 @@ def _probe_remote_gguf_header(repo_id: str, filename: str) -> dict[str, Any]:
     url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(filename, safe='/')}"
     req = urllib.request.Request(
         url,
-        headers={
-            "Range": "bytes=0-262143",
-            "User-Agent": "layerstream-hf-space/0.6.3",
-        },
+        headers=_hf_headers({"Range": "bytes=0-262143"}),
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 — hardcoded https://huggingface.co URL
@@ -282,7 +293,7 @@ def estimate_hf_gguf_fit(
         )
 
     tree_url = f"https://huggingface.co/api/models/{clean_repo}/tree/main?recursive=true"
-    req = urllib.request.Request(tree_url, headers={"User-Agent": "layerstream-hf-space/0.6.3"})
+    req = urllib.request.Request(tree_url, headers=_hf_headers())
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:  # noqa: S310 — hardcoded https://huggingface.co API
             entries = json.loads(resp.read().decode("utf-8"))
