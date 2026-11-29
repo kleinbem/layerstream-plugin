@@ -93,28 +93,25 @@ def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path
             assert row.get("engine_version") != "0.1.0"
 
 
-def test_sync_hf_dry_run_supports_gradio_and_static_sdks() -> None:
-    for sdk in ("gradio", "static"):
-        proc = subprocess.run(  # noqa: S603 — repo-local CLI smoke test
-            [
-                sys.executable,
-                str(BENCHMARKS_DIR / "sync_hf.py"),
-                "--dry-run",
-                "--space-sdk",
-                sdk,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert "[dry-run] Would upload" in proc.stdout
+def test_sync_hf_dry_run_generates_dataset_and_plans_upload(tmp_path: Path) -> None:
+    proc = subprocess.run(  # noqa: S603 — repo-local CLI smoke test
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "sync_hf.py"),
+            "--dry-run",
+            "--dataset-dir",
+            str(tmp_path / "hf-dataset"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[dry-run] Would upload" in proc.stdout
+    assert (tmp_path / "hf-dataset/data/benchmarks.json").is_file()
 
 
-def test_mcp_server_gguf_header_parser_and_hf_headers(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("gradio")
-    pytest.importorskip("pandas")
-    pytest.importorskip("plotly")
-    mcp = _load_module("layerstream_mcp_server_test", BENCHMARKS_DIR / "mcp_server.py")
+def test_hf_estimator_gguf_header_parser_and_hf_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
 
     raw = _build_synthetic_gguf(
         [
@@ -126,36 +123,27 @@ def test_mcp_server_gguf_header_parser_and_hf_headers(monkeypatch: pytest.Monkey
             ("olmoe.expert_used_count", 4, _gguf_u32(8)),
         ]
     )
-    meta = mcp._parse_gguf_header(raw)
+    meta = est._parse_gguf_header(raw)
     assert meta["architecture"] == "olmoe"
     assert meta["block_count"] == 16
     assert meta["context_length"] == 4096
     assert meta["expert_count"] == 64
     assert meta["expert_used_count"] == 8
 
-    assert mcp._extract_quant("Qwen3-4B-Q4_K_M-00001-of-00002.gguf") == "Q4_K_M"
-    assert mcp._extract_quant("model-IQ4_XS.gguf") == "IQ4_XS"
+    assert est._extract_quant("Qwen3-4B-Q4_K_M-00001-of-00002.gguf") == "Q4_K_M"
+    assert est._extract_quant("model-IQ4_XS.gguf") == "IQ4_XS"
 
     monkeypatch.delenv("HF_TOKEN", raising=False)
-    assert "Authorization" not in mcp._hf_headers()
+    assert "Authorization" not in est._hf_headers()
     monkeypatch.setenv("HF_TOKEN", "hf_test_token_123")
-    assert mcp._hf_headers()["Authorization"] == "Bearer hf_test_token_123"
+    assert est._hf_headers()["Authorization"] == "Bearer hf_test_token_123"
 
 
-def test_mcp_server_offline_tools_and_mocked_fit_estimator() -> None:
-    pytest.importorskip("gradio")
-    pytest.importorskip("pandas")
-    pytest.importorskip("plotly")
-    mcp = _load_module("layerstream_mcp_server_test", BENCHMARKS_DIR / "mcp_server.py")
+def test_hf_estimator_recommender_and_mocked_fit() -> None:
+    est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
 
-    rec = mcp.recommend_edge_model(8.0, "coding")
+    rec = est.recommend_edge_model(8.0, "coding")
     assert "Recommended" in rec or "layerstream" in rec.lower()
-
-    queried = mcp.query_benchmarks("14B", "layerstream-plugin", "code_edit", "round12_v063", 10)
-    assert "14B" in queried
-
-    prog = mcp.compare_round_progression("Qwen2.5-14B", "code_edit")
-    assert "round12_v063" in prog
 
     # Mocked HF tree + header probe for estimate_hf_gguf_fit
     fake_tree = json.dumps(
@@ -194,17 +182,30 @@ def test_mcp_server_offline_tools_and_mocked_fit_estimator() -> None:
     with (
         patch.object(urllib.request, "urlopen", return_value=_FakeResp(fake_tree)),
         patch.object(
-            mcp,
+            est,
             "_probe_remote_gguf_header",
             return_value={"architecture": "qwen3", "block_count": 36, "context_length": 40960},
         ),
     ):
-        md = mcp.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
+        md = est.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
     assert "Q4_K_M" in md
     assert "qwen3" in md
     assert "`GGUF`" not in md
     assert "imatrix" not in md.lower()
     assert "mmproj" not in md.lower()
+
+
+def test_mcp_server_benchmark_queries() -> None:
+    pytest.importorskip("gradio")
+    pytest.importorskip("pandas")
+    pytest.importorskip("plotly")
+    mcp = _load_module("layerstream_mcp_server_test", BENCHMARKS_DIR / "mcp_server.py")
+
+    queried = mcp.query_benchmarks("14B", "layerstream-plugin", "code_edit", "round12_v063", 10)
+    assert "14B" in queried
+
+    prog = mcp.compare_round_progression("Qwen2.5-14B", "code_edit")
+    assert "round12_v063" in prog
 
 
 @pytest.mark.skipif(
@@ -245,12 +246,9 @@ def test_live_hf_dataset_space_and_fit_estimator() -> None:
         assert "recommend_edge_model" in joined
         assert "_build_pareto_charts" not in joined
 
-    # 3. Live fit estimator against real HF repo + 256 KiB Range header probe
-    pytest.importorskip("gradio")
-    pytest.importorskip("pandas")
-    pytest.importorskip("plotly")
-    mcp = _load_module("layerstream_mcp_server_test", BENCHMARKS_DIR / "mcp_server.py")
-    md = mcp.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
+    # 3. Live fit estimator against real HF repo + 256 KiB Range header probe (pure stdlib)
+    est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
+    md = est.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
     assert "Q4_K_M" in md
     assert "qwen3" in md
     assert "`GGUF`" not in md

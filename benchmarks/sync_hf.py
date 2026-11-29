@@ -54,12 +54,6 @@ def main() -> None:
         "--space-repo",
         default="kleinbem/layerstream-benchmarks",
     )
-    ap.add_argument(
-        "--space-sdk",
-        choices=("gradio", "static"),
-        default="gradio",
-        help="Space SDK to deploy: 'gradio' (cpu-basic $0/hr + live MCP server, requires HF PRO) or 'static'",
-    )
     ap.add_argument("--skip-space", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--message", default="Sync updated LayerStream multi-hardware benchmarks")
@@ -113,32 +107,18 @@ def main() -> None:
             stage_sp = Path(tmp) / "space"
             stage_sp.mkdir(parents=True, exist_ok=True)
             shutil.copy2(args.dataset_dir / "data/benchmarks.json", stage_sp / "benchmarks.json")
-
-            if args.space_sdk == "gradio":
-                shutil.copy2(repo_root / "benchmarks/mcp_server.py", stage_sp / "app.py")
-                (stage_sp / "requirements.txt").write_text(
-                    "gradio[mcp]>=5.29,<6\npandas>=2.2\nplotly>=5.24\nhuggingface_hub>=0.30\n",
-                    encoding="utf-8",
-                )
-                shutil.copy2(args.space_dir / "README.md", stage_sp / "README.md")
-                delete_patterns = ["index.html"]
-            else:
-                shutil.copytree(args.space_dir, stage_sp, dirs_exist_ok=True)
-                readme_path = stage_sp / "README.md"
-                readme_txt = readme_path.read_text(encoding="utf-8")
-                readme_txt = readme_txt.replace("sdk: gradio\n", "sdk: static\n")
-                readme_txt = "\n".join(
-                    line
-                    for line in readme_txt.splitlines()
-                    if not line.startswith(("sdk_version:", "app_file:", "mcp_server:"))
-                )
-                readme_path.write_text(readme_txt + "\n", encoding="utf-8")
-                delete_patterns = ["app.py", "requirements.txt"]
+            shutil.copy2(repo_root / "benchmarks/hf_estimator.py", stage_sp / "hf_estimator.py")
+            shutil.copy2(repo_root / "benchmarks/mcp_server.py", stage_sp / "app.py")
+            (stage_sp / "requirements.txt").write_text(
+                "gradio[mcp]>=5.29,<6\npandas>=2.2\nplotly>=5.24\nhuggingface_hub>=0.30\n",
+                encoding="utf-8",
+            )
+            shutil.copy2(args.space_dir / "README.md", stage_sp / "README.md")
 
             api.create_repo(
                 repo_id=args.space_repo,
                 repo_type="space",
-                space_sdk=args.space_sdk,
+                space_sdk="gradio",
                 private=False,
                 exist_ok=True,
             )
@@ -146,12 +126,10 @@ def main() -> None:
                 folder_path=str(stage_sp),
                 repo_id=args.space_repo,
                 repo_type="space",
-                delete_patterns=delete_patterns,
+                delete_patterns=["index.html"],
                 commit_message=args.message,
             )
-            print(
-                f"Synced Space ({args.space_sdk}) -> https://huggingface.co/spaces/{args.space_repo}"
-            )
+            print(f"Synced Space (gradio) -> https://huggingface.co/spaces/{args.space_repo}")
 
 
 if __name__ == "__main__":

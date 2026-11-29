@@ -154,14 +154,9 @@ def normalize_record(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--results-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-
+def collect_records(results_dir: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for path in sorted(args.results_dir.rglob("*.json")):
+    for path in sorted(results_dir.rglob("*.json")):
         if path.name == "hardware.json" or path.stat().st_size == 0:
             continue
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -175,6 +170,16 @@ def main() -> None:
         records.extend(
             normalize_record(item, path.name, round_name, dir_hw, dir_hw_id) for item in items
         )
+    return records
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--results-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    records = collect_records(args.results_dir)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     data_dir = args.out_dir / "data"
