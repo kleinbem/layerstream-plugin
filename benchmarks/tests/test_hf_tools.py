@@ -164,7 +164,17 @@ def test_mcp_server_offline_tools_and_mocked_fit_estimator() -> None:
                 "type": "file",
                 "path": "Qwen3-4B-Q4_K_M.gguf",
                 "lfs": {"size": 2_500_000_000},
-            }
+            },
+            {
+                "type": "file",
+                "path": "imatrix.gguf",
+                "lfs": {"size": 10_000_000},
+            },
+            {
+                "type": "file",
+                "path": "mmproj-model-f16.gguf",
+                "lfs": {"size": 500_000_000},
+            },
         ]
     ).encode("utf-8")
 
@@ -192,6 +202,9 @@ def test_mcp_server_offline_tools_and_mocked_fit_estimator() -> None:
         md = mcp.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
     assert "Q4_K_M" in md
     assert "qwen3" in md
+    assert "`GGUF`" not in md
+    assert "imatrix" not in md.lower()
+    assert "mmproj" not in md.lower()
 
 
 @pytest.mark.skipif(
@@ -230,6 +243,7 @@ def test_live_hf_dataset_space_and_fit_estimator() -> None:
         joined = " ".join(schema.keys()) if isinstance(schema, dict) else json.dumps(schema)
         assert "estimate_hf_gguf_fit" in joined
         assert "recommend_edge_model" in joined
+        assert "_build_pareto_charts" not in joined
 
     # 3. Live fit estimator against real HF repo + 256 KiB Range header probe
     pytest.importorskip("gradio")
@@ -239,3 +253,6 @@ def test_live_hf_dataset_space_and_fit_estimator() -> None:
     md = mcp.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
     assert "Q4_K_M" in md
     assert "qwen3" in md
+    assert "`GGUF`" not in md
+    assert "imatrix" not in md.lower()
+    assert "mmproj" not in md.lower()

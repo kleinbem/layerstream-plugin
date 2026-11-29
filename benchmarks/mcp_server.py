@@ -311,7 +311,11 @@ def estimate_hf_gguf_fit(
         if item.get("type") != "file":
             continue
         path = str(item.get("path", ""))
-        if not path.lower().endswith(".gguf"):
+        lower = path.lower()
+        if not lower.endswith(".gguf"):
+            continue
+        fname = lower.rsplit("/", 1)[-1]
+        if "mmproj" in fname or "imatrix" in fname:
             continue
         size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
         stem = path[:-5]
@@ -758,11 +762,13 @@ def build_app() -> gr.Blocks:
                         _build_pareto_charts,
                         inputs=[f_model, f_engine, f_workload, f_round],
                         outputs=[p_rss, p_energy, p_prog],
+                        api_name=False,
                     )
                 demo.load(
                     _build_pareto_charts,
                     inputs=[f_model, f_engine, f_workload, f_round],
                     outputs=[p_rss, p_energy, p_prog],
+                    api_name=False,
                 )
 
             with gr.Tab("2. Live HF GGUF Fit Estimator (MCP Tool)"):
