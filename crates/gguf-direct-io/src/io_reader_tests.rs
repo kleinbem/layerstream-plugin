@@ -35,6 +35,69 @@ mod adaptive_cache_tests {
             auto_expert_cache_budget_for_meminfo(128 * GIB, 100 * GIB),
             (32 * GIB) as usize
         );
+
+        // Swap-aware sizing: <= 64 MiB swap leaves budget unchanged; excess swap reduces budget
+        assert_eq!(
+            auto_expert_cache_budget_for_meminfo_with_swap(8 * GIB, 4 * GIB, 64 * MIB),
+            (1536 * MIB) as usize
+        );
+        // 8 GiB host with 4 GiB avail and 1088 MiB swap (1024 MiB excess) -> effective avail 3 GiB -> 60% of 1.5 GiB = 921.6 MiB
+        let shrunk = auto_expert_cache_budget_for_meminfo_with_swap(8 * GIB, 4 * GIB, 1088 * MIB);
+        assert!(shrunk < (1000 * MIB) as usize && shrunk > (900 * MIB) as usize);
+        // Heavy swap exceeding headroom clamps to 0
+        assert_eq!(
+            auto_expert_cache_budget_for_meminfo_with_swap(8 * GIB, 3 * GIB, 2 * GIB),
+            0
+        );
+
+        // /proc/meminfo parser extracts total, avail, and swap used
+        let sample = "MemTotal:        8388608 kB\nMemAvailable:    4194304 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n";
+        let (tot, avail, sw) = crate::expert_cache::parse_meminfo_bytes(sample);
+        assert_eq!(tot, 8 * GIB);
+        assert_eq!(avail, 4 * GIB);
+        assert_eq!(sw, GIB);
+    }
+
+    #[test]
+    fn auto_cache_trims_under_memory_pressure_while_explicit_budget_is_preserved() {
+        let k1 = SliceKey {
+            shard_idx: 0,
+            file_offset: 0,
+            len: 4,
+        };
+        let k2 = SliceKey {
+            shard_idx: 0,
+            file_offset: 4,
+            len: 4,
+        };
+
+        // Auto-sized cache shrinks and drops entries when pressure reduces budget
+        let mut auto_cache = ExpertSliceCache::new_auto_with_initial_budget(16);
+        // Increasing or equal budget is a no-op
+        auto_cache.apply_pressure_budget(32);
+        auto_cache.insert(k1, b"abcd");
+        auto_cache.insert(k2, b"efgh");
+        assert_eq!(auto_cache.used_bytes(), 8);
+
+        // Budget drops below current usage -> cache trims
+        auto_cache.apply_pressure_budget(4);
+        assert_eq!(auto_cache.used_bytes(), 0);
+        // Budget drops to 0 -> cache clears completely
+        auto_cache.insert(k1, b"ab");
+        auto_cache.apply_pressure_budget(0);
+        assert_eq!(auto_cache.used_bytes(), 0);
+        assert_eq!(auto_cache.ensure_budget(), 0);
+
+        // Fresh auto cache with no prior pressure check exercises maybe_trim_for_memory_pressure
+        let mut fresh_auto = ExpertSliceCache::new(None);
+        fresh_auto.insert(k1, b"abcd");
+
+        // Explicit budget ignores pressure trim
+        let mut explicit = ExpertSliceCache::new(Some(16));
+        explicit.insert(k1, b"abcd");
+        explicit.apply_pressure_budget(0);
+        assert_eq!(explicit.used_bytes(), 4);
+        assert_eq!(explicit.ensure_budget(), 16);
     }
 }
 

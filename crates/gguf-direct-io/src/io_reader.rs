@@ -23,8 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::{GgufIoError, Result};
 use parking_lot::Mutex;
 
-pub use crate::expert_cache::auto_expert_cache_budget_for_meminfo;
 use crate::expert_cache::{ExpertSliceCache, SliceKey};
+pub use crate::expert_cache::{
+    auto_expert_cache_budget_for_meminfo, auto_expert_cache_budget_for_meminfo_with_swap,
+};
 pub use crate::storage_probe::{probe_dir_storage_mib_per_s, probe_storage_mib_per_s};
 use crate::worker_pool::ScopedWorkerPool;
 
