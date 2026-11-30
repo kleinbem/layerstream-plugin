@@ -23,8 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::{GgufIoError, Result};
 use parking_lot::Mutex;
 
-pub use crate::expert_cache::auto_expert_cache_budget_for_meminfo;
 use crate::expert_cache::{ExpertSliceCache, SliceKey};
+pub use crate::expert_cache::{
+    auto_expert_cache_budget_for_meminfo, auto_expert_cache_budget_for_meminfo_with_swap,
+};
 pub use crate::storage_probe::{probe_dir_storage_mib_per_s, probe_storage_mib_per_s};
 use crate::worker_pool::ScopedWorkerPool;
 
@@ -770,9 +772,10 @@ impl LayerIoPool {
                     return;
                 }
                 let (base, len) = dst_send.parts();
-                // SAFETY: `w < actual_workers <= n_workers <= scratches.len()`, and each worker `w`
-                // has unique exclusive access to `scratches[w]` while `scratches` lock is held.
-                let scratch_buf = unsafe { &mut *scratches_base.as_ptr().add(w) };
+                // SAFETY: `w < actual_workers <= n_workers <= scratches.len()` while `scratches` lock is held.
+                let scratch_ptr = unsafe { scratches_base.as_ptr().add(w) };
+                // SAFETY: Each worker `w` has unique exclusive access to `scratches[w]`.
+                let scratch_buf = unsafe { &mut *scratch_ptr };
                 let mut local_bytes = 0u64;
                 for span in &spans[start..end] {
                     match self.read_sparse_span_into_disjoint_ptr(span, scratch_buf, base, len) {
@@ -834,10 +837,10 @@ impl LayerIoPool {
                     )));
                 }
                 let file_off = span.aligned_offset + slice.span_offset as u64;
-                // SAFETY: `dst_end <= dst_len` was checked above and each span writes disjoint destination ranges in `dst_base`.
-                let dst_slice = unsafe {
-                    std::slice::from_raw_parts_mut(dst_base.add(slice.dst_offset), slice.len)
-                };
+                // SAFETY: `dst_end <= dst_len` was checked above.
+                let slice_ptr = unsafe { dst_base.add(slice.dst_offset) };
+                // SAFETY: Each span writes disjoint destination ranges in `dst_base`.
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(slice_ptr, slice.len) };
                 pread_all(&handle.sparse_buffered, dst_slice, file_off)?;
                 evict_page_cache_range(
                     &handle.sparse_buffered,
@@ -895,13 +898,13 @@ impl LayerIoPool {
                     let src_off = ov_start - chunk_rel;
                     let dst_off = slice.dst_offset + (ov_start - slice.span_offset);
                     debug_assert!(dst_off + len <= dst_len);
-                    // SAFETY: `src_off + len <= read_buf.len()`, `dst_off + len <= dst_len` (validated in span planning), and `read_buf` is disjoint from `dst_base`.
+                    // SAFETY: `src_off + len <= read_buf.len()`.
+                    let src_ptr = unsafe { read_buf.as_ptr().add(src_off) };
+                    // SAFETY: `dst_off + len <= dst_len` was validated in span planning.
+                    let dst_ptr = unsafe { dst_base.add(dst_off) };
+                    // SAFETY: `read_buf` is disjoint from `dst_base` and both ranges are in bounds.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            read_buf.as_ptr().add(src_off),
-                            dst_base.add(dst_off),
-                            len,
-                        );
+                        std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
                     }
                 }
             }
@@ -1038,8 +1041,10 @@ impl LayerIoPool {
                 return;
             }
             let file_off = base_offset + rel_off as u64;
-            // SAFETY: `[rel_off .. rel_off + chunk_len)` is within `buf` and disjoint across worker indices.
-            let chunk = unsafe { std::slice::from_raw_parts_mut(base.add(rel_off), chunk_len) };
+            // SAFETY: `rel_off + chunk_len <= total_len` within `buf`.
+            let chunk_ptr = unsafe { base.add(rel_off) };
+            // SAFETY: `[rel_off .. rel_off + chunk_len)` is disjoint across worker indices.
+            let chunk = unsafe { std::slice::from_raw_parts_mut(chunk_ptr, chunk_len) };
             match pread_exact_or_eof(file, chunk, file_off) {
                 Ok(n) if n >= expected => {}
                 _ => ok.store(false, Ordering::Relaxed),

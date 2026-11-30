@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Arc, BTreeMap, DEFAULT_HF_ENDPOINT, Deserialize, DownloadProgress, Duration, HF_PREFIX,
+    HfError, HfSpec, PathBuf, ProgressCallback, Result, Serialize, default_cache_dir,
+    ensure_hf_downloaded_with_progress, fmt, fs, load_hf_token, url_origin,
+};
 
 /// Parses a Hugging Face repository reference (`org/repo`, `org/repo@rev`,
 /// `hf://org/repo[@rev]`, or `https://huggingface.co/org/repo`) into `(repo_id, revision)`.
@@ -996,20 +1000,43 @@ pub(crate) fn fetch_hf_collection_with_agent(
     endpoint: &str,
     agent: &ureq::Agent,
 ) -> Result<HfCollection> {
+    let token = if endpoint.trim_start().starts_with("https://") {
+        load_hf_token()
+    } else {
+        None
+    };
+    fetch_hf_collection_inner(slug, endpoint, agent, token.as_deref())
+}
+
+pub(crate) fn fetch_hf_collection_inner(
+    slug: &str,
+    endpoint: &str,
+    agent: &ureq::Agent,
+    token: Option<&str>,
+) -> Result<HfCollection> {
     let url = format!("{}/api/collections/{slug}", endpoint.trim_end_matches('/'));
-    let mut req = agent.get(&url).header(
-        "User-Agent",
-        concat!("layerstream-hf/", env!("CARGO_PKG_VERSION")),
-    );
-    if url.starts_with("https://")
-        && let Some(tok) = load_hf_token()
-    {
+    let user_agent = concat!("layerstream-hf/", env!("CARGO_PKG_VERSION"));
+    let mut req = agent.get(&url).header("User-Agent", user_agent);
+    let sent_auth = if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
-    }
+        true
+    } else {
+        false
+    };
     let mut resp = req
         .call()
         .map_err(|e| HfError::Http(format!("HF collection request failed for {url}: {e}")))?;
-    let status = resp.status().as_u16();
+    let mut status = resp.status().as_u16();
+    // Fine-grained HF tokens without `collection.read` scope get HTTP 403 even on public
+    // collections; retry once anonymously so public collections stay accessible.
+    if sent_auth && (status == 401 || status == 403) {
+        resp = agent
+            .get(&url)
+            .header("User-Agent", user_agent)
+            .call()
+            .map_err(|e| HfError::Http(format!("HF collection retry failed for {url}: {e}")))?;
+        status = resp.status().as_u16();
+    }
     if status == 404 {
         return Err(HfError::NotFound(format!(
             "Hugging Face collection '{slug}' not found (HTTP 404)"

@@ -170,3 +170,47 @@ fn is_secondary_shard(path: &Path) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_error_paths_and_shard_helpers() {
+        let mut reg = ModelRegistry::default();
+        assert!(
+            reg.register_file(
+                Path::new("/nonexistent/layerstream_missing.gguf"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        let dir = std::env::temp_dir().join(format!("layerstream_reg_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_gguf = dir.join("tiny.gguf");
+        std::fs::write(
+            &fake_gguf,
+            b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        assert!(
+            reg.register_file(
+                &fake_gguf,
+                None,
+                Some(PathBuf::from("/nonexistent/missing_draft.gguf"))
+            )
+            .is_err()
+        );
+        reg.register_file(&fake_gguf, Some("tiny".to_string()), None)
+            .unwrap();
+        // Directory discovery (explicit_id = None) skips an already-registered ID cleanly.
+        reg.register_file(&fake_gguf, None, None).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert!(!is_secondary_shard(Path::new("/")));
+        assert!(!is_secondary_shard(Path::new("m-00001-of-00002.gguf")));
+        assert!(is_secondary_shard(Path::new("m-00002-of-00002.gguf")));
+        assert_eq!(derive_model_id(Path::new("m-00001-of-00002.gguf")), "m");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
