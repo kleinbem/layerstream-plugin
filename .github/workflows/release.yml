@@ -68,7 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
-          ref: 918fe468dbaae80bcdaf975c1b368023f2578ead
+          ref: 1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c
           path: third_party/llama.cpp
 
       - name: Install Linux build dependencies
@@ -204,7 +204,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
-          ref: 918fe468dbaae80bcdaf975c1b368023f2578ead
+          ref: 1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c
           path: third_party/llama.cpp
 
       - name: Install macOS build dependencies
@@ -316,7 +316,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
-          ref: 918fe468dbaae80bcdaf975c1b368023f2578ead
+          ref: 1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c
           path: third_party/llama.cpp
 
       - name: Build layerstream-cuda13 ${{ matrix.wheel_plat }} wheel inside manylinux_2_34
@@ -395,7 +395,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
-          ref: 918fe468dbaae80bcdaf975c1b368023f2578ead
+          ref: 1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c
           path: third_party/llama.cpp
 
       - name: Install Linux build dependencies

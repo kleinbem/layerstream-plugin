@@ -381,7 +381,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1041,7 +1041,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-llm-config"
 version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=653186d45441fcc250026c01f5624c45350d8edd#653186d45441fcc250026c01f5624c45350d8edd"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1061,7 +1061,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-plugin"
 version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=653186d45441fcc250026c01f5624c45350d8edd#653186d45441fcc250026c01f5624c45350d8edd"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1079,7 +1079,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-types"
 version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=653186d45441fcc250026c01f5624c45350d8edd#653186d45441fcc250026c01f5624c45350d8edd"
 dependencies = [
  "hex",
  "serde",
@@ -1549,7 +1549,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1761,8 +1761,9 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-artifact"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+version = "0.80.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f71c6abb38038665eab1f79116281111e5c22d56c531d11bbe2bcf092b400ec0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1773,16 +1774,18 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-ref"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+version = "0.80.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81d2bed332bbef4f2ac8d6ab118cdef93ad2e9a1f26189c7a90e73de06a63302"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "skippy-native-runtime"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+version = "0.80.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f27d35fa9048761327c6152d0380d319f7a5d63db787b1d1296b305a72d5f26"
 dependencies = [
  "anyhow",
  "hex",
@@ -1793,8 +1796,9 @@ dependencies = [
 
 [[package]]
 name = "skippy-protocol"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+version = "0.80.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c3074d72f0d57dd2f5b1e78e7dfea0875b7e7a03ea0cf1c1db3112d5dd609c"
 dependencies = [
  "prost",
  "prost-build",
@@ -1805,8 +1809,9 @@ dependencies = [
 
 [[package]]
 name = "skippy-tokenizer"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=7c83b40b66aea027a83c4550bd5276e407816e7d#7c83b40b66aea027a83c4550bd5276e407816e7d"
+version = "0.80.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe2c126a505768aab2d686562e70450ff4f442f2e61b14b78953df4c8380ed38"
 dependencies = [
  "serde",
 ]
@@ -1900,7 +1905,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

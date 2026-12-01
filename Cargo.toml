@@ -80,7 +80,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 io-uring = "0.7"
 libc = "0.2"
-mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "7c83b40b66aea027a83c4550bd5276e407816e7d" }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "653186d45441fcc250026c01f5624c45350d8edd" }
 parking_lot = "0.13"
 quick_cache = "0.7"
 serde = { version = "1", features = ["derive"] }
