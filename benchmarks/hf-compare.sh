@@ -97,7 +97,7 @@ try:
             choices = obj.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
-                if delta.get("content") or delta.get("reasoning_content"):
+                if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
                     if ttft is None:
                         ttft = time.monotonic() - t0
                     tokens += 1
@@ -390,10 +390,21 @@ if printf ' %s ' "$RUNNERS" | grep -q ' llama-swap '; then
     | jq -r '.assets[] | select(.name | test("linux_amd64\\.tar\\.gz$")) | .browser_download_url' | head -1)
   curl -fsSL "$ls_url" | tar xz -C "$W/bin"
   LLAMA_SWAP="$W/bin/llama-swap"
-  # Reuse Skippy's llama-server binary if already installed, else fetch latest llama.cpp CUDA release.
+  # Reuse Skippy's llama-server if present, else fetch llama.cpp's Ubuntu CUDA 13.5 release.
   LLAMA_SERVER=$(find "$W/runtime-cache" -name 'llama-server' -type f 2>/dev/null | head -1 || true)
   if [ -z "$LLAMA_SERVER" ]; then
-    echo "WARN: llama-server not found in runtime-cache; set LLAMA_SERVER env to benchmark llama-swap" >&2
+    mkdir -p "$W/llama-cpp"
+    rel_json=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5")
+    llama_url=$(printf '%s' "$rel_json" | jq -r '[.[].assets[] | select(.name | test("^llama-.*-bin-ubuntu-cuda-13\\.5-x64\\.tar\\.gz$"))][0].browser_download_url // empty')
+    cudart_url=$(printf '%s' "$rel_json" | jq -r '[.[].assets[] | select(.name | test("^cudart-llama-.*-bin-ubuntu-cuda-13\\.5-x64\\.tar\\.gz$"))][0].browser_download_url // empty')
+    if [ -n "$llama_url" ]; then
+      curl -fsSL "$llama_url" | tar xz -C "$W/llama-cpp"
+      [ -n "$cudart_url" ] && curl -fsSL "$cudart_url" | tar xz -C "$W/llama-cpp"
+      LLAMA_SERVER=$(find "$W/llama-cpp" -name 'llama-server' -type f | head -1 || true)
+    fi
+  fi
+  if [ -z "$LLAMA_SERVER" ]; then
+    echo "WARN: llama-server not found; set LLAMA_SERVER env to benchmark llama-swap" >&2
   fi
 fi
 
