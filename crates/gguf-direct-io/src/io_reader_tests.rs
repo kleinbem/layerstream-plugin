@@ -92,6 +92,17 @@ mod adaptive_cache_tests {
         let mut fresh_auto = ExpertSliceCache::new(None);
         fresh_auto.insert(k1, b"abcd");
 
+        // Adding back cache_used_bytes prevents self-induced pressure when MemAvailable drops
+        // solely because the cache itself filled up (e.g. 5 GiB -> 3 GiB with 2 GiB cached).
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let initial = auto_expert_cache_budget_for_meminfo_with_swap(8 * GIB, 5 * GIB, 0);
+        let with_cache_added = auto_expert_cache_budget_for_meminfo_with_swap(
+            8 * GIB,
+            (3 * GIB).saturating_add(2 * GIB),
+            0,
+        );
+        assert_eq!(with_cache_added, initial);
+
         // Explicit budget ignores pressure trim
         let mut explicit = ExpertSliceCache::new(Some(16));
         explicit.insert(k1, b"abcd");

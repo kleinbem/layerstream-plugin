@@ -107,7 +107,7 @@ impl ExpertSliceCache {
             return;
         }
         self.last_pressure_check = Some(now);
-        let new_budget = auto_expert_cache_budget_bytes();
+        let new_budget = auto_expert_cache_budget_bytes_with_cache(self.used_bytes());
         self.apply_pressure_budget(new_budget);
     }
 
@@ -150,7 +150,6 @@ impl ExpertSliceCache {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> usize {
         self.cache.as_ref().map_or(0, |c| c.weight() as usize)
     }
@@ -258,14 +257,20 @@ pub(crate) fn parse_meminfo_bytes(content: &str) -> (u64, u64, u64) {
 }
 
 fn auto_expert_cache_budget_bytes() -> usize {
+    auto_expert_cache_budget_bytes_with_cache(0)
+}
+
+fn auto_expert_cache_budget_bytes_with_cache(cache_used_bytes: usize) -> usize {
     #[cfg(target_os = "linux")]
     {
         if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
             let (total_b, avail_b, swap_used_b) = parse_meminfo_bytes(&content);
             if avail_b > 0 {
+                // Add back our own already-resident cache bytes so filling the
+                // expert cache does not trigger false self-pressure trimming.
                 return auto_expert_cache_budget_for_meminfo_with_swap(
                     total_b,
-                    avail_b,
+                    avail_b.saturating_add(cache_used_bytes as u64),
                     swap_used_b,
                 );
             }
@@ -274,6 +279,7 @@ fn auto_expert_cache_budget_bytes() -> usize {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = cache_used_bytes;
         256 * 1024 * 1024
     }
 }
