@@ -24,6 +24,18 @@ static void free_aligned_4k(uint8_t * ptr) {
 #endif
 }
 
+// Unified memory keeps 15% of free for the OS. Discrete cards keep 15% too, but at most
+// 4 GiB: KV, scratch, slots and driver are reserved separately, so 15% of a 96 GB card
+// would leave ~14 GB unused.
+uint64_t ls_vram_safe_cap(uint64_t free_bytes, uint64_t total_bytes, bool unified_memory) {
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t keep_15 = free_bytes - (free_bytes * 85ULL) / 100ULL;
+    const uint64_t headroom = unified_memory
+        ? std::max<uint64_t>({kGiB, total_bytes / 7, keep_15})
+        : std::min<uint64_t>(std::max<uint64_t>({kGiB / 2, total_bytes / 10, keep_15}), 4 * kGiB);
+    return (free_bytes > headroom) ? (free_bytes - headroom) : 0;
+}
+
 ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_t err_cap) {
     if (!cfg || !cfg->model_path) {
         ls_internal::set_error(err_buf, err_cap, "invalid ls_engine_config: model_path is null");
@@ -368,17 +380,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         uint64_t total_vram = 0;
         const bool probed = ls_probe_gpu_memory(eng->using_gpu, &free_vram, &total_vram);
         if (probed && total_vram > 0) {
-            // Unified memory keeps 15% of free for the OS. Discrete cards keep 15% too, but
-            // at most 4 GiB: KV, scratch, slots and driver are reserved separately below, so
-            // 15% of a 96 GB card would leave ~14 GB unused.
-            constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-            const uint64_t headroom = eng->is_unified_memory
-                ? std::max<uint64_t>({kGiB, total_vram / 7, free_vram - (free_vram * 85ULL) / 100ULL})
-                : std::min<uint64_t>(
-                      std::max<uint64_t>({kGiB / 2, total_vram / 10, free_vram - (free_vram * 85ULL) / 100ULL}),
-                      4 * kGiB
-                  );
-            const uint64_t safe_cap = (free_vram > headroom) ? (free_vram - headroom) : 0;
+            const uint64_t safe_cap = ls_vram_safe_cap(free_vram, total_vram, eng->is_unified_memory);
             probed_safe_cap_valid = true;
             probed_safe_cap = safe_cap;
 

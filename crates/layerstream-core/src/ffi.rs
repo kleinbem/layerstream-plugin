@@ -234,6 +234,8 @@ unsafe extern "C" {
         out_total_bytes: *mut u64,
     ) -> bool;
 
+    pub fn ls_vram_safe_cap(free_bytes: u64, total_bytes: u64, unified_memory: bool) -> u64;
+
     pub fn ls_probe_gpu_device(
         use_gpu: bool,
         out_free_bytes: *mut u64,
