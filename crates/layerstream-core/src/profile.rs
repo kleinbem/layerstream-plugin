@@ -155,9 +155,12 @@ impl HardwareProfile {
             ProfileOverride::Performance => MemoryTier::High,
         };
 
-        let recommended_n_batch = match memory_tier {
-            MemoryTier::Edge => 256,
-            MemoryTier::Standard | MemoryTier::High => 512,
+        // Discrete GPUs gain prefill from 1024 (G4 96 GB: +75% streamed, +8% resident) with
+        // no change in decode or resident layers; unified memory stays at 512.
+        let recommended_n_batch = match (memory_tier, topology) {
+            (MemoryTier::Edge, _) => 256,
+            (_, MemoryTopology::Discrete) => 1024,
+            (_, MemoryTopology::Unified) => 512,
         };
 
         let recommended_io_threads = match (storage, memory_tier) {
@@ -413,7 +416,7 @@ mod tests {
             ProfileOverride::Auto,
         );
         assert_eq!(workstation.memory_tier, MemoryTier::High);
-        assert_eq!(workstation.recommended_n_batch, 512);
+        assert_eq!(workstation.recommended_n_batch, 1024);
         assert_eq!(workstation.recommended_io_threads, 4);
         assert!(!workstation.recommended_cpu_embeddings);
         assert_eq!(workstation.label(), "high-discrete-cuda-nvme");
@@ -427,6 +430,7 @@ mod tests {
         );
         assert_eq!(discrete_16g.memory_tier, MemoryTier::Standard);
         assert!(discrete_16g.recommended_cpu_embeddings);
+        assert_eq!(discrete_16g.recommended_n_batch, 1024);
         assert_eq!(discrete_16g.recommended_io_threads, 2);
         assert_eq!(discrete_16g.label(), "standard-discrete-vulkan-win_nobuf");
 
@@ -438,6 +442,7 @@ mod tests {
             ProfileOverride::Edge,
         );
         assert_eq!(forced_edge.memory_tier, MemoryTier::Edge);
+        assert_eq!(forced_edge.recommended_n_batch, 256);
         assert!(forced_edge.recommended_stream_head);
         assert_eq!(forced_edge.label(), "edge-unified-metal-macos_nocache");
 
@@ -450,6 +455,7 @@ mod tests {
         );
         assert_eq!(generic_perf.memory_tier, MemoryTier::High);
         assert_eq!(generic_perf.recommended_io_threads, 1);
+        assert_eq!(generic_perf.recommended_n_batch, 512);
         assert_eq!(generic_perf.label(), "high-unified-cpu-generic");
     }
 

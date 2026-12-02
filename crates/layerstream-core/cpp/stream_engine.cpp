@@ -368,12 +368,17 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         uint64_t total_vram = 0;
         const bool probed = ls_probe_gpu_memory(eng->using_gpu, &free_vram, &total_vram);
         if (probed && total_vram > 0) {
+            // Unified memory keeps 15% of free for the OS. Discrete cards keep 15% too, but
+            // at most 4 GiB: KV, scratch, slots and driver are reserved separately below, so
+            // 15% of a 96 GB card would leave ~14 GB unused.
+            constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
             const uint64_t headroom = eng->is_unified_memory
-                ? std::max<uint64_t>(1024ULL * 1024 * 1024, total_vram / 7)
-                : std::max<uint64_t>(512ULL * 1024 * 1024, total_vram / 10);
-            const uint64_t safe_cap = (free_vram > headroom)
-                ? std::min<uint64_t>(free_vram - headroom, (free_vram * 85ULL) / 100ULL)
-                : 0;
+                ? std::max<uint64_t>({kGiB, total_vram / 7, free_vram - (free_vram * 85ULL) / 100ULL})
+                : std::min<uint64_t>(
+                      std::max<uint64_t>({kGiB / 2, total_vram / 10, free_vram - (free_vram * 85ULL) / 100ULL}),
+                      4 * kGiB
+                  );
+            const uint64_t safe_cap = (free_vram > headroom) ? (free_vram - headroom) : 0;
             probed_safe_cap_valid = true;
             probed_safe_cap = safe_cap;
 
