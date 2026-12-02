@@ -151,7 +151,7 @@ Every Orin row was measured directly on bare metal with `VmHWM` peak RSS, `/proc
 | `Qwen3-235B-A22B` Q4_K_M | #142 branch, old vs. new auto budget (82 → 92.6 GB) | 52 → 59 | 3.67 → 4.68 | — |
 | `Qwen3-235B-A22B` Q4_K_M | `moe_active_streaming=False` | 52 | 0.28 | 81 |
 
-The `Qwen3-235B` wheel rows are warm-only: the first rep ran cold (140 GB of model pages and the expert cache not yet warm) and is left out (`warmup = 1`, `reps = 2`). Prefill is missing from the branch rows because the server reused the cached prompt across reps. The 72B fully-resident rows from the first sweep are left out: a rerun with alternating order didn't reproduce them.
+The `Qwen3-235B` wheel rows are warm-only: the first rep ran cold (140 GB of model pages and the expert cache not yet warm) and is left out (`warmup = true`, `reps = 2`). Prefill is missing from the branch rows because the server reused the cached prompt across reps. The 72B fully-resident rows from the first sweep are left out: a rerun with alternating order didn't reproduce them.
 
 ---
 
