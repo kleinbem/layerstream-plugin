@@ -31,7 +31,7 @@ configs:
 
 **Source code & `v0.6.3` release:** [github.com/kleinbem/layerstream-plugin](https://github.com/kleinbem/layerstream-plugin) ([`v0.6.3` releases](https://github.com/kleinbem/layerstream-plugin/releases/tag/v0.6.3) · [engineering details](https://github.com/kleinbem/layerstream-plugin/blob/main/docs/DETAILS.md)) · **Interactive Gradio + MCP Explorer:** [kleinbem/layerstream-benchmarks Space](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) · **Collection:** [LayerStream Edge LLM Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46)
 
-Reproducible bare-metal benchmark dataset (**211 normalized runs, 85 columns** in Parquet + JSON + JSONL, plus reproduction scripts in `scripts/`) comparing **five** inference approaches on an **8 GB NVIDIA Jetson Orin Nano** running oversized dense and sparse MoE models (**7B MoE, 14B at 8.37 GiB, 30B-A3B MoE at 17.3 GiB, and 32B at 18.49 GiB — 2.53× total system RAM**):
+Reproducible benchmark dataset (**211 normalized runs, 85 columns** in Parquet + JSON + JSONL, plus reproduction scripts in `scripts/`). **185 bare-metal runs** compare **five** inference approaches on an **8 GB NVIDIA Jetson Orin Nano** running oversized dense and sparse MoE models (**7B MoE, 14B at 8.37 GiB, 30B-A3B MoE at 17.3 GiB, and 32B at 18.49 GiB — 2.53× total system RAM**):
 
 1. **`layerstream-plugin`** (`163` rows across iterative tuning rounds R2–R12: R2–R8 on `v0.1.0`, R9 on `v0.2.1`, R10–R11 on `v0.6.0`/`v0.6.1`, **R12 on `v0.6.3`** built with **CUDA 13.4 + GCC 16.2 + C++23 + `llama.cpp 1.1.0`**; `v0.6.3` restores the 2 GiB Edge MoE expert cache cap, adds a pure-Rust `cargo xtask bench-round` + `zram` physical-memory preflight guard, and shrinks the `aarch64` CUDA wheel to `73.13 MiB` — setting all-time clean-host records across `OLMoE-1B-7B` at **`15.077 tok/s`** (`1.04 J/tok`, `100%` cache hit, `0 MiB` swap), `Qwen2.5-14B b5400` at **`4.873 tok/s`** (`code_edit`, `3.49 J/tok`), **`1.702 tok/s`** (`open_ended`), and **`0.987 tok/s`** (`prompt_heavy`, `+100.6%`), `Qwen3-30B-A3B` at **`1.662 tok/s`** (`9.09 J/tok`, `0 MiB` swap), and `Qwen2.5-32B` at **`1.588 tok/s`** `code_edit` and **`0.381 tok/s`** `prompt_heavy` (`+24.5%`)) — Native Rust + stock unpatched `llama.cpp` with page-aligned `O_DIRECT → cudaHostAlloc` async ping-pong GPU streaming, auto-sized hybrid partial-residency, sparse MoE active-expert streaming + scan-resistant TinyLFU hot-expert RAM cache, and speculative verification (n-gram, external draft, and built-in MTP).
 2. **Stock `llama.cpp`** (`0693dbfb`, CUDA `sm_87`, `12` rows) — Standard `mmap` + `-ngl` / `-ot exps=CPU` partial offload (also representing the underlying GGUF runtime used by Ollama and LM Studio).
@@ -39,7 +39,7 @@ Reproducible bare-metal benchmark dataset (**211 normalized runs, 85 columns** i
 4. **`AirLLM 4.0.0`** (`torch 2.14.1+cu126`, `bitsandbytes 0.50.2`, `transformers 5.23.0`, `4` rows) — Python layer-by-layer sharded streaming (`4bit` & `BF16`).
 5. **`JustVugg/colibri` (`v2.2.0`)** (`5` rows) — Pure-C hierarchical MoE streaming engine (`c/olmoe` & `c/qwen36` with `CUDA=1 sm_87`, `--mode link` directly on the same GGUFs).
 
-Every row was measured directly on bare metal with `VmHWM` peak RSS, `/proc/meminfo` page-cache & swap deltas, kernel `pread_mib_s` I/O telemetry (Round 8), and **Jetson INA3221 hardware power-rail telemetry (`idle_watts`, `avg_watts`, `net_watts`, gross & net `J/tok`)**. Both wins and honest losses/limitations are reported transparently.
+Every Orin row was measured directly on bare metal with `VmHWM` peak RSS, `/proc/meminfo` page-cache & swap deltas, kernel `pread_mib_s` I/O telemetry (Round 8), and **Jetson INA3221 hardware power-rail telemetry (`idle_watts`, `avg_watts`, `net_watts`, gross & net `J/tok`)**. Both wins and honest losses/limitations are reported transparently. The other 26 rows are `layerstream-plugin` tuning runs on a 96 GB RTX PRO 6000 in a Colab VM, without power or memory telemetry (section 5).
 
 ---
 
@@ -151,7 +151,7 @@ Every row was measured directly on bare metal with `VmHWM` peak RSS, `/proc/memi
 | `Qwen3-235B-A22B` Q4_K_M | #142 branch, old vs. new auto budget (82 → 92.6 GB) | 52 → 59 | 3.67 → 4.68 | — |
 | `Qwen3-235B-A22B` Q4_K_M | `moe_active_streaming=False` | 52 | 0.28 | 81 |
 
-Prefill is missing from the branch rows because the server reused the cached prompt across reps. The 72B fully-resident rows from the first sweep are left out: a rerun with alternating order didn't reproduce them.
+The `Qwen3-235B` wheel rows are warm-only: the first rep ran cold (140 GB of model pages and the expert cache not yet warm) and is left out (`warmup = 1`, `reps = 2`). Prefill is missing from the branch rows because the server reused the cached prompt across reps. The 72B fully-resident rows from the first sweep are left out: a rerun with alternating order didn't reproduce them.
 
 ---
 

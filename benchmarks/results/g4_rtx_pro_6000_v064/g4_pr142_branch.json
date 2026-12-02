@@ -15,7 +15,7 @@
     "moe_layers": 94,
     "n_batch": 512,
     "n_layers": 94,
-    "notes": "layerstream-plugin serve, source build of PR #142 (Nix .#cuda, driver 580.82.07). vram budget pinned to the old auto value. Prefill omitted: the server reused the cached prompt across reps. Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "layerstream-plugin serve, source build of PR #142 (Nix .#cuda, driver 580.82.07). vram budget pinned to the old auto value. Prefill omitted: the server reused the cached prompt across reps. One rep dropped: its timing was invalid (decode time <= 0). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prompt_tokens": 3003,
     "reps": 2,
     "resident_layers": 52,

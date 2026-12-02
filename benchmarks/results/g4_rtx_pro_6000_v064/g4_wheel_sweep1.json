@@ -29,6 +29,7 @@
     "ttft_s": 0.95,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -61,6 +62,7 @@
     "ttft_s": 0.85,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -93,6 +95,7 @@
     "ttft_s": 0.79,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -125,6 +128,7 @@
     "ttft_s": 0.79,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -157,6 +161,7 @@
     "ttft_s": 0.79,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -189,6 +194,7 @@
     "ttft_s": 0.84,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -221,6 +227,7 @@
     "ttft_s": 12.16,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -253,6 +260,7 @@
     "ttft_s": 5.38,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -285,6 +293,7 @@
     "ttft_s": 3.72,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   }
 ]

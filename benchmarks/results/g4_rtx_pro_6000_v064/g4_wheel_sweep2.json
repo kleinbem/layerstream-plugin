@@ -29,6 +29,7 @@
     "ttft_s": 1.7,
     "vram_budget_auto": false,
     "vram_budget_mb": 49152,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -61,6 +62,7 @@
     "ttft_s": 1.71,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -93,6 +95,7 @@
     "ttft_s": 1.71,
     "vram_budget_auto": false,
     "vram_budget_mb": 49152,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -125,6 +128,7 @@
     "ttft_s": 1.71,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -157,6 +161,7 @@
     "ttft_s": 12.18,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -189,6 +194,7 @@
     "ttft_s": 6.96,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -221,6 +227,7 @@
     "ttft_s": 5.4,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -253,6 +260,7 @@
     "ttft_s": 3.74,
     "vram_budget_auto": false,
     "vram_budget_mb": 24576,
+    "warmup": null,
     "workload": "long_prompt_3k"
   },
   {
@@ -272,7 +280,7 @@
     "moe_layers": 94,
     "n_batch": 512,
     "n_layers": 94,
-    "notes": "Python wheel AutoModel (sweep2). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "Python wheel AutoModel (sweep2). Warm reps only: the first rep ran cold (140 GB model pages and expert cache not yet warm) and is excluded. Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prefill_tok_per_s": 205.2,
     "prompt_tokens": 3037,
     "reps": 2,
@@ -285,6 +293,7 @@
     "ttft_s": 14.8,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": 1,
     "workload": "long_prompt_3k"
   },
   {
@@ -304,7 +313,7 @@
     "moe_layers": 94,
     "n_batch": 512,
     "n_layers": 94,
-    "notes": "Python wheel AutoModel (sweep2). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "Python wheel AutoModel (sweep2). Warm reps only: the first rep ran cold (140 GB model pages and expert cache not yet warm) and is excluded. Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prefill_tok_per_s": 156.1,
     "prompt_tokens": 3037,
     "reps": 2,
@@ -317,6 +326,7 @@
     "ttft_s": 19.46,
     "vram_budget_auto": false,
     "vram_budget_mb": 71680,
+    "warmup": 1,
     "workload": "long_prompt_3k"
   },
   {
@@ -336,7 +346,7 @@
     "moe_layers": 94,
     "n_batch": 512,
     "n_layers": 94,
-    "notes": "Python wheel AutoModel (sweep2). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "Python wheel AutoModel (sweep2). Warm reps only: the first rep ran cold (140 GB model pages and expert cache not yet warm) and is excluded. Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prefill_tok_per_s": 125.8,
     "prompt_tokens": 3037,
     "reps": 2,
@@ -349,6 +359,7 @@
     "ttft_s": 24.14,
     "vram_budget_auto": false,
     "vram_budget_mb": 59392,
+    "warmup": 1,
     "workload": "long_prompt_3k"
   },
   {
@@ -368,7 +379,7 @@
     "moe_layers": 94,
     "n_batch": 2048,
     "n_layers": 94,
-    "notes": "Python wheel AutoModel (sweep2). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "Python wheel AutoModel (sweep2). Warm reps only: the first rep ran cold (140 GB model pages and expert cache not yet warm) and is excluded. Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prefill_tok_per_s": 319.9,
     "prompt_tokens": 3037,
     "reps": 2,
@@ -381,6 +392,7 @@
     "ttft_s": 9.49,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": 1,
     "workload": "long_prompt_3k"
   },
   {
@@ -413,6 +425,7 @@
     "ttft_s": 37.59,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
+    "warmup": null,
     "workload": "long_prompt_3k"
   }
 ]
