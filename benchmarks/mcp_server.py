@@ -37,6 +37,8 @@ DATASET_REPO = "kleinbem/layerstream-orin-nano-benchmarks"
 LOCAL_BENCHMARKS = Path(__file__).resolve().parent / "benchmarks.json"
 REPO_BENCHMARKS = Path(__file__).resolve().parent / "hf-dataset/data/benchmarks.json"
 ROUND_NUM_RE = re.compile(r"round(\d+)")
+# Orin rows stay the default view; other hardware (e.g. the Colab G4 rows) is opt-in.
+DEFAULT_HARDWARE_ID = "orin-nano-8gb-cuda"
 
 
 def _load_records() -> list[dict[str, Any]]:
@@ -87,8 +89,9 @@ def query_benchmarks(
     workload: str = "all",
     round_name: str = "all",
     limit: int = 25,
+    hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> str:
-    """Query the 185-run bare-metal Jetson Orin Nano benchmark dataset.
+    """Query the LayerStream benchmark dataset (Jetson Orin Nano by default).
 
     Args:
         model_contains: Case-insensitive substring match on model filename (e.g. '14B', 'OLMoE', '32B').
@@ -96,6 +99,7 @@ def query_benchmarks(
         workload: Workload filter ('all', 'code_edit', 'open_ended', 'prompt_heavy', 'multi_turn_prefix_reuse').
         round_name: Round filter ('all' or e.g. 'round12_v063', 'round11_v061').
         limit: Maximum rows to return (1..100).
+        hardware_id: Hardware filter ('all', 'orin-nano-8gb-cuda', 'colab-g4-rtx-pro-6000-96gb-cuda').
 
     Returns:
         Markdown table of matching benchmark rows sorted by decode_tok_per_s descending.
@@ -103,7 +107,7 @@ def query_benchmarks(
     if DF.empty:
         return "Benchmark dataset is empty."
 
-    sub = _filter_df(model_contains, engine, workload, round_name)
+    sub = _filter_df(model_contains, engine, workload, round_name, hardware_id)
     if sub.empty:
         return "No benchmark rows matched the requested filters."
 
@@ -131,19 +135,21 @@ def query_benchmarks(
 def compare_round_progression(
     model_contains: str = "Qwen2.5-14B",
     workload: str = "code_edit",
+    hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> str:
     """Compare best layerstream-plugin decode throughput and energy across rounds R2..R12.
 
     Args:
         model_contains: Substring matching the model (e.g. 'Qwen2.5-14B', 'OLMoE', 'Qwen2.5-32B', 'Qwen3-30B').
         workload: Workload name ('code_edit', 'open_ended', or 'prompt_heavy').
+        hardware_id: Hardware filter ('all', 'orin-nano-8gb-cuda', 'colab-g4-rtx-pro-6000-96gb-cuda').
 
     Returns:
         Markdown table showing peak throughput per round from earliest to Round 12 (v0.6.3).
     """
     if DF.empty:
         return "Benchmark dataset is empty."
-    sub = _filter_df(model_contains, "layerstream-plugin", workload, "all")
+    sub = _filter_df(model_contains, "layerstream-plugin", workload, "all", hardware_id)
     sub = sub[sub["decode_tok_per_s"].notna()]
     if sub.empty:
         return (
@@ -177,10 +183,13 @@ def _filter_df(
     engine: str = "all",
     workload: str = "all",
     round_name: str = "all",
+    hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> pd.DataFrame:
     if DF.empty:
         return DF
     sub = DF
+    if hardware_id and hardware_id != "all" and "hardware_id" in sub.columns:
+        sub = sub[sub["hardware_id"].fillna("").astype(str) == hardware_id]
     if model_contains.strip():
         needle = model_contains.strip().lower()
         sub = sub[sub["model"].fillna("").astype(str).str.lower().str.contains(needle, regex=False)]
@@ -194,9 +203,13 @@ def _filter_df(
 
 
 def _build_pareto_charts(
-    model_contains: str, engine: str, workload: str, round_name: str
+    model_contains: str,
+    engine: str,
+    workload: str,
+    round_name: str,
+    hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> tuple[go.Figure, go.Figure, go.Figure]:
-    sub = _filter_df(model_contains, engine, workload, round_name)
+    sub = _filter_df(model_contains, engine, workload, round_name, hardware_id)
     valid = sub[sub["decode_tok_per_s"].notna()] if not sub.empty else sub
 
     if valid.empty:
@@ -259,9 +272,13 @@ def _build_pareto_charts(
 
 
 def _explorer_table(
-    model_contains: str, engine: str, workload: str, round_name: str
+    model_contains: str,
+    engine: str,
+    workload: str,
+    round_name: str,
+    hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> pd.DataFrame:
-    sub = _filter_df(model_contains, engine, workload, round_name)
+    sub = _filter_df(model_contains, engine, workload, round_name, hardware_id)
     cols = [
         "round",
         "engine",
@@ -288,6 +305,11 @@ def build_app() -> gr.Blocks:
     workloads = ["all"] + (
         sorted(DF["workload"].dropna().astype(str).unique().tolist()) if not DF.empty else []
     )
+    hardware_ids = ["all"] + (
+        sorted(DF["hardware_id"].dropna().astype(str).unique().tolist())
+        if not DF.empty and "hardware_id" in DF.columns
+        else []
+    )
     rounds = ["all"] + (
         sorted(DF["round"].dropna().astype(str).unique().tolist(), reverse=True)
         if not DF.empty
@@ -299,7 +321,7 @@ def build_app() -> gr.Blocks:
     ) as demo:
         gr.Markdown(
             f"# ⚡ LayerStream Edge LLM Benchmarks & Live HF GGUF Fit Estimator\n"
-            f"Backed by **{len(DF)} bare-metal runs** on an **8 GB NVIDIA Jetson Orin Nano** "
+            f"Backed by **{len(_filter_df())} bare-metal runs** on an **8 GB NVIDIA Jetson Orin Nano** "
             f"([`{DATASET_REPO}`](https://huggingface.co/datasets/{DATASET_REPO})) · "
             f"**Round 12 (`v0.6.3`) Records:** `OLMoE-1B-7B` **15.08 tok/s** (`1.04 J/tok`), "
             f"`Qwen2.5-14B` **4.87 tok/s** (`3.49 J/tok`), `Qwen3-30B-A3B` **1.66 tok/s**, "
@@ -315,20 +337,23 @@ def build_app() -> gr.Blocks:
                     f_engine = gr.Dropdown(choices=engines, value="all", label="Engine")
                     f_workload = gr.Dropdown(choices=workloads, value="all", label="Workload")
                     f_round = gr.Dropdown(choices=rounds, value="all", label="Round")
+                    f_hw = gr.Dropdown(
+                        choices=hardware_ids, value=DEFAULT_HARDWARE_ID, label="Hardware"
+                    )
                 p_rss = gr.Plot(label="Throughput vs. Peak RSS")
                 with gr.Row():
                     p_energy = gr.Plot(label="Energy Efficiency (J/tok)")
                     p_prog = gr.Plot(label="Round Progression (R2 → R12)")
-                for ctrl in (f_model, f_engine, f_workload, f_round):
+                for ctrl in (f_model, f_engine, f_workload, f_round, f_hw):
                     ctrl.change(
                         _build_pareto_charts,
-                        inputs=[f_model, f_engine, f_workload, f_round],
+                        inputs=[f_model, f_engine, f_workload, f_round, f_hw],
                         outputs=[p_rss, p_energy, p_prog],
                         api_name=False,
                     )
                 demo.load(
                     _build_pareto_charts,
-                    inputs=[f_model, f_engine, f_workload, f_round],
+                    inputs=[f_model, f_engine, f_workload, f_round, f_hw],
                     outputs=[p_rss, p_energy, p_prog],
                     api_name=False,
                 )
@@ -397,12 +422,15 @@ def build_app() -> gr.Blocks:
                     q_engine = gr.Dropdown(choices=engines, value="all", label="Engine")
                     q_work = gr.Dropdown(choices=workloads, value="all", label="Workload")
                     q_round = gr.Dropdown(choices=rounds, value="all", label="Round")
+                    q_hw = gr.Dropdown(
+                        choices=hardware_ids, value=DEFAULT_HARDWARE_ID, label="Hardware"
+                    )
                     q_limit = gr.Slider(5, 100, value=25, step=5, label="Limit")
                 q_btn = gr.Button("Run Query (MCP Tool)", variant="primary")
                 q_md = gr.Markdown()
                 q_btn.click(
                     query_benchmarks,
-                    inputs=[q_model, q_engine, q_work, q_round, q_limit],
+                    inputs=[q_model, q_engine, q_work, q_round, q_limit, q_hw],
                     outputs=q_md,
                     api_name="query_benchmarks",
                 )
@@ -418,7 +446,7 @@ def build_app() -> gr.Blocks:
                 p_md = gr.Markdown()
                 p_btn.click(
                     compare_round_progression,
-                    inputs=[p_m, p_w],
+                    inputs=[p_m, p_w, q_hw],
                     outputs=p_md,
                     api_name="compare_round_progression",
                 )

@@ -103,6 +103,8 @@ def normalize_record(
         "decode_tok_per_s": rec.get("decode_tok_per_s"),
         "decode_tok_per_s_min": rec.get("decode_tok_per_s_min"),
         "decode_tok_per_s_max": rec.get("decode_tok_per_s_max"),
+        "prefill_tok_per_s": rec.get("prefill_tok_per_s"),
+        "n_batch": rec.get("n_batch"),
         "total_tok_per_s": rec.get("total_tok_per_s"),
         "total_tok_per_s_min": rec.get("total_tok_per_s_min"),
         "total_tok_per_s_max": rec.get("total_tok_per_s_max"),
