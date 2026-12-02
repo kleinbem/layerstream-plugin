@@ -23,7 +23,7 @@ use layerstream_core::ffi::{
     ls_engine_token_to_piece, ls_engine_tokenize, ls_engine_vocab_size, ls_grammar_accept,
     ls_grammar_create, ls_grammar_free, ls_probe_gpu_device, ls_probe_gpu_memory,
     ls_sample_from_logits_with_history, ls_set_log_verbose,
-    ls_verify_sample_from_logits_with_history,
+    ls_verify_sample_from_logits_with_history, ls_vram_safe_cap,
 };
 use layerstream_core::{ChatMessage, EngineConfig, GenerateOptions, KvCacheType, StreamEngine};
 use tempfile::NamedTempFile;
@@ -323,6 +323,31 @@ fn c_err(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[test]
+fn vram_safe_cap_caps_discrete_headroom_only() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    unsafe {
+        // Small discrete card: 15% of free, as before the cap.
+        let free = 7 * GIB;
+        assert_eq!(ls_vram_safe_cap(free, 8 * GIB, false), free * 85 / 100);
+        // 96 GB discrete card (Colab G4 probe): 4 GiB headroom instead of ~14 GB.
+        assert_eq!(
+            ls_vram_safe_cap(96_691 * MIB, 97_250 * MIB, false),
+            96_691 * MIB - 4 * GIB
+        );
+        // Unified memory is not capped: total/7 of a 128 GB Mac, 15% of free on an Orin.
+        assert_eq!(
+            ls_vram_safe_cap(100 * GIB, 128 * GIB, true),
+            100 * GIB - 128 * GIB / 7
+        );
+        assert_eq!(ls_vram_safe_cap(7 * GIB, 7 * GIB, true), 7 * GIB * 85 / 100);
+        // Less free memory than headroom.
+        assert_eq!(ls_vram_safe_cap(256 * MIB, 8 * GIB, false), 0);
+        assert_eq!(ls_vram_safe_cap(0, 0, true), 0);
+    }
 }
 
 #[test]

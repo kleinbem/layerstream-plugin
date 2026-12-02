@@ -161,6 +161,8 @@ uint32_t ls_engine_n_ctx(const ls_engine * eng);
 void ls_engine_set_cancel(ls_engine * eng, bool cancel);
 void ls_engine_set_cancel_cb(ls_engine * eng, ls_cancel_check_cb cb, const void * user_data);
 bool ls_probe_gpu_memory(bool use_gpu, uint64_t * out_free_bytes, uint64_t * out_total_bytes);
+/** Largest auto VRAM budget (before KV/scratch/slot reserves) for the probed free/total GPU memory. */
+uint64_t ls_vram_safe_cap(uint64_t free_bytes, uint64_t total_bytes, bool unified_memory);
 bool ls_probe_gpu_device(
     bool use_gpu,
     uint64_t * out_free_bytes,
