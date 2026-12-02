@@ -270,6 +270,14 @@ def test_mcp_server_benchmark_queries() -> None:
     assert "235B" not in mcp.query_benchmarks("235B", "all", "all", "all", 10)
     g4 = mcp.query_benchmarks("235B", "all", "all", "all", 10, "colab-g4-rtx-pro-6000-96gb-cuda")
     assert "Qwen3-235B" in g4
+    g4_prog = mcp.compare_round_progression(
+        "Qwen3-235B", "long_prompt_3k", "colab-g4-rtx-pro-6000-96gb-cuda"
+    )
+    assert "g4_rtx_pro_6000_v064" in g4_prog
+    assert "No `layerstream-plugin` rows" in mcp.compare_round_progression(
+        "Qwen3-235B", "long_prompt_3k"
+    )
+    assert mcp.build_app() is not None
 
 
 @pytest.mark.skipif(

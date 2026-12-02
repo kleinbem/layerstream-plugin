@@ -446,7 +446,7 @@ def build_app() -> gr.Blocks:
                 p_md = gr.Markdown()
                 p_btn.click(
                     compare_round_progression,
-                    inputs=[p_m, p_w],
+                    inputs=[p_m, p_w, q_hw],
                     outputs=p_md,
                     api_name="compare_round_progression",
                 )
