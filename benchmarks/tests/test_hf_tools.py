@@ -92,6 +92,13 @@ def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path
         if row.get("engine") == "layerstream-plugin":
             assert row.get("engine_version") != "0.1.0"
 
+    g4 = [r for r in records if r.get("round") == "g4_rtx_pro_6000_v064"]
+    assert g4, "expected Colab G4 records"
+    for row in g4:
+        assert row["hardware_id"] == "colab-g4-rtx-pro-6000-96gb-cuda"
+        assert row["workload"] == "long_prompt_3k"
+        assert row["n_batch"] in (256, 512, 1024, 2048, 4096)
+
 
 def test_export_hf_dataset_strict_clean_host_rejects_dirty_swap(tmp_path: Path) -> None:
     round_dir = tmp_path / "results/round99_test"
@@ -258,6 +265,11 @@ def test_mcp_server_benchmark_queries() -> None:
 
     prog = mcp.compare_round_progression("Qwen2.5-14B", "code_edit")
     assert "round12_v063" in prog
+
+    # Other hardware is opt-in: the default Orin view must not show the G4 rows.
+    assert "235B" not in mcp.query_benchmarks("235B", "all", "all", "all", 10)
+    g4 = mcp.query_benchmarks("235B", "all", "all", "all", 10, "colab-g4-rtx-pro-6000-96gb-cuda")
+    assert "Qwen3-235B" in g4
 
 
 @pytest.mark.skipif(

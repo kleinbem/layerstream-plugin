@@ -31,7 +31,7 @@ configs:
 
 **Source code & `v0.6.3` release:** [github.com/kleinbem/layerstream-plugin](https://github.com/kleinbem/layerstream-plugin) ([`v0.6.3` releases](https://github.com/kleinbem/layerstream-plugin/releases/tag/v0.6.3) · [engineering details](https://github.com/kleinbem/layerstream-plugin/blob/main/docs/DETAILS.md)) · **Interactive Gradio + MCP Explorer:** [kleinbem/layerstream-benchmarks Space](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) · **Collection:** [LayerStream Edge LLM Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46)
 
-Reproducible bare-metal benchmark dataset (**185 normalized runs, 81 columns** in Parquet + JSON + JSONL, plus reproduction scripts in `scripts/`) comparing **five** inference approaches on an **8 GB NVIDIA Jetson Orin Nano** running oversized dense and sparse MoE models (**7B MoE, 14B at 8.37 GiB, 30B-A3B MoE at 17.3 GiB, and 32B at 18.49 GiB — 2.53× total system RAM**):
+Reproducible bare-metal benchmark dataset (**211 normalized runs, 85 columns** in Parquet + JSON + JSONL, plus reproduction scripts in `scripts/`) comparing **five** inference approaches on an **8 GB NVIDIA Jetson Orin Nano** running oversized dense and sparse MoE models (**7B MoE, 14B at 8.37 GiB, 30B-A3B MoE at 17.3 GiB, and 32B at 18.49 GiB — 2.53× total system RAM**):
 
 1. **`layerstream-plugin`** (`163` rows across iterative tuning rounds R2–R12: R2–R8 on `v0.1.0`, R9 on `v0.2.1`, R10–R11 on `v0.6.0`/`v0.6.1`, **R12 on `v0.6.3`** built with **CUDA 13.4 + GCC 16.2 + C++23 + `llama.cpp 1.1.0`**; `v0.6.3` restores the 2 GiB Edge MoE expert cache cap, adds a pure-Rust `cargo xtask bench-round` + `zram` physical-memory preflight guard, and shrinks the `aarch64` CUDA wheel to `73.13 MiB` — setting all-time clean-host records across `OLMoE-1B-7B` at **`15.077 tok/s`** (`1.04 J/tok`, `100%` cache hit, `0 MiB` swap), `Qwen2.5-14B b5400` at **`4.873 tok/s`** (`code_edit`, `3.49 J/tok`), **`1.702 tok/s`** (`open_ended`), and **`0.987 tok/s`** (`prompt_heavy`, `+100.6%`), `Qwen3-30B-A3B` at **`1.662 tok/s`** (`9.09 J/tok`, `0 MiB` swap), and `Qwen2.5-32B` at **`1.588 tok/s`** `code_edit` and **`0.381 tok/s`** `prompt_heavy` (`+24.5%`)) — Native Rust + stock unpatched `llama.cpp` with page-aligned `O_DIRECT → cudaHostAlloc` async ping-pong GPU streaming, auto-sized hybrid partial-residency, sparse MoE active-expert streaming + scan-resistant TinyLFU hot-expert RAM cache, and speculative verification (n-gram, external draft, and built-in MTP).
 2. **Stock `llama.cpp`** (`0693dbfb`, CUDA `sm_87`, `12` rows) — Standard `mmap` + `-ngl` / `-ot exps=CPU` partial offload (also representing the underlying GGUF runtime used by Ollama and LM Studio).
@@ -137,10 +137,28 @@ Every row was measured directly on bare metal with `VmHWM` peak RSS, `/proc/memi
 
 ---
 
-## 5. Dataset Schema (81 Columns), Data Studio SQL & Reproduction
+## 5. Large Discrete GPU: RTX PRO 6000 Blackwell 96 GB (Colab G4)
 
-Each of the **185 rows** in `data/train-00000-of-00001.parquet` (`benchmarks.json`, `benchmarks.jsonl`) includes:
-`round`, `source_file`, `hardware`, `hardware_id`, `engine`, `engine_version`, `git_rev`, `backend_name`, `mode`, `status`, `model`, `draft_model`, `workload`, `chat_template_applied`, `warmup`, `reps`, `temperature`, `seed`, `threads`, `kv_cache_type`, `vram_budget_auto`, `vram_budget_mb`, `prompt_tokens`, `completion_tokens`, `load_time_s`, `ttft_s`, `ttft_s_min`, `ttft_s_max`, `decode_time_s`, `total_time_s`, `decode_tok_per_s`, `decode_tok_per_s_min`, `decode_tok_per_s_max`, `total_tok_per_s`, `total_tok_per_s_min`, `total_tok_per_s_max`, `sweeps`, `drafted_tokens`, `accepted_tokens`, `draft_acceptance_rate`, `tokens_per_sweep`, `mtp_layers`, `rs_rollback_max`, `resident_layers`, `streamed_layers`, `n_layers`, `resident_mib`, `slot_mib`, `expert_slot_mib`, `io_mib_read`, `pread_mib_s`, `effective_io_mib_s`, `expert_cache_hits`, `expert_cache_misses`, `expert_cache_hit_rate`, `expert_cache_mib_saved`, `moe_layers`, `moe_active_streaming`, `uma_zero_copy`, `is_unified_memory`, `direct_io_active`, `peak_rss_mib`, `current_rss_mib`, `mem_avail_before_mib`, `mem_avail_after_mib`, `swap_delta_mib`, `cuda_max_allocated_mib`, `page_cache_delta_mib`, `page_cache_delta_since_start_mib`, `idle_watts`, `avg_watts`, `net_watts`, `joules_per_tok`, `net_joules_per_tok`, `turn1_prompt_tokens`, `turn1_ttft_s`, `turn2_prompt_tokens`, `turn2_ttft_s`, `ttft_speedup_x`, `notes`, `output_preview`.
+26 rows (`hardware_id = colab-g4-rtx-pro-6000-96gb-cuda`, round `g4_rtx_pro_6000_v064`, workload `long_prompt_3k`), used to tune the discrete-GPU profile in [PR #142](https://github.com/kleinbem/layerstream-plugin/pull/142). Each row has the same ~3k-token prompt at temperature 0. The wheel rows come from `layerstream` `v0.6.4`. The branch rows come from a source build of #142 (Nix `.#cuda`, host driver 580.82.07).
+
+**Caveat:** the Colab VM has 176 GB RAM, so GGUF reads for streamed layers mostly hit the page cache. Decode and prefill rates here are not disk-bound and don't compare with the Orin NVMe rows. The Space shows these rows only when the Hardware filter is set to them.
+
+| Model | Setting | Resident layers | Decode (`tok/s`) | Prefill (`tok/s`) |
+|---|---|---:|---:|---:|
+| `Qwen2.5-72B` Q4_K_M | 24 GB budget, batch 512 → 1024 | 37 → 37 | 0.86 → 0.87 | 249 → 437 |
+| `Qwen2.5-72B` Q4_K_M | fully resident, batch 512 | 80 | 35.0 | 1,779 |
+| `Qwen3-235B-A22B` Q4_K_M | budget 58 / 70 / 82 GB | 35 / 44 / 52 | 2.12 / 2.58 / 3.31 | 126 / 156 / 205 |
+| `Qwen3-235B-A22B` Q4_K_M | #142 branch, old vs. new auto budget (82 → 92.6 GB) | 52 → 59 | 3.67 → 4.68 | — |
+| `Qwen3-235B-A22B` Q4_K_M | `moe_active_streaming=False` | 52 | 0.28 | 81 |
+
+Prefill is missing from the branch rows because the server reused the cached prompt across reps. The 72B fully-resident rows from the first sweep are left out: a rerun with alternating order didn't reproduce them.
+
+---
+
+## 6. Dataset Schema (85 Columns), Data Studio SQL & Reproduction
+
+Each of the **211 rows** (185 Orin Nano, 26 Colab G4) in `data/train-00000-of-00001.parquet` (`benchmarks.json`, `benchmarks.jsonl`) includes:
+`round`, `source_file`, `hardware`, `hardware_id`, `engine`, `engine_version`, `git_rev`, `backend_name`, `mode`, `status`, `model`, `draft_model`, `workload`, `chat_template_applied`, `warmup`, `reps`, `temperature`, `seed`, `threads`, `kv_cache_type`, `vram_budget_auto`, `vram_budget_mb`, `prompt_tokens`, `completion_tokens`, `load_time_s`, `ttft_s`, `ttft_s_min`, `ttft_s_max`, `decode_time_s`, `total_time_s`, `decode_tok_per_s`, `decode_tok_per_s_min`, `decode_tok_per_s_max`, `prefill_tok_per_s`, `n_batch`, `total_tok_per_s`, `total_tok_per_s_min`, `total_tok_per_s_max`, `sweeps`, `drafted_tokens`, `accepted_tokens`, `draft_acceptance_rate`, `tokens_per_sweep`, `mtp_layers`, `rs_rollback_max`, `resident_layers`, `streamed_layers`, `n_layers`, `resident_mib`, `slot_mib`, `expert_slot_mib`, `io_mib_read`, `pread_mib_s`, `effective_io_mib_s`, `expert_cache_hits`, `expert_cache_misses`, `expert_cache_hit_rate`, `expert_cache_mib_saved`, `moe_layers`, `moe_active_streaming`, `uma_zero_copy`, `is_unified_memory`, `direct_io_active`, `peak_rss_mib`, `current_rss_mib`, `mem_avail_before_mib`, `mem_avail_after_mib`, `swap_used_before_mib`, `swap_delta_mib`, `dirty_swap_override`, `cuda_max_allocated_mib`, `page_cache_delta_mib`, `page_cache_delta_since_start_mib`, `idle_watts`, `avg_watts`, `net_watts`, `joules_per_tok`, `net_joules_per_tok`, `turn1_prompt_tokens`, `turn1_ttft_s`, `turn2_prompt_tokens`, `turn2_ttft_s`, `ttft_speedup_x`, `notes`, `output_preview`.
 
 ### Instant Query via Hugging Face Data Studio / DuckDB / Polars
 
