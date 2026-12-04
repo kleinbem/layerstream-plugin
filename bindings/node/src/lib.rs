@@ -1112,7 +1112,10 @@ impl NativeAutoModel {
 
                 worker_shared.finish_producer(res, &last_summary);
             })
-            .map_err(|e| generic_err(format!("failed to start stream worker thread: {e}")))?;
+            .map_err(|e| {
+                shared.mark_worker_exited();
+                generic_err(format!("failed to start stream worker thread: {e}"))
+            })?;
 
         Ok(NativeTokenStream { shared })
     }
