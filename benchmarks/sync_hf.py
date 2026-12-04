@@ -72,6 +72,7 @@ def main() -> None:
         str(args.results_dir),
         "--out-dir",
         str(args.dataset_dir),
+        "--require-parquet",
     ]
     if not args.allow_dirty_swap:
         export_cmd.append("--strict-clean-host")

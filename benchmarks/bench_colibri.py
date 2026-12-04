@@ -156,27 +156,36 @@ def main() -> int:
             proc = subprocess.Popen(  # noqa: S603 — explicit argv list invoking colibri binary
                 [
                     str(args.colibri_bin),
+                    "run",
                     "--model",
                     str(args.model),
-                    "--prompt",
-                    prompt,
-                    "--max-tokens",
+                    "--ngen",
                     str(max_toks),
                     *args.extra_arg,
+                    prompt,
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            while proc.poll() is None:
-                rss = read_proc_kb(f"/proc/{proc.pid}/status", "VmHWM:") / 1024.0
-                peak_rss_mib = max(peak_rss_mib, rss)
-                if time.monotonic() - t0 > args.timeout:
-                    proc.kill()
-                    status = f"timeout_{args.timeout}s"
-                    break
-                time.sleep(0.2)
-            out_s, err_s = proc.communicate(timeout=5)
+
+            def _poll_rss() -> None:
+                nonlocal peak_rss_mib
+                while not stop_evt.is_set() and proc.poll() is None:
+                    rss = read_proc_kb(f"/proc/{proc.pid}/status", "VmHWM:") / 1024.0
+                    peak_rss_mib = max(peak_rss_mib, rss)
+                    time.sleep(0.2)
+
+            rss_t = threading.Thread(target=_poll_rss, daemon=True)
+            rss_t.start()
+            try:
+                out_s, err_s = proc.communicate(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out_s, err_s = proc.communicate()
+                status = f"timeout_{args.timeout}s"
+            finally:
+                rss_t.join(timeout=1)
             stdout_txt = out_s or ""
             stderr_txt = err_s or ""
             if status == "ok" and proc.returncode != 0:
