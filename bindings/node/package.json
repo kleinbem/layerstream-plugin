@@ -52,7 +52,7 @@
     "node": ">=26"
   },
   "devDependencies": {
-    "typescript": "^5.9.0"
+    "typescript": "^7.0.2"
   },
   "scripts": {
     "build": "node scripts/build-native.mjs --release",
