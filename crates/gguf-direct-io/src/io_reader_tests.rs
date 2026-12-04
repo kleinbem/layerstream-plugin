@@ -75,15 +75,26 @@ mod adaptive_cache_tests {
         let mut auto_cache = ExpertSliceCache::new_auto_with_initial_budget(16);
         // Increasing or equal budget is a no-op
         auto_cache.apply_pressure_budget(32);
-        auto_cache.insert(k1, b"abcd");
-        auto_cache.insert(k2, b"efgh");
+        auto_cache.insert_without_pressure_check(k1, b"abcd");
+        auto_cache.insert_without_pressure_check(k2, b"efgh");
         assert_eq!(auto_cache.used_bytes(), 8);
+
+        // Budget drops while still >= current usage -> capacity shrinks without dropping existing entries
+        auto_cache.apply_pressure_budget(12);
+        assert_eq!(auto_cache.used_bytes(), 8);
+        let k3 = SliceKey {
+            shard_idx: 0,
+            file_offset: 8,
+            len: 5,
+        };
+        auto_cache.insert_without_pressure_check(k3, b"ijklm");
+        assert!(auto_cache.used_bytes() <= 12);
 
         // Budget drops below current usage -> cache trims
         auto_cache.apply_pressure_budget(4);
         assert_eq!(auto_cache.used_bytes(), 0);
         // Budget drops to 0 -> cache clears completely
-        auto_cache.insert(k1, b"ab");
+        auto_cache.insert_without_pressure_check(k1, b"ab");
         auto_cache.apply_pressure_budget(0);
         assert_eq!(auto_cache.used_bytes(), 0);
         assert_eq!(auto_cache.ensure_budget(), 0);
@@ -288,6 +299,8 @@ mod tests {
 
         let mut pool = LayerIoPool::new(index, false).unwrap();
         pool.sparse_direct_io = false;
+        pool.workers = ScopedWorkerPool::new(4);
+        *pool.expert_cache.lock() = ExpertSliceCache::new(Some(64 * 1024));
 
         let reqs = [
             ("t0", 128u64, 0usize, 4096usize, 0u32),
@@ -352,8 +365,9 @@ mod tests {
         let shard_path = dir.path().join("layer_test.gguf");
         let mut payload = vec![0u8; 64 * 1024];
         for (i, b) in payload.iter_mut().enumerate() {
-            *b = ((i * 13) ^ (i >> 5)) as u8;
+            *b = ((i * 13) ^ (i >> 5) ^ (i >> 12)) as u8;
         }
+        assert_ne!(&payload[4096..8192], &payload[12288..16384]);
         std::fs::File::create(&shard_path)
             .unwrap()
             .write_all(&payload)
@@ -493,6 +507,7 @@ mod tests {
         let pool =
             LayerIoPool::new_with_options(make_index(&shard_path), false, Some(1), Some(64 * 1024))
                 .unwrap();
+        *pool.expert_cache.lock() = ExpertSliceCache::new(Some(64 * 1024));
         let mut dst = vec![0u8; 4096];
         pool.load_slices_into(&[("blk.0.w0", 0, 0, 4096, 0)], &mut dst)
             .unwrap();
@@ -505,12 +520,24 @@ mod tests {
         let pool2 =
             LayerIoPool::new_with_options(make_index(&shard_path), false, Some(1), Some(64 * 1024))
                 .unwrap();
+        *pool2.expert_cache.lock() = ExpertSliceCache::new(Some(64 * 1024));
         let warmed = pool2.warm_expert_profile(&prof_path).unwrap();
         assert_eq!(warmed, 1);
+        let before2 = pool2.stats();
+        let mut dst_warm = vec![0u8; 4096];
+        pool2
+            .load_slices_into(&[("blk.0.w0", 0, 0, 4096, 0)], &mut dst_warm)
+            .unwrap();
+        let after2 = pool2.stats();
+        assert_eq!(dst_warm, &payload[4096..8192]);
+        assert_eq!(after2.cache_hits - before2.cache_hits, 1);
+        assert_eq!(after2.bytes_read, before2.bytes_read);
+
         // Zero-budget pool skips warming cleanly.
         let pool_zero =
             LayerIoPool::new_with_options(make_index(&shard_path), false, Some(1), Some(0))
                 .unwrap();
+        *pool_zero.expert_cache.lock() = ExpertSliceCache::new(Some(0));
         assert_eq!(pool_zero.warm_expert_profile(&prof_path).unwrap(), 0);
 
         // 3. Missing shard file after index open triggers LayerIoPool::new Io error.
@@ -577,6 +604,7 @@ mod tests {
         };
         let mut short_pool =
             LayerIoPool::new_with_options(short_idx, false, Some(2), Some(0)).unwrap();
+        short_pool.workers = ScopedWorkerPool::new(2);
         short_pool.moe_io_threads = 2;
         short_pool.profile_enabled = true;
         short_pool.bytes_read.store(4096, Ordering::Relaxed);
@@ -593,51 +621,65 @@ mod tests {
                 .is_err()
         );
 
-        // 7. io_uring bad-fd CQE error path (EBADF) returns false cleanly on Linux.
+        // 7. io_uring bad-fd CQE error path (EBADF) submits a read and returns false cleanly on Linux.
         #[cfg(target_os = "linux")]
         if let Some(mut reader) = crate::uring::UringReader::try_new() {
-            let mut buf = vec![0u8; 4096];
-            assert!(!reader.read_aligned_span(-1, &mut buf, 0, 4096));
+            let mut buf = AlignedBuf::new(crate::uring::URING_SPLIT_MIN_BYTES).unwrap();
+            assert!(!reader.read_aligned_span(
+                -1,
+                buf.as_mut_slice(crate::uring::URING_SPLIT_MIN_BYTES),
+                0,
+                crate::uring::URING_SPLIT_MIN_BYTES,
+            ));
         }
 
-        // 8. O_DIRECT fallback warning when opening a shard on tmpfs (/dev/shm) with prefer_direct_io=true.
+        // 8. Smoke-test opening a shard on /dev/shm with prefer_direct_io=true (falls back to
+        //    buffered I/O on kernels where tmpfs rejects O_DIRECT; succeeds directly on newer kernels).
         #[cfg(target_os = "linux")]
-        if std::path::Path::new("/dev/shm").is_dir() {
-            let shm_path = std::path::PathBuf::from(format!(
-                "/dev/shm/.layerstream-direct-test-{}.bin",
-                std::process::id()
-            ));
+        if std::path::Path::new("/dev/shm").is_dir()
+            && let Ok(shm_dir) = tempfile::tempdir_in("/dev/shm")
+        {
+            let shm_path = shm_dir.path().join("direct_test.bin");
             if std::fs::write(&shm_path, [0u8; 4096]).is_ok() {
-                let opened = LayerIoPool::new(make_index(&shm_path), true);
-                let _ = std::fs::remove_file(&shm_path);
-                assert!(opened.is_ok());
+                let pool = LayerIoPool::new(make_index(&shm_path), true).unwrap();
+                let _ = pool.stats().direct_io_active;
             }
         }
 
-        // Direct call to read_sparse_span_into_disjoint_ptr with undersized dst hits OutOfBounds.
-        let mut scratch = AlignedBuf::new(4096).unwrap();
-        let bad_span = CoalescedSpan {
-            shard_idx: 0,
-            aligned_offset: 0,
-            aligned_len: 4096,
-            valid_len: 4096,
-            slices: vec![crate::gguf_index::SpanSlice {
-                span_offset: 0,
-                dst_offset: 16,
-                len: 32,
-                tensor_idx: 0,
-            }],
-        };
+        // Undersized destination buffer fails closed via load_slices_into on all platforms.
         let mut tiny = [0u8; 16];
         assert!(matches!(
-            short_pool.read_sparse_span_into_disjoint_ptr(
-                &bad_span,
-                &mut scratch,
-                tiny.as_mut_ptr(),
-                tiny.len(),
-            ),
+            short_pool.load_slices_into(&[("blk.0.e0", 0, 16, 32, 0)], &mut tiny),
             Err(GgufIoError::OutOfBounds(_))
         ));
+
+        // Direct call to single-slice buffered read_sparse_span_into_disjoint_ptr with undersized dst hits OutOfBounds.
+        #[cfg(target_os = "linux")]
+        {
+            short_pool.sparse_direct_io = false;
+            let mut scratch = AlignedBuf::new(4096).unwrap();
+            let bad_span = CoalescedSpan {
+                shard_idx: 0,
+                aligned_offset: 0,
+                aligned_len: 4096,
+                valid_len: 4096,
+                slices: vec![crate::gguf_index::SpanSlice {
+                    span_offset: 0,
+                    dst_offset: 16,
+                    len: 32,
+                    tensor_idx: 0,
+                }],
+            };
+            assert!(matches!(
+                short_pool.read_sparse_span_into_disjoint_ptr(
+                    &bad_span,
+                    &mut scratch,
+                    tiny.as_mut_ptr(),
+                    tiny.len(),
+                ),
+                Err(GgufIoError::OutOfBounds(_))
+            ));
+        }
         // Drop `short_pool` with `profile_enabled = true`, `bytes_read > 0`, `hits = misses = 0`.
         drop(short_pool);
     }

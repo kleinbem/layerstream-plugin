@@ -614,6 +614,7 @@ impl LayerIoPool {
         let mut miss_meta: Vec<(SliceKey, usize, usize)> = Vec::new();
         let cache_enabled = {
             let mut cache = self.expert_cache.lock();
+            cache.maybe_trim_for_memory_pressure();
             let budget = cache.ensure_budget();
             if budget > 0 {
                 let mut hits = 0u64;
