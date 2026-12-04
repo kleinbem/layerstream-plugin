@@ -265,8 +265,10 @@ class ModelManager {
     this._models = new Map();
     this._owned = new Set();
     this._loadingModels = new Map();
+    this._pendingResolves = new Set();
     this._defaultId = null;
     this._initPromise = null;
+    this._closed = false;
 
     if (
       initialModel &&
@@ -306,47 +308,61 @@ class ModelManager {
   }
 
   async resolve(requestedModel) {
-    await this._ensureInitialLoaded();
-    const key = requestedModel || this._defaultId;
-    if (!key) {
-      throw new RangeError(
-        "No model specified; pass `model` to new OpenAI({ model }) or `create({ model })`",
-      );
+    if (this._closed) {
+      throw new Error("OpenAI client is closed");
     }
-    const existing = this._models.get(key);
-    if (existing?.isLoaded) {
-      return { modelId: key, engine: existing };
-    }
-    if (!existing && this._models.size === 1 && this._defaultId) {
-      const def = this._models.get(this._defaultId);
-      if (def?.isLoaded && (!requestedModel || requestedModel === def.modelPath)) {
-        return { modelId: this._defaultId, engine: def };
+    const rp = (async () => {
+      await this._ensureInitialLoaded();
+      if (this._closed) {
+        throw new Error("OpenAI client is closed");
       }
-    }
-
-    let inFlight = this._loadingModels.get(key);
-    if (!inFlight) {
-      const p = (async () => {
-        try {
-          const loaded = await AutoModel.fromPretrained(key, this._openOptions);
-          this._models.set(key, loaded);
-          this._owned.add(key);
-          if (!this._defaultId) {
-            this._defaultId = key;
-          }
-          return loaded;
-        } finally {
-          if (this._loadingModels.get(key) === p) {
-            this._loadingModels.delete(key);
-          }
+      const key = requestedModel || this._defaultId;
+      if (!key) {
+        throw new RangeError(
+          "No model specified; pass `model` to new OpenAI({ model }) or `create({ model })`",
+        );
+      }
+      const existing = this._models.get(key);
+      if (existing?.isLoaded) {
+        return { modelId: key, engine: existing };
+      }
+      if (!existing && this._models.size === 1 && this._defaultId) {
+        const def = this._models.get(this._defaultId);
+        if (def?.isLoaded && (!requestedModel || requestedModel === def.modelPath)) {
+          return { modelId: this._defaultId, engine: def };
         }
-      })();
-      this._loadingModels.set(key, p);
-      inFlight = p;
-    }
+      }
 
-    const loaded = await inFlight;
-    return { modelId: key, engine: loaded };
+      let inFlight = this._loadingModels.get(key);
+      if (!inFlight) {
+        const p = (async () => {
+          try {
+            const loaded = await AutoModel.fromPretrained(key, this._openOptions);
+            this._models.set(key, loaded);
+            this._owned.add(key);
+            if (!this._defaultId) {
+              this._defaultId = key;
+            }
+            return loaded;
+          } finally {
+            if (this._loadingModels.get(key) === p) {
+              this._loadingModels.delete(key);
+            }
+          }
+        })();
+        this._loadingModels.set(key, p);
+        inFlight = p;
+      }
+
+      const loaded = await inFlight;
+      return { modelId: key, engine: loaded };
+    })();
+    this._pendingResolves.add(rp);
+    try {
+      return await rp;
+    } finally {
+      this._pendingResolves.delete(rp);
+    }
   }
 
   async listModels() {
@@ -361,13 +377,18 @@ class ModelManager {
   }
 
   async _drainInFlight() {
-    while (this._initPromise || this._loadingModels.size > 0) {
-      const pending = [this._initPromise, ...this._loadingModels.values()].filter(Boolean);
+    while (this._initPromise || this._loadingModels.size > 0 || this._pendingResolves.size > 0) {
+      const pending = [
+        this._initPromise,
+        ...this._loadingModels.values(),
+        ...this._pendingResolves,
+      ].filter(Boolean);
       await Promise.allSettled(pending);
     }
   }
 
   async unloadAll() {
+    this._closed = true;
     await this._drainInFlight();
 
     let firstError = null;
