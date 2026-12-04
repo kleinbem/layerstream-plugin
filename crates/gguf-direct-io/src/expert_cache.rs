@@ -81,6 +81,9 @@ impl ExpertSliceCache {
             }
             return;
         }
+        if let Some(cache) = self.cache.as_mut() {
+            cache.set_capacity(new_budget as u64);
+        }
         if used > new_budget {
             let est_items = (new_budget / (256 * 1024)).max(16);
             self.cache = Some(QuickCache::with_weighter(
@@ -96,7 +99,7 @@ impl ExpertSliceCache {
         }
     }
 
-    fn maybe_trim_for_memory_pressure(&mut self) {
+    pub(crate) fn maybe_trim_for_memory_pressure(&mut self) {
         if self.explicit_budget {
             return;
         }
@@ -147,6 +150,17 @@ impl ExpertSliceCache {
             budget_bytes: Some(initial_budget),
             last_pressure_check: Some(Instant::now()),
             cache: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_without_pressure_check(&mut self, key: SliceKey, bytes: &[u8]) {
+        let budget = self.ensure_budget();
+        if budget == 0 || bytes.is_empty() || bytes.len() > budget / 2 {
+            return;
+        }
+        if let Some(cache) = self.ensure_cache() {
+            cache.insert(key, bytes.to_vec());
         }
     }
 
