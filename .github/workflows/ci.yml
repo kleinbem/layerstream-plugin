@@ -421,7 +421,10 @@ jobs:
           {
             echo "### Rust Bundle B Coverage (core, server, ffi, plugin)"
             echo '```'
-            cargo llvm-cov --locked -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --summary-only --show-missing-lines --fail-under-lines 86.7 -- --test-threads 1 | tee /tmp/cov_b.txt /dev/stderr
+            cargo llvm-cov --locked -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --no-report -- --test-threads 1
+            # Remove unexecuted cdylib so llvm-cov resolves #[no_mangle] C ABI symbols from c_abi instead of zero-count .so.
+            rm -f target/llvm-cov-target/debug/liblayerstream_ffi*.so target/llvm-cov-target/debug/deps/liblayerstream_ffi*.so
+            cargo llvm-cov report -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --summary-only --show-missing-lines --fail-under-lines 86.7 | tee /tmp/cov_b.txt /dev/stderr
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           python3 - <<'PY'
