@@ -155,7 +155,7 @@
             CUDAToolkit_ROOT = "${cudaMerged}";
             CMAKE_CUDA_COMPILER = "${cudaPkgs.cuda_nvcc}/bin/nvcc";
             CMAKE_CUDA_HOST_COMPILER = "${cudaPkgs.backendStdenv.cc}/bin/g++";
-            CMAKE_CUDA_ARCHITECTURES = if isAarch64 then "87" else "89;120a";
+            CMAKE_CUDA_ARCHITECTURES = if isAarch64 then "87" else "80;86;89;120a";
             LD_LIBRARY_PATH =
               lib.makeLibraryPath [
                 (lib.getLib cudaPkgs.cuda_cudart)

@@ -16,4 +16,6 @@ bindings/python/python/layerstream/*.pyd
 bindings/python/python/layerstream/_backends/
 bindings/python-cuda12/python/layerstream_cuda12/_backends/
 bindings/python-cuda12/build/
+bindings/python-cuda13/python/layerstream_cuda13/_backends/
+bindings/python-cuda13/build/
 benchmarks/hf-dataset/data/
