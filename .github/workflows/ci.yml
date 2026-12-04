@@ -421,8 +421,9 @@ jobs:
           {
             echo "### Rust Bundle B Coverage (core, server, ffi, plugin)"
             echo '```'
-            cargo llvm-cov --locked -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --no-report -- --test-threads 1
-            # Remove unexecuted cdylib so llvm-cov resolves #[no_mangle] C ABI symbols from c_abi instead of zero-count .so.
+            cargo llvm-cov --locked -p layerstream-core -p layerstream-server -p layerstream-plugin --no-report -- --test-threads 1
+            # Build/run only c_abi for layerstream-ffi; its empty --lib test binary produces mismatched 0-count CFG records.
+            cargo llvm-cov --locked -p layerstream-ffi --test c_abi --no-report -- --test-threads 1
             rm -f target/llvm-cov-target/debug/liblayerstream_ffi*.so target/llvm-cov-target/debug/deps/liblayerstream_ffi*.so
             cargo llvm-cov report -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --summary-only --show-missing-lines --fail-under-lines 86.7 | tee /tmp/cov_b.txt /dev/stderr
             echo '```'
