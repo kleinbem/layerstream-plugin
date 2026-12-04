@@ -5,6 +5,7 @@ import enum
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -109,6 +110,19 @@ def test_stream_tag_parser_never_panics_on_arbitrary_unicode(raw: str, cuts: lis
     assert all(e["type"] in ("content", "reasoning", "tool_call") for e in out)
 
 
+@pytest.fixture(scope="module")
+def _json_model(synthetic_json_gguf: Path) -> Iterator[AutoModel]:
+    with AutoModel.from_pretrained(
+        str(synthetic_json_gguf),
+        use_gpu=False,
+        ctx_size=512,
+        batch_size=64,
+        vram_budget_mb=0,
+        prefer_direct_io=False,
+    ) as model:
+        yield model
+
+
 @given(
     req_count=st.integers(min_value=1, max_value=4),
     str_max=st.integers(min_value=1, max_value=12),
@@ -117,6 +131,7 @@ def test_stream_tag_parser_never_panics_on_arbitrary_unicode(raw: str, cuts: lis
 )
 @settings(max_examples=50)
 def test_json_schema_to_gbnf_properties(
+    _json_model: AutoModel,
     req_count: int,
     str_max: int,
     arr_max: int,
@@ -152,6 +167,7 @@ def test_json_schema_to_gbnf_properties(
     assert gbnf.startswith("root ::= ws ")
     for key in required:
         assert key in gbnf
+    _json_model.generate("a b", max_tokens=1, grammar=gbnf)
 
 
 @pytest.mark.parametrize(
@@ -239,25 +255,30 @@ async def test_native_pytest_asyncio_cancellation_and_pep649_dataclasses(
         assert isinstance(obj.sub, SubItem) and isinstance(obj.sub.active, bool)
         assert obj.kind in ("v1", "v2")
 
-        # Task cancellation during async streaming must cleanly close the stream without hanging.
-        stream = await client.chat.completions.create(
-            messages=[{"role": "user", "content": "a b c"}],
-            max_tokens=512,
-            stream=True,
+        # Task cancellation while awaiting stream data must cleanly close the stream without hanging.
+        stream = await asyncio.wait_for(
+            client.chat.completions.create(
+                messages=[{"role": "user", "content": "a b c"}],
+                max_tokens=512,
+                stream=True,
+            ),
+            timeout=10.0,
         )
-        first_chunk = asyncio.Event()
+        reading = asyncio.Event()
 
         async def _consume_until_cancelled() -> None:
             async with stream as s:
-                async for chunk in s:
+                it = aiter(s)
+                first = await anext(it)
+                assert first.object == "chat.completion.chunk"
+                while True:
+                    reading.set()
+                    chunk = await anext(it)
                     assert chunk.object == "chat.completion.chunk"
-                    delta = chunk.choices[0].delta
-                    if delta.content or delta.reasoning_content:
-                        first_chunk.set()
-                        await asyncio.sleep(0)
 
         consumer = asyncio.create_task(_consume_until_cancelled())
-        await asyncio.wait_for(first_chunk.wait(), timeout=10.0)
+        await asyncio.wait_for(reading.wait(), timeout=10.0)
+        await asyncio.sleep(0)
         consumer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(consumer, timeout=10.0)
