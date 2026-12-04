@@ -262,11 +262,13 @@ def main() -> None:
                 "decode_time_s": round(eval_s, 3),
                 "total_time_s": round(wall_s, 3),
                 "prompt_tokens": timings["prompt_tokens"],
-                "completion_tokens": toks,
+                "completion_tokens": timings["completion_tokens"],
                 "decode_tok_per_s": round(timings["decode_tok_per_s"], 3)
                 if timings["decode_tok_per_s"] is not None
-                else 0.0,
-                "total_tok_per_s": round(toks / max(infer_s, 1e-6), 3) if toks > 0 else 0.0,
+                else None,
+                "total_tok_per_s": round(toks / max(infer_s, 1e-6), 3)
+                if timings["completion_tokens"] is not None
+                else None,
                 "peak_rss_mib": round(mon.peak_rss_mib, 1),
                 "mem_avail_before_mib": round(before["mem_avail_mib"], 1),
                 "mem_avail_min_mib": round(mon.min_avail_mib, 1)

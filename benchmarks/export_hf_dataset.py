@@ -16,11 +16,13 @@ from typing import Any
 
 def extract_json_array(raw: str) -> list[dict[str, Any]]:
     """Extract the trailing JSON array from stdout that may include bracketed library banners."""
+    if not raw.strip():
+        return []
     pos = len(raw)
     while True:
         idx = raw.rfind("[", 0, pos)
         if idx == -1:
-            return []
+            raise json.JSONDecodeError("no valid JSON array found", raw, 0)
         candidate = raw[idx:].strip()
         try:
             data = json.loads(candidate)
@@ -89,6 +91,9 @@ def normalize_record(
         "temperature": rec.get("temperature"),
         "seed": rec.get("seed"),
         "threads": rec.get("threads"),
+        "ngl": rec.get("ngl"),
+        "extra_args": rec.get("extra_args"),
+        "max_memory": rec.get("max_memory"),
         "kv_cache_type": rec.get("kv_cache_type"),
         "vram_budget_auto": rec.get("vram_budget_auto"),
         "vram_budget_mb": rec.get("vram_budget_mb"),
@@ -202,6 +207,11 @@ def main() -> None:
         action="store_true",
         help="Fail if any record has dirty_swap_override=true or swap_used_before_mib > 64 MiB",
     )
+    parser.add_argument(
+        "--require-parquet",
+        action="store_true",
+        help="Fail if pyarrow is unavailable or Parquet generation fails",
+    )
     args = parser.parse_args()
 
     records = collect_records(args.results_dir)
@@ -235,7 +245,9 @@ def main() -> None:
         parquet_path = data_dir / "train-00000-of-00001.parquet"
         pq.write_table(table, parquet_path)
         print(f"Wrote Parquet -> {parquet_path}")
-    except ImportError:
+    except ImportError as exc:
+        if args.require_parquet:
+            raise SystemExit("pyarrow is required when --require-parquet is set") from exc
         print("pyarrow not installed; skipped Parquet export (JSON/JSONL written).")
 
 

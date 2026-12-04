@@ -117,11 +117,11 @@ Every Orin row was measured directly on bare metal with `VmHWM` peak RSS, `/proc
 | **Qwen3-30B-A3B** (`17.3 GiB`) — Stock `llama.cpp` **CPU `mmap`** | `open_ended` | — | 25.34 s | 17.37 s | 1.270 | OS cache | — | 6,071 MiB | +248 MiB | 15.26 / — |
 | **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` R8 (`v0.1.0`) + `0.6B` | `open_ended` | 0/48 | 3.26 s | 11.24 s | 0.317 *(0.233–0.400)* | 23.3% | 708 MiB/s | 3,969 MiB | 0.0 MiB | 32.98 / 3.21 |
 | **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` R8 (`v0.1.0`) + `0.6B` | `code_edit` | 0/48 | 33.06 s | 13.60 s | 0.113 *(0.066–0.159)* | 16.0% | 267 MiB/s | 3,974 MiB | -2.0 MiB | 89.98 / 5.21 |
-| **OLMoE-1B-7B** (`Q2_K`) — `layerstream` **R11 (`v0.6.1`, all-GPU)** | `open_ended` | 0/16 | 0.96 s | **0.92 s** | **15.092** *(4.15× vs colibri)* | **98%+** | 1,440 MiB/s | 3,390 MiB | **0.0 MiB** | **1.02 / —** |
-| **OLMoE-1B-7B** (`Q2_K`) — `layerstream` **R11 (`v0.6.1`, all-GPU)** | `code_edit` | 0/16 | 0.96 s | **1.02 s** | **15.072** *(4.17× vs colibri)* | **99%+** | 1,440 MiB/s | 3,314 MiB | **0.0 MiB** | **1.13 / —** |
-| **OLMoE-1B-7B** (`Q2_K`) — **`colibri v2.2.0`** (`c/olmoe`) | `open_ended` | — | 2.1 s | 2.69 s | 3.637 *(code: 3.611)* | 64/64 | — | **2,644 MiB** | **0.0 MiB** | — |
-| **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` **R11 (`v0.6.1`) + `0.6B`** | **`open_ended`** | 0/48 | **3.5 s** | **7.02 s** | **1.621** *(2.49× vs colibri, wins!)* | — | — | 4,169 MiB | **0 MiB** | **9.47 / —** |
-| **Qwen3-30B-A3B** (`17.3 GiB`) — **`colibri v2.2.0`** (`c/qwen36`) | `open_ended` | — | 2.7 s | 23.45 s | 0.650 *(code: 0.648)* | 8/128 | — | **2,319 MiB** | **0.0 MiB** | — |
+| **OLMoE-1B-7B** (`Q2_K`) — `layerstream` **R11 (`v0.6.1`, all-GPU)** | `open_ended` | 0/16 | 0.79 s | **0.92 s** | **15.092** *(4.15× vs colibri)* | **98%+** | 2,824 MiB/s | 3,390 MiB | **0.0 MiB** | **1.02 / —** |
+| **OLMoE-1B-7B** (`Q2_K`) — `layerstream` **R11 (`v0.6.1`, all-GPU)** | `code_edit` | 0/16 | 0.79 s | **1.02 s** | **15.072** *(4.17× vs colibri)* | **99%+** | 2,807 MiB/s | 3,314 MiB | **0.0 MiB** | **1.13 / —** |
+| **OLMoE-1B-7B** (`Q2_K`) — **`colibri v2.2.0`** (`c/olmoe`) | `open_ended` | — | 0.54 s | 2.69 s | 3.637 *(code: 3.611)* | 64/64 | — | **2,644 MiB** | **0.0 MiB** | — |
+| **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` **R11 (`v0.6.1`) + `0.6B`** | **`open_ended`** | 0/48 | **3.82 s** | **7.02 s** | **1.621** *(2.49× vs colibri, wins!)* | — | 1,577 MiB/s | 4,169 MiB | **0 MiB** | **9.47 / —** |
+| **Qwen3-30B-A3B** (`17.3 GiB`) — **`colibri v2.2.0`** (`c/qwen36`) | `open_ended` | — | 3.55 s | 23.45 s | 0.650 *(code: 0.648)* | 8/128 | — | **2,319 MiB** | **0.0 MiB** | — |
 | **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` **R9 (`v0.2.1`) + `0.6B`** | **`open_ended`** | 0/48 | **3.59 s** | **12.13 s** | **1.446** *(1.431–1.461)* | 5.8% | **1,266 MiB/s** | **4,045 MiB** | +4.4 MiB | **11.55 / 3.29** |
 | **Qwen3-30B-A3B** (`17.3 GiB`) — `layerstream` **R9 (`v0.2.1`) + `0.6B`** | **`code_edit`** | 0/48 | **3.44 s** | **12.21 s** | **0.948** *(0.940–0.956, 8.4×)* | 9.2% | **1,261 MiB/s** | **4,091 MiB** | +6.6 MiB | **15.92 / 4.77** |
 
@@ -199,7 +199,7 @@ cargo run --release -p layerstream-core --example bench --features cuda -- \
 # Reproduce stock llama.cpp competitor baseline
 python3 benchmarks/bench_llama_cpp.py \
   --bin ./llama-completion --model Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --ngl 12 --extra-arg -b --extra-arg 512 --extra-arg -ub --extra-arg 512
+  --ngl 12 --extra-arg=-b --extra-arg 512 --extra-arg=-ub --extra-arg 512
 
 # Reproduce HF accelerate baseline
 python3 benchmarks/bench_accelerate.py \
