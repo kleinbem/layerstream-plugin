@@ -345,6 +345,42 @@ fn typed_hf_errors_and_alias_resolution_and_cache_check() {
     // Local paths pass through `resolve_model_spec` preserving `alias=`.
     let aliased = format!("my-model={}", local_gguf.display());
     assert_eq!(resolve_model_spec(&aliased, tmp.path()).unwrap(), aliased);
+    assert_eq!(
+        resolve_model_spec_cached_only(&aliased, tmp.path()).as_deref(),
+        Some(aliased.as_str())
+    );
+    assert_eq!(
+        resolve_model_spec_cached_only(local_gguf.to_str().unwrap(), tmp.path()).as_deref(),
+        local_gguf.to_str()
+    );
+    assert_eq!(
+        resolve_path_or_hf_cached_only(local_gguf.to_str().unwrap(), tmp.path()),
+        Some(local_gguf.clone())
+    );
+    let missing_hf = "hf://nonexistent-org/nonexistent-repo:missing-unique-xyz.gguf";
+    let aliased_missing_hf = format!("my-model={missing_hf}");
+    assert!(resolve_model_spec_cached_only(missing_hf, tmp.path()).is_none());
+    assert!(resolve_model_spec_cached_only(&aliased_missing_hf, tmp.path()).is_none());
+    assert!(resolve_path_or_hf_cached_only(missing_hf, tmp.path()).is_none());
+
+    // Cached hf:// spec resolves via cache-only fast path without network access.
+    let cached_spec = HfSpec::parse("hf://test-org/test-repo:cached.gguf").unwrap();
+    let cached_path = cached_spec.cache_path(tmp.path());
+    fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+    fs::write(&cached_path, b"GGUF\x03\x00\x00\x00cached").unwrap();
+    let cached_uri = "hf://test-org/test-repo:cached.gguf";
+    assert_eq!(
+        resolve_model_spec_cached_only(cached_uri, tmp.path()),
+        Some(cached_path.to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        resolve_model_spec_cached_only(&format!("alias={cached_uri}"), tmp.path()),
+        Some(format!("alias={}", cached_path.display()))
+    );
+    assert_eq!(
+        resolve_path_or_hf_cached_only(cached_uri, tmp.path()),
+        Some(cached_path)
+    );
     assert!(is_model_spec_cached(
         local_gguf.to_str().unwrap(),
         tmp.path()

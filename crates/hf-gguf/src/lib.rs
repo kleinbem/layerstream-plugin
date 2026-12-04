@@ -438,21 +438,52 @@ fn find_shards_in_hf_hub_cache(spec: &HfSpec, shards: &[HfSpec]) -> Option<Vec<P
     None
 }
 
-/// Returns `true` if `spec` is a local path OR an `hf://` URI whose shards are all cached.
-pub fn is_path_or_hf_cached(spec: &str, cache_root: &Path) -> bool {
-    if !spec.starts_with(HF_PREFIX) {
-        return true;
-    }
-    let Ok(parsed) = HfSpec::parse(spec) else {
-        return false;
-    };
+/// Resolves an `hf://` URI from local cache only, returning `None` on any cache miss.
+fn resolve_hf_cached_only(uri: &str, cache_root: &Path) -> Option<PathBuf> {
+    let parsed = HfSpec::parse(uri).ok()?;
     let shards = parsed.expand_shards();
-    if find_shards_in_hf_hub_cache(&parsed, &shards).is_some() {
-        return true;
+    if let Some(hub_paths) = find_shards_in_hf_hub_cache(&parsed, &shards) {
+        return hub_paths.into_iter().next();
     }
-    shards
+    if shards
         .iter()
         .all(|shard| is_complete_cached_file(&shard.cache_path(cache_root)))
+    {
+        return shards.into_iter().next().map(|s| s.cache_path(cache_root));
+    }
+    None
+}
+
+/// Returns `true` if `spec` is a local path OR an `hf://` URI whose shards are all cached.
+pub fn is_path_or_hf_cached(spec: &str, cache_root: &Path) -> bool {
+    resolve_path_or_hf_cached_only(spec, cache_root).is_some()
+}
+
+/// Cache-only counterpart to `resolve_model_spec`; returns `None` if an `hf://` target is uncached.
+pub fn resolve_model_spec_cached_only(spec: &str, cache_root: &Path) -> Option<String> {
+    if let Some((alias, target)) = spec.split_once('=') {
+        if target.starts_with(HF_PREFIX) {
+            let local = resolve_hf_cached_only(target, cache_root)?;
+            return Some(format!("{alias}={}", local.display()));
+        }
+        return Some(spec.to_string());
+    }
+
+    if spec.starts_with(HF_PREFIX) {
+        let local = resolve_hf_cached_only(spec, cache_root)?;
+        return Some(local.to_string_lossy().into_owned());
+    }
+
+    Some(spec.to_string())
+}
+
+/// Cache-only counterpart to `resolve_path_or_hf`; returns `None` if an `hf://` target is uncached.
+pub fn resolve_path_or_hf_cached_only(spec: &str, cache_root: &Path) -> Option<PathBuf> {
+    if spec.starts_with(HF_PREFIX) {
+        resolve_hf_cached_only(spec, cache_root)
+    } else {
+        Some(PathBuf::from(spec))
+    }
 }
 
 /// Resolves a `--model` argument (`path`, `alias=path`, `hf://...`, or `alias=hf://...`).

@@ -58,12 +58,55 @@ pub async fn serve_with_state_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_with_state_until_drain(
+        listener,
+        state,
+        api_key,
+        shutdown,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn serve_with_state_until_drain<F>(
+    listener: TcpListener,
+    state: AppState,
+    api_key: Option<String>,
+    shutdown: F,
+    drain_timeout: std::time::Duration,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let _reaper = AbortOnDrop(state.spawn_reaper());
     let evict_state = state.clone();
     let app = build_router_with_api_key(state, api_key);
-    let res = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_state = evict_state.clone();
+    let shutdown_signal = async move {
+        shutdown.await;
+        shutdown_state.request_shutdown();
+        let _ = drain_tx.send(());
+    };
+    let mut serve_fut = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(shutdown_signal)
+    ));
+    let res = tokio::select! {
+        res = &mut serve_fut => res,
+        _ = drain_rx => {
+            // Bound connection drain so stalled SSE/HTTP clients cannot wedge teardown.
+            match tokio::time::timeout(drain_timeout, serve_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_ms = drain_timeout.as_millis() as u64,
+                        "graceful shutdown drain timed out; forcing close"
+                    );
+                    Ok(())
+                }
+            }
+        }
+    };
     evict_state.residency.evict_now().await;
     res?;
     Ok(())
@@ -115,8 +158,29 @@ mod tests {
             max_draft_tokens: 4,
             max_queued_requests: 8,
         });
-        serve_with_state_until(listener, state, None, async {})
+        serve_with_state_until(listener, state.clone(), None, async {})
             .await
             .unwrap();
+
+        // Stalled client connection must not wedge shutdown past the drain deadline.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let _stalled = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = sd_tx.send(());
+        });
+        serve_with_state_until_drain(
+            listener2,
+            state,
+            None,
+            async move {
+                let _ = sd_rx.await;
+            },
+            std::time::Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
     }
 }

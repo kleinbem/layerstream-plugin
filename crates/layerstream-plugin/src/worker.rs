@@ -288,6 +288,9 @@ impl RunningWorker {
 struct CoordinatorActivity {
     in_flight: AtomicUsize,
     last_finished: StdMutex<Instant>,
+    worker: Arc<AsyncMutex<Option<RunningWorker>>>,
+    loaded: Arc<AtomicBool>,
+    evict_immediately: bool,
 }
 
 struct CoordinatorPermit {
@@ -298,7 +301,29 @@ struct CoordinatorPermit {
 impl Drop for CoordinatorPermit {
     fn drop(&mut self) {
         *self.activity.last_finished.lock() = Instant::now();
-        self.activity.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.activity.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.activity.evict_immediately {
+            // If the last admitted request ends without synchronous eviction (e.g. cancelled
+            // before acquiring the worker lock), ensure zero-timeout mode still stops the worker.
+            if let Ok(mut guard) = self.activity.worker.clone().try_lock_owned() {
+                if guard.is_some()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    let loaded = self.activity.loaded.clone();
+                    handle.spawn(async move {
+                        stop_worker_locked(&mut guard, &loaded).await;
+                    });
+                }
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let activity = self.activity.clone();
+                handle.spawn(async move {
+                    let mut guard = activity.worker.clone().lock_owned().await;
+                    if activity.in_flight.load(Ordering::SeqCst) == 0 {
+                        stop_worker_locked(&mut guard, &activity.loaded).await;
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -346,6 +371,9 @@ impl WorkerCoordinator {
         let registry = Arc::new(RwLock::new(config.registry.clone()));
         let max_queued = config.max_queued_requests.max(1);
         let (shutdown_tx, _) = watch::channel(false);
+        let worker = Arc::new(AsyncMutex::new(None));
+        let loaded = Arc::new(AtomicBool::new(false));
+        let evict_immediately = config.idle_timeout.is_zero();
         Self {
             config: Arc::new(config),
             registry,
@@ -354,12 +382,15 @@ impl WorkerCoordinator {
             loading_error: Arc::new(RwLock::new(None)),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
-            worker: Arc::new(AsyncMutex::new(None)),
-            loaded: Arc::new(AtomicBool::new(false)),
+            worker: worker.clone(),
+            loaded: loaded.clone(),
             admission: Arc::new(Semaphore::new(max_queued)),
             activity: Arc::new(CoordinatorActivity {
                 in_flight: AtomicUsize::new(0),
                 last_finished: StdMutex::new(Instant::now()),
+                worker,
+                loaded,
+                evict_immediately,
             }),
             worker_exe: Arc::new(worker_exe),
             #[cfg(test)]
@@ -1553,6 +1584,28 @@ mod tests {
 
         coord.shutdown_cleanly().await;
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_drops_worker_when_final_permit_drops_while_locked() -> Result<()> {
+        let coord = mock_coordinator(Duration::ZERO, 2);
+
+        let p1 = coord.try_acquire_admission()?;
+        let p2 = coord.try_acquire_admission()?;
+        let guard = coord.worker.clone().lock_owned().await;
+        drop(p1);
+        // Dropping the final permit while the worker lock is held schedules cleanup once unlocked.
+        drop(p2);
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(!coord.is_loaded());
+
+        // Also cover the uncontended try_lock_owned() branch when the final permit drops.
+        let p3 = coord.try_acquire_admission()?;
+        drop(p3);
+        tokio::task::yield_now().await;
+        assert!(!coord.is_loaded());
         Ok(())
     }
 }

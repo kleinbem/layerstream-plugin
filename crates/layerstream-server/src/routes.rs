@@ -85,6 +85,7 @@ pub struct AppState {
     pub loading_error: Arc<RwLock<Option<String>>>,
     pub residency: Arc<Residency<LoadedPair>>,
     pub shutdown: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -95,6 +96,7 @@ impl AppState {
             config.idle_timeout,
             config.max_queued_requests.max(1),
         ));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             config: Arc::new(config),
             registry,
@@ -102,15 +104,21 @@ impl AppState {
             loading_error: Arc::new(RwLock::new(None)),
             residency,
             shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_tx,
             active_cancel: Arc::new(StdMutex::new(None)),
         }
     }
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
         if let Some(flag) = self.active_cancel.lock().as_ref() {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub fn model_count(&self) -> usize {
@@ -613,12 +621,47 @@ fn residency_key(entry: &ModelEntry) -> String {
     }
 }
 
+fn send_sse_event(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    event: Event,
+    cancel: &AtomicBool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if cancel.load(Ordering::Relaxed) || *shutdown_rx.borrow() {
+        return false;
+    }
+    tokio::runtime::Handle::current().block_on(async {
+        let mut ev = Some(event);
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return false;
+                    }
+                }
+                permit = tx.reserve() => {
+                    match permit {
+                        Ok(permit) => {
+                            permit.send(Ok(ev.take().expect("event present")));
+                            return true;
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn emit_stream_deltas(
     deltas: Vec<StreamDelta>,
     req_id: &str,
     created: u64,
     model: &str,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
+    cancel: &AtomicBool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     for d in deltas {
         let delta_json = match d {
@@ -653,10 +696,12 @@ fn emit_stream_deltas(
                 "finish_reason": null,
             }]
         });
-        if tx
-            .blocking_send(Ok(Event::default().data(chunk.to_string())))
-            .is_err()
-        {
+        if !send_sse_event(
+            tx,
+            Event::default().data(chunk.to_string()),
+            cancel,
+            shutdown_rx,
+        ) {
             return false;
         }
     }
@@ -775,6 +820,7 @@ async fn chat_completions(
             let model_bg = model_id.clone();
             let req_id_bg = req_id.clone();
             let tx_stream = tx.clone();
+            let mut shutdown_rx = state_bg.subscribe_shutdown();
 
             let _ = tokio::task::spawn_blocking(move || {
                 if cancel_worker.load(Ordering::Relaxed) {
@@ -788,8 +834,12 @@ async fn chat_completions(
                         tracing::error!("model load error: {err:#}");
                         let err_chunk =
                             json!({"error": {"message": format!("{err:#}"), "type": "server_error"}});
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = send_sse_event(
+                            &tx_stream,
+                            Event::default().data(err_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        );
                         return;
                     }
                 };
@@ -800,8 +850,12 @@ async fn chat_completions(
                         tracing::error!("chat template error: {err:#}");
                         let err_chunk =
                             json!({"error": {"message": format!("{err:#}"), "type": "server_error"}});
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = send_sse_event(
+                            &tx_stream,
+                            Event::default().data(err_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        );
                         return;
                     }
                 };
@@ -818,10 +872,12 @@ async fn chat_completions(
                         "finish_reason": null,
                     }]
                 });
-                if tx_stream
-                    .blocking_send(Ok(Event::default().data(role_chunk.to_string())))
-                    .is_err()
-                {
+                if !send_sse_event(
+                    &tx_stream,
+                    Event::default().data(role_chunk.to_string()),
+                    &cancel_worker,
+                    &mut shutdown_rx,
+                ) {
                     return;
                 }
 
@@ -842,17 +898,35 @@ async fn chat_completions(
                                 created,
                                 &model_bg,
                                 &tx_stream,
+                                &cancel_worker,
+                                &mut shutdown_rx,
                             )
                         } else if allow_tool_calls {
                             let deltas = tag_parser.push(piece);
-                            emit_stream_deltas(deltas, &req_id_bg, created, &model_bg, &tx_stream)
+                            emit_stream_deltas(
+                                deltas,
+                                &req_id_bg,
+                                created,
+                                &model_bg,
+                                &tx_stream,
+                                &cancel_worker,
+                                &mut shutdown_rx,
+                            )
                         } else {
                             let deltas: Vec<_> = tag_parser
                                 .push(piece)
                                 .into_iter()
                                 .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
                                 .collect();
-                            emit_stream_deltas(deltas, &req_id_bg, created, &model_bg, &tx_stream)
+                            emit_stream_deltas(
+                                deltas,
+                                &req_id_bg,
+                                created,
+                                &model_bg,
+                                &tx_stream,
+                                &cancel_worker,
+                                &mut shutdown_rx,
+                            )
                         }
                     },
                 );
@@ -862,7 +936,7 @@ async fn chat_completions(
                         if summary.finish_reason == "cancelled" {
                             false
                         } else {
-                            if !expects_json {
+                            let flushed_ok = if !expects_json {
                                 let flushed: Vec<_> = if allow_tool_calls {
                                     tag_parser.flush()
                                 } else {
@@ -872,37 +946,52 @@ async fn chat_completions(
                                         .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
                                         .collect()
                                 };
-                                let _ = emit_stream_deltas(
-                                    flushed, &req_id_bg, created, &model_bg, &tx_stream,
-                                );
-                            }
-                            let finish_reason = if !expects_json
-                                && allow_tool_calls
-                                && tag_parser.has_tool_calls()
-                            {
-                                "tool_calls".to_string()
+                                emit_stream_deltas(
+                                    flushed,
+                                    &req_id_bg,
+                                    created,
+                                    &model_bg,
+                                    &tx_stream,
+                                    &cancel_worker,
+                                    &mut shutdown_rx,
+                                )
                             } else {
-                                summary.finish_reason
+                                true
                             };
-                            let final_chunk = json!({
-                                "id": req_id_bg,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_bg,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {},
-                                    "finish_reason": finish_reason,
-                                }],
-                                "usage": {
-                                    "prompt_tokens": summary.prompt_tokens,
-                                    "completion_tokens": summary.completion_tokens,
-                                    "total_tokens": summary.prompt_tokens + summary.completion_tokens,
-                                }
-                            });
-                            let _ = tx_stream
-                                .blocking_send(Ok(Event::default().data(final_chunk.to_string())));
-                            true
+                            if !flushed_ok {
+                                false
+                            } else {
+                                let finish_reason = if !expects_json
+                                    && allow_tool_calls
+                                    && tag_parser.has_tool_calls()
+                                {
+                                    "tool_calls".to_string()
+                                } else {
+                                    summary.finish_reason
+                                };
+                                let final_chunk = json!({
+                                    "id": req_id_bg,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_bg,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": finish_reason,
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": summary.prompt_tokens,
+                                        "completion_tokens": summary.completion_tokens,
+                                        "total_tokens": summary.prompt_tokens + summary.completion_tokens,
+                                    }
+                                });
+                                send_sse_event(
+                                    &tx_stream,
+                                    Event::default().data(final_chunk.to_string()),
+                                    &cancel_worker,
+                                    &mut shutdown_rx,
+                                )
+                            }
                         }
                     }
                     Err(err) if err.downcast_ref::<CancelledError>().is_some() => false,
@@ -914,13 +1003,22 @@ async fn chat_completions(
                             "server_error"
                         };
                         let err_chunk = json!({"error": {"message": format!("{err:#}"), "type": kind}});
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = send_sse_event(
+                            &tx_stream,
+                            Event::default().data(err_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        );
                         false
                     }
                 };
                 if finish {
-                    let _ = tx_stream.blocking_send(Ok(Event::default().data("[DONE]")));
+                    let _ = send_sse_event(
+                        &tx_stream,
+                        Event::default().data("[DONE]"),
+                        &cancel_worker,
+                        &mut shutdown_rx,
+                    );
                 }
             })
             .await;
@@ -1122,6 +1220,7 @@ async fn text_completions(
             let model_bg = model_id.clone();
             let req_id_bg = req_id.clone();
             let tx_stream = tx.clone();
+            let mut shutdown_rx = state_bg.subscribe_shutdown();
 
             let _ = tokio::task::spawn_blocking(move || {
                 if cancel_worker.load(Ordering::Relaxed) {
@@ -1135,8 +1234,12 @@ async fn text_completions(
                         tracing::error!("model load error: {err:#}");
                         let err_chunk =
                             json!({"error": {"message": format!("{err:#}"), "type": "server_error"}});
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = send_sse_event(
+                            &tx_stream,
+                            Event::default().data(err_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        );
                         return;
                     }
                 };
@@ -1160,9 +1263,12 @@ async fn text_completions(
                                 "finish_reason": null,
                             }]
                         });
-                        tx_stream
-                            .blocking_send(Ok(Event::default().data(chunk.to_string())))
-                            .is_ok()
+                        send_sse_event(
+                            &tx_stream,
+                            Event::default().data(chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        )
                     },
                 ) {
                     Ok(summary) if summary.finish_reason != "cancelled" => {
@@ -1177,9 +1283,19 @@ async fn text_completions(
                                 "finish_reason": summary.finish_reason,
                             }]
                         });
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(final_chunk.to_string())));
-                        let _ = tx_stream.blocking_send(Ok(Event::default().data("[DONE]")));
+                        if send_sse_event(
+                            &tx_stream,
+                            Event::default().data(final_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        ) {
+                            let _ = send_sse_event(
+                                &tx_stream,
+                                Event::default().data("[DONE]"),
+                                &cancel_worker,
+                                &mut shutdown_rx,
+                            );
+                        }
                     }
                     Ok(_) => {}
                     Err(err) if err.downcast_ref::<CancelledError>().is_some() => {}
@@ -1191,8 +1307,12 @@ async fn text_completions(
                             "server_error"
                         };
                         let err_chunk = json!({"error": {"message": format!("{err:#}"), "type": kind}});
-                        let _ = tx_stream
-                            .blocking_send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = send_sse_event(
+                            &tx_stream,
+                            Event::default().data(err_chunk.to_string()),
+                            &cancel_worker,
+                            &mut shutdown_rx,
+                        );
                     }
                 }
             })
@@ -1415,5 +1535,86 @@ mod tests {
         state.set_loading_error(None);
         assert!(resolve_model(&state, Some("missing")).is_err());
         assert!(resolve_model(&state, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_sse_event_unblocks_on_shutdown_when_channel_full() {
+        let state = AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 2048,
+            n_batch: 256,
+            n_threads: 1,
+            resident_layers: None,
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::F16,
+            use_gpu: false,
+            prefer_direct_io: false,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: false,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        });
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Ok(Event::default().data("fill"))).await.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut shutdown_rx = state.subscribe_shutdown();
+
+        // Closed receiver returns false immediately.
+        let (tx_closed, rx_closed) = mpsc::channel(1);
+        drop(rx_closed);
+        let cancel_closed = cancel.clone();
+        let mut shutdown_rx_closed = shutdown_rx.clone();
+        let sent_closed = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx_closed,
+                Event::default().data("closed"),
+                &cancel_closed,
+                &mut shutdown_rx_closed,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent_closed);
+
+        // Pre-cancelled flag returns false before blocking.
+        let (tx_precancel, _rx_precancel) = mpsc::channel(1);
+        let cancel_pre = Arc::new(AtomicBool::new(true));
+        let mut shutdown_rx_pre = shutdown_rx.clone();
+        let sent_pre = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx_precancel,
+                Event::default().data("precancel"),
+                &cancel_pre,
+                &mut shutdown_rx_pre,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent_pre);
+
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state_bg.request_shutdown();
+        });
+        let sent = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx,
+                Event::default().data("blocked"),
+                &cancel,
+                &mut shutdown_rx,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent);
+        drop(rx);
     }
 }
