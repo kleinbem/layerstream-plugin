@@ -124,6 +124,11 @@ pub fn check_elf_metadata(
         }
     }
 
+    if ver_out.contains("GLIBC_ABI_DT_RELR") {
+        return Err(format!(
+            "ERROR: {member} requires GLIBC_ABI_DT_RELR (unsupported on manylinux_2_34)"
+        ));
+    }
     for raw in extract_prefixed_versions(ver_out, "GLIBC_") {
         let v = parse_ver(&raw);
         if v.len() >= 2 && (v[0], v[1]) > MAX_GLIBC {
@@ -197,16 +202,19 @@ fn audit_wheel_with_limits(
         .map_err(|e| format!("stat {}: {e}", wheel_path.display()))?
         .len();
     let size_mib = size as f64 / (1024.0 * 1024.0);
-    let headroom_mib = 100.0 - size_mib;
-    println!("[audit] {name}: {size_mib:.2} MiB ({headroom_mib:.2} MiB under PyPI 100 MiB cap)");
+    let max_mib = max_bytes as f64 / (1024.0 * 1024.0);
+    let headroom_mib = max_mib - size_mib;
+    println!(
+        "[audit] {name}: {size_mib:.2} MiB ({headroom_mib:.2} MiB under {max_mib:.2} MiB cap)"
+    );
     if size > max_bytes {
         return Err(format!(
-            "ERROR: {name} is {size_mib:.2} MiB, exceeding PyPI 100 MiB safety limit"
+            "ERROR: {name} is {size_mib:.2} MiB, exceeding {max_mib:.2} MiB ({max_bytes} B) safety limit"
         ));
     }
     if size > warn_bytes {
         println!(
-            "::warning::{name} is {size_mib:.2} MiB ({headroom_mib:.2} MiB headroom below PyPI's 100 MiB cap)"
+            "::warning::{name} is {size_mib:.2} MiB ({headroom_mib:.2} MiB headroom below {max_mib:.2} MiB cap)"
         );
     }
     if name.contains("-linux_") {
@@ -327,6 +335,11 @@ mod tests {
 
         // GLIBC / GLIBCXX / CXXABI ceiling violations
         assert!(
+            check_elf_metadata("lib.so", false, ok_dyn, "GLIBC_ABI_DT_RELR\n")
+                .unwrap_err()
+                .contains("GLIBC_ABI_DT_RELR")
+        );
+        assert!(
             check_elf_metadata("lib.so", false, ok_dyn, "GLIBC_2.38\n")
                 .unwrap_err()
                 .contains("GLIBC_2.38")
@@ -360,10 +373,10 @@ mod tests {
 
         let oversized = dir.join("layerstream_cuda13-0.5.0-py3-none-manylinux_2_34_x86_64.whl");
         fs::write(&oversized, vec![0u8; 32]).unwrap();
+        let err = audit_wheel_with_limits(&oversized, 5, 10).unwrap_err();
         assert!(
-            audit_wheel_with_limits(&oversized, 5, 10)
-                .unwrap_err()
-                .contains("exceeding PyPI 100 MiB safety limit")
+            err.contains("exceeding 0.00 MiB (10 B) safety limit"),
+            "{err}"
         );
 
         let untagged = dir.join("layerstream-0.5.0-cp314-abi3-linux_x86_64.whl");

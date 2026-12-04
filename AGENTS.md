@@ -1,6 +1,6 @@
 # layerstream-plugin
 
-Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE server, Mesh-LLM v3 plugin, C ABI (`layerstream-ffi`), and native Python 3.15+ / Node.js 24+ SDKs.
+Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE server, Mesh-LLM v3 plugin, C ABI (`layerstream-ffi`), and native Python 3.15+ / Node.js 26+ SDKs.
 
 ## Layout
 
@@ -12,7 +12,7 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 | `crates/layerstream-plugin/` | Standalone CLI (`serve`, `plugin`, `check`, `pull`, `recommend`) and `WorkerCoordinator` process-isolated GPU worker for 0 MB idle VRAM. |
 | `bindings/python/` | `layerstream` PyPI package (`PyO3` `abi3-py315`, `maturin`, bundled Vulkan + all CPU SIMD variants on Linux `manylinux_2_34`, Metal on macOS 15+). |
 | `bindings/python-cuda13/` | `layerstream-cuda13` companion PyPI wheel (`libggml-cuda.so` for CUDA 13.5+, `sm_80+`, `manylinux_2_34` `x86_64` & `aarch64`). |
-| `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=24`, `ES2024`) SDK and TypeScript definitions. |
+| `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=26`, `ES2024`) SDK and TypeScript definitions. |
 | `xtask/` | Zero-dependency pure-Rust task runner (`cargo xtask ...`). |
 | `flake.nix` | Nix devShells (`default`, `python`, `node`, `cuda`) pinning `llama-cpp-src`. |
 

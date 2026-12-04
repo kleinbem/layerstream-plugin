@@ -43,7 +43,7 @@ Measured bare-metal on an 8 GB NVIDIA Jetson Orin Nano with **INA3221 hardware p
 * **True 0 MB GPU & driver memory while idle (isolated on-demand worker):** Startup parses only GGUF metadata headers (~20–50 ms, `0 MB` GPU memory) so `/v1/models` advertises all configured models immediately. GPU inference runs inside a lazily spawned isolated worker subprocess (`layerstream _worker`, opt-out via `--in-process`). When `--idle-timeout-secs` elapses (or `POST /v1/unload` is called), the worker exits and the OS kernel reclaims **100%** of VRAM/UMA, CUDA/Vulkan/Metal driver contexts (`~300–524 MiB` on Jetson CUDA), and host heap arenas. With `--idle-timeout-secs 0`, the worker is synchronously reaped *before* the HTTP response / SSE stream finishes — preventing race conditions with immediate native model reloads on tight unified-memory GPUs (tracking: `Mesh-LLM/mesh-llm#3174`).
 * **Zero `llama.cpp` patches:** Loads models with `llama_model_params.no_alloc = true`, binds layers to real backend `ggml_backend_buffer_t` slots (`Slot A` / `Slot B`), and synchronizes via a race-free tensor-pointer `cb_eval` hook. Inherits all 70+ `llama.cpp` architectures, Flash Attention, quantized KV cache (`Q8_0` default), and chat templates automatically.
 * **Single-owner async `O_DIRECT` I/O:**
-  * **Discrete & Jetson CUDA:** Full-layer 4K-aligned `O_DIRECT` `pread` straight into a single shared `cudaHostAlloc` pinned staging buffer → per-tensor `cudaMemcpyAsync` on a dedicated non-blocking copy stream overlapped with GPU compute. *(On Jetson Orin CUDA, upstream `llama.cpp` currently disables Tegra `CUDA_Host` unified memory — `upstream: ggml-org/llama.cpp#15034` — so `layerstream-plugin` uses this discrete pinned-staging path while still sizing headroom for unified physical RAM.)*
+  * **Discrete & Jetson CUDA:** Full-layer 4K-aligned `O_DIRECT` `pread` straight into a single shared `cudaHostAlloc` pinned staging buffer → per-tensor `cudaMemcpyAsync` on a dedicated non-blocking copy stream overlapped with GPU compute. *(On Jetson Orin CUDA, upstream `llama.cpp` disables Tegra `CUDA_Host` unified memory by default — see [patches/llama.cpp/](patches/llama.cpp/) — so `layerstream-plugin` uses this discrete pinned-staging path while still sizing headroom for unified physical RAM.)*
   * **Host-mapped UMA GPUs (Apple Silicon Metal / Mesa Vulkan iGPUs):** When the backend reports host-accessible device buffers (`uma_zero_copy=true`), `O_DIRECT`/`F_NOCACHE` reads directly into GPU-visible slot memory.
   * **Auto-sized hybrid partial-residency (`--vram-budget-mb auto`):** Probes live GPU/UMA memory, reserves OS headroom + KV cache (`Q8_0`) + ping-pong slots + draft model footprint, and pins early layers `blk.0..R-1` without triggering swap or OOM.
 * **Sparse MoE streaming + TinyLFU hot-expert cache:** Inspects MoE router indices per layer, caches hot experts in a scan-resistant TinyLFU-LRU RAM cache (**15.8×–17.9× speedup** on `OLMoE-1B-7B`), reads scattered expert misses in parallel on Linux via `POSIX_FADV_RANDOM` + immediate `POSIX_FADV_DONTNEED` (`1,266 MiB/s`, `~0 MiB` page-cache growth, zero Tegra NVMe IRQ stalls), and switches to a single sequential full-layer `O_DIRECT` read when >50% of experts are active (e.g., during prompt prefill).
@@ -114,19 +114,20 @@ args = [
 # 1. Discover & pick the best GGUF quant on Hugging Face for your GPU + NVMe:
 layerstream-plugin recommend Qwen/Qwen2.5-14B-Instruct-GGUF
 
-# 2. Pull the recommended GGUF from Hugging Face (ETag + SHA-256 verified resume):
+# 2. Pull the target and draft GGUFs from Hugging Face (ETag + SHA-256 verified resume):
 layerstream-plugin pull hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
+layerstream-plugin pull hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf
 
-# 3. Preflight check (GPU, O_DIRECT, NVMe speed, draft tokenizer, estimated tok/s):
+# 3. Preflight check (GPU, O_DIRECT, NVMe speed, draft tokenizer, estimated tok/s; hf:// URIs resolve from cache):
 layerstream-plugin check \
-  --model /models/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --draft-model /models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --model hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf \
+  --draft-model hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --vram-budget-mb auto
 
 # 4. Serve an OpenAI-compatible HTTP API:
 layerstream-plugin serve \
-  --model /models/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --draft-model /models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --model hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf \
+  --draft-model hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --vram-budget-mb auto \
   --idle-timeout-secs 60 \
   --port 8080

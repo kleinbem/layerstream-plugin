@@ -4,6 +4,8 @@
 version = 2
 # Fail on vulnerabilities, yanked crates, and unsoundness; only warn on transitive unmaintained crates
 # (e.g. chrono pulled transitively via mesh-llm-plugin -> rmcp/schemars).
+yanked = "deny"
+unsound = "all"
 unmaintained = "workspace"
 ignore = []
 

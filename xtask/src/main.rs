@@ -117,18 +117,49 @@ fn extract_flake_lock_llama_locked_rev(flake_lock: &str) -> Option<String> {
     None
 }
 
-fn normalize_yaml_scalar(raw: &str) -> &str {
+fn normalize_yaml_scalar(raw: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = raw.trim();
-    if let Some(s) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return s;
+    if let Some(s) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return std::borrow::Cow::Owned(out);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return std::borrow::Cow::Borrowed(s);
     }
-    if let Some(s) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return s;
+    if let Some(s) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for c in s.chars() {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                return std::borrow::Cow::Owned(out);
+            } else {
+                out.push(c);
+            }
+        }
+        return std::borrow::Cow::Borrowed(s);
     }
-    trimmed
+    if trimmed.starts_with('#') {
+        return std::borrow::Cow::Borrowed("");
+    }
+    match trimmed.find(" #") {
+        Some(idx) => std::borrow::Cow::Borrowed(trimmed[..idx].trim_end()),
+        None => std::borrow::Cow::Borrowed(trimmed),
+    }
 }
 
 fn extract_workflow_llama_refs(workflow_yaml: &str) -> Vec<(usize, String)> {
@@ -263,22 +294,40 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
 }
 
 fn cmd_check_loc(root: &Path) -> Result<(), String> {
-    let out = Command::new("git")
+    let git_out = Command::new("git")
         .current_dir(root)
         .args(["ls-files", "*.rs", "*.cpp", "*.hpp", "*.py", "*.js", "*.ts"])
-        .output()
-        .map_err(|e| format!("git ls-files failed: {e}"))?;
-    if !out.status.success() {
-        return Err("git ls-files returned non-zero status".to_string());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+        .output();
+    let stdout = match git_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            let jj_out = Command::new("jj")
+                .current_dir(root)
+                .args([
+                    "file",
+                    "list",
+                    "glob:**/*.rs",
+                    "glob:**/*.cpp",
+                    "glob:**/*.hpp",
+                    "glob:**/*.py",
+                    "glob:**/*.js",
+                    "glob:**/*.ts",
+                ])
+                .output()
+                .map_err(|e| format!("git ls-files and jj file list failed: {e}"))?;
+            if !jj_out.status.success() {
+                return Err("git ls-files and jj file list returned non-zero status".to_string());
+            }
+            String::from_utf8_lossy(&jj_out.stdout).into_owned()
+        }
+    };
     let mut bad = Vec::new();
     for rel in stdout.lines().filter(|l| !l.is_empty()) {
         let path = root.join(rel);
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+        let lines = count_lines(&bytes);
         if lines > 2000 {
             bad.push((lines, rel.to_string()));
         }
@@ -294,12 +343,19 @@ fn cmd_check_loc(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn count_lines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+}
+
 fn is_valid_semver(ver: &str) -> bool {
     let parts: Vec<&str> = ver.split('.').collect();
     parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+        })
 }
 
 fn replace_line_prefix(text: &str, prefix: &str, suffix: &str, new_val: &str) -> Option<String> {
@@ -769,5 +825,20 @@ mod tests {
             extract_flake_lock_llama_locked_rev(lock).as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+
+        assert_eq!(
+            normalize_yaml_scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # pinned"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(normalize_yaml_scalar("\"abc#def\" # trailing"), "abc#def");
+        assert_eq!(normalize_yaml_scalar("'abc#def' # trailing"), "abc#def");
+
+        assert_eq!(count_lines(b""), 0);
+        assert_eq!(count_lines(b"a\nb\n"), 2);
+        assert_eq!(count_lines(b"a\nb"), 2);
+
+        assert!(is_valid_semver("0.6.4"));
+        assert!(!is_valid_semver("01.2.3"));
+        assert!(!is_valid_semver("1.02.3"));
     }
 }
