@@ -7,7 +7,7 @@
 //!
 //! Run manually with:
 //! ```bash
-//! cargo test -p hf-gguf --test live_hf -- --ignored --nocapture
+//! HF_ENDPOINT=https://huggingface.co cargo test -p hf-gguf --test live_hf -- --ignored --nocapture
 //! ```
 
 use hf_gguf::{
@@ -46,10 +46,16 @@ fn live_list_and_recommend_dense_gguf_candidates() {
         !recs.is_empty(),
         "expected hardware-aware quant recommendations for 6 GiB budget"
     );
-    let top = &recs[0];
+    let selected: Vec<_> = recs.iter().filter(|r| r.recommended).collect();
+    assert_eq!(
+        selected.len(),
+        1,
+        "expected exactly one recommended candidate, got {}",
+        selected.len()
+    );
     assert!(
-        !top.candidate.primary_file.is_empty(),
-        "top recommendation must have a primary filename"
+        !selected[0].candidate.primary_file.is_empty(),
+        "selected recommendation must have a primary filename"
     );
 }
 
