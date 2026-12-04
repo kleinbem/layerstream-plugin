@@ -694,7 +694,16 @@ pub(crate) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<Str
     if loc.starts_with('/') {
         Ok(format!("{origin}{loc}"))
     } else {
-        Ok(format!("{origin}/{loc}"))
+        let base_path = base_url
+            .parse::<ureq::http::Uri>()
+            .ok()
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        Ok(format!("{origin}{dir}{loc}"))
     }
 }
 
@@ -887,10 +896,14 @@ fn download_with_resume(
         )));
     }
     let _thread_reentry_guard = ThreadPartLockGuard(lock_key);
+    #[cfg(test)]
+    tests::notify_before_part_lock();
     let _lock = PartLock::acquire(&lock_path)?;
 
     // Another concurrent process may have completed the download while we waited for the lock.
     if is_complete_cached_file(dest) {
+        #[cfg(test)]
+        tests::record_post_lock_cache_hit();
         if let Some(cb) = on_progress {
             let sz = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
             cb(&DownloadProgress {

@@ -522,7 +522,7 @@ fn covers_quant_labels_verdicts_local_paths_redirects_headers_and_progress_bar()
     );
     assert_eq!(
         resolve_redirect_url("https://hf.co/a/b", "leaf").unwrap(),
-        "https://hf.co/leaf"
+        "https://hf.co/a/leaf"
     );
     assert!(resolve_redirect_url("not-a-uri", "/x").is_err());
 
@@ -919,8 +919,11 @@ fn resolve_auto_draft_model_with_probe_covers_guards_matching_and_incompatibilit
         }
     });
 
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::set_var("HF_ENDPOINT", format!("http://{addr}")) };
+    let mut env = super::EnvGuard::new();
+    let env_root = tmp.path().join("env_isolated");
+    std::fs::create_dir_all(&env_root).unwrap();
+    env.isolate_hf_cache(&env_root);
+    env.set("HF_ENDPOINT", format!("http://{addr}"));
     let cache = tmp.path().join("cache");
 
     // 1. Compatible Qwen3 auto-draft resolves and passes vocab compatibility check!
@@ -971,8 +974,7 @@ fn resolve_auto_draft_model_with_probe_covers_guards_matching_and_incompatibilit
     assert!(matches!(empty_err, HfError::NotFound(_)));
 
     let _ = ureq::get(&format!("http://{addr}/__stop")).call();
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::remove_var("HF_ENDPOINT") };
+    drop(env);
     server.join().unwrap();
 }
 
@@ -1080,7 +1082,7 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
     let addr = listener.local_addr().unwrap();
 
     let server = std::thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             let mut first_line = String::new();
@@ -1109,6 +1111,10 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
                     "200 OK",
                     r#"{"slug":"kleinbem/retry-col","title":"Public Collection","items":[]}"#,
                 ),
+                "/api/collections/kleinbem/private-col" if has_auth => {
+                    ("403 Forbidden", r#"{"error":"forbidden"}"#)
+                }
+                "/api/collections/kleinbem/private-col" => ("404 Not Found", "not found"),
                 "/api/collections/kleinbem/missing-col" => ("404 Not Found", "not found"),
                 "/api/collections/kleinbem/err-col" => ("500 Internal Server Error", "boom"),
                 "/api/collections/kleinbem/bad-json" => ("200 OK", "not-json"),
@@ -1143,6 +1149,15 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
         fetch_hf_collection_inner("kleinbem/retry-col", &endpoint, &agent, Some("scoped-tok"))
             .expect("403 with scoped token should fall back anonymously for public collections");
     assert_eq!(retried.title, "Public Collection");
+    match fetch_hf_collection_inner(
+        "kleinbem/private-col",
+        &endpoint,
+        &agent,
+        Some("scoped-tok"),
+    ) {
+        Err(HfError::Http(msg)) => assert!(msg.contains("HTTP 403"), "unexpected message: {msg}"),
+        other => panic!("expected HfError::Http(403), got {other:?}"),
+    }
 
     assert!(matches!(
         fetch_hf_collection_with_agent("kleinbem/missing-col", &endpoint, &agent),

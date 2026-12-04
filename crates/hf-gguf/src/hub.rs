@@ -1028,14 +1028,19 @@ pub(crate) fn fetch_hf_collection_inner(
         .map_err(|e| HfError::Http(format!("HF collection request failed for {url}: {e}")))?;
     let mut status = resp.status().as_u16();
     // Fine-grained HF tokens without `collection.read` scope get HTTP 403 even on public
-    // collections; retry once anonymously so public collections stay accessible.
+    // collections; retry once anonymously so public collections stay accessible, but preserve
+    // the authenticated 401/403 if the anonymous retry gets 404 (private collection).
     if sent_auth && (status == 401 || status == 403) {
-        resp = agent
+        let retry_resp = agent
             .get(&url)
             .header("User-Agent", user_agent)
             .call()
             .map_err(|e| HfError::Http(format!("HF collection retry failed for {url}: {e}")))?;
-        status = resp.status().as_u16();
+        let retry_status = retry_resp.status().as_u16();
+        if retry_status != 404 {
+            resp = retry_resp;
+            status = retry_status;
+        }
     }
     if status == 404 {
         return Err(HfError::NotFound(format!(
