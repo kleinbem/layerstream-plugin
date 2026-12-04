@@ -10,12 +10,12 @@ Both `ggml-cuda` and `ggml-vulkan` validate backend buffer ownership by checking
 
 `layerstream-plugin` solves this with **zero patches to upstream `llama.cpp`**:
 
-1. **Metadata-Only Discovery (0 MB GPU memory):** `crates/layerstream-core/src/gguf_index.rs` parses GGUF v2/v3 headers (single-file or multi-part `*-00001-of-0000N.gguf`) in pure Rust (~20–50 ms, `0 MB` GPU memory) so `/v1/models` advertises all configured models immediately.
+1. **Metadata-Only Discovery (0 MB GPU memory):** `crates/gguf-direct-io/src/gguf_index.rs` parses GGUF v2/v3 headers (single-file or multi-part `*-00001-of-0000N.gguf`) in pure Rust (~20–50 ms, `0 MB` GPU memory) so `/v1/models` advertises all configured models immediately.
 2. **Deferred Allocation (`no_alloc = true` + `LLAMA_LOAD_MODE_NONE`):** On first request, `stream_engine.cpp` loads only the model graph metadata via `llama_model_load_from_file`.
 3. **Real Backend Buffers (`Resident` + `Slot A` + `Slot B`):**
    - Non-layer tensors (`token_embd.weight`, `output.weight`, norms) plus early resident layers `blk.0..R-1` are packed into one real `ggml_backend_buffer_t` (`resident_buf`) loaded in bounded host chunks (`<= max_single_tensor`) to prevent 2× RAM spikes during load.
    - Streamed layers `blk.R..L-1` are aliased into two real ping-pong backend buffers (`slot_buf[0]` for even, `slot_buf[1]` for odd) sized to the single largest streamed layer.
-   - `model->hparams.no_alloc` is cleared immediately before `llama_init_from_model()` so `llama_context` allocates real Flash Attention KV cache (`Q8_0` default, or `Q4_0`/`F16`) and compute scheduler buffers (upstream: `ggml-org/llama.cpp#31141`, already merged upstream; remove once pinned `llama.cpp` is bumped past `#31141`).
+   - `model->hparams.no_alloc` is cleared immediately before `llama_init_from_model()` so `llama_context` allocates real Flash Attention KV cache (`Q8_0` default, or `Q4_0`/`F16`) and compute scheduler buffers (`upstream: ggml-org/llama.cpp#32893`; remove once pinned `llama.cpp` includes `#32893`).
 4. **Race-Free Tensor-Pointer `cb_eval` Hook & Single-Owner I/O Worker:**
    - Every streamed `ggml_tensor*` is mapped O(1) to its layer index (`tensor_to_layer`).
    - A single I/O worker thread exclusively owns `pin_buf`, the dedicated `cudaStreamNonBlocking` copy stream, and `LayerIoPool` scratch buffers, handling both background dense prefetches and priority MoE expert slice jobs cleanly without data races. (On Vulkan, `ggml_backend_tensor_set` runs on the eval thread inside `cb_eval(ask=false)` while the worker handles `pread` only.)
@@ -40,7 +40,7 @@ Both `ggml-cuda` and `ggml-vulkan` validate backend buffer ownership by checking
 
 **Hardware:** NVIDIA Jetson Orin Nano (`aarch64`, 6× Cortex-A78AE @ `1.728 GHz` `performance`, 7.3 GiB usable unified LPDDR5, Ampere `sm_87` CUDA 12.6, Crucial T500 PCIe NVMe SSD behind **LUKS2 `dm-crypt` AES-XTS**, INA3221 hardware `VDD_IN` power rail measuring `~7.7–8.1 W` idle).
 
-Full normalized dataset (**130 records** across 4 engines): [benchmarks.json](../benchmarks/hf-dataset/data/benchmarks.json), [benchmarks.jsonl](../benchmarks/hf-dataset/data/benchmarks.jsonl), and [train-00000-of-00001.parquet](../benchmarks/hf-dataset/data/train-00000-of-00001.parquet).
+Full normalized dataset (**130 records** across 4 engines): see [benchmarks/hf-dataset/README.md](../benchmarks/hf-dataset/README.md) (generated into gitignored `benchmarks/hf-dataset/data/` by [benchmarks/export_hf_dataset.py](../benchmarks/export_hf_dataset.py)).
 
 ### A. `Qwen2.5-14B-Instruct` (8.37 GiB GGUF vs. HF 4-bit) — Round 8 (`v0.1.0`) & Competitors
 
@@ -94,7 +94,7 @@ Full normalized dataset (**130 records** across 4 engines): [benchmarks.json](..
 | **Qwen3-30B-A3B** — `layerstream` sparse + TinyLFU + `0.6B` | `open_ended` | 0/48 | **3.26 s** | **11.24 s** | 0.317 *(0.233–0.400)* | 23.3% | 708 MiB/s | **3,969 MiB** | **0.0 MiB** | 32.98 / 3.21 |
 | **Qwen3-30B-A3B** — `layerstream` sparse + TinyLFU + `0.6B` | `code_edit` | 0/48 | 33.06 s* | 13.60 s | 0.113 *(0.066–0.159)* | 16.0% | 267 MiB/s* | **3,974 MiB** | **-2.0 MiB** | 89.98 / 5.21 |
 
-- **Why `OLMoE` jumps `15.8×–17.9×` while `Qwen3-30B-A3B` trails stock `llama.cpp` CPU `mmap` on `orin-nano`:** `OLMoE` (`Q2_K`, 2.5 GiB total) fits its hot experts inside `layerstream`'s TinyLFU RAM cache (`98–100%` hit rate), yielding `12–13.7 tok/s` at `R=0` and `0 MiB` swap. On `Qwen3-30B-A3B` (`17.3 GiB`, 128 experts/layer), the 1 GiB TinyLFU cache captures `16–23%` of expert slices, while the remaining random small-slice `O_DIRECT` bursts trigger a Jetson Tegra PCIe/NVMe kernel quirk (`nvme nvme1: I/O tag ... QID 5/6 timeout, completion polled` — 30-second IRQ loss stalls, visible in the `33.06 s` load and `267 MiB/s` `pread` on `code_edit`). Meanwhile, stock `llama.cpp` CPU `mmap` lets the Linux page cache occupy ~6 GiB of RAM to absorb random expert accesses at `1.27 tok/s`.
+- **Why `OLMoE` jumps `15.8×` (`open_ended`, up to `17.9×` vs. `prompt_heavy` across workloads) while `Qwen3-30B-A3B` trails stock `llama.cpp` CPU `mmap` on `orin-nano`:** `OLMoE` (`Q2_K`, 2.5 GiB total) fits its hot experts inside `layerstream`'s TinyLFU RAM cache (`98–100%` hit rate), yielding `12–13.7 tok/s` at `R=0` and `0 MiB` swap. On `Qwen3-30B-A3B` (`17.3 GiB`, 128 experts/layer), the 1 GiB TinyLFU cache captures `16–23%` of expert slices, while the remaining random small-slice `O_DIRECT` bursts trigger a Jetson Tegra PCIe/NVMe kernel quirk (`nvme nvme1: I/O tag ... QID 5/6 timeout, completion polled` — 30-second IRQ loss stalls, visible in the `33.06 s` load and `267 MiB/s` `pread` on `code_edit`). Meanwhile, stock `llama.cpp` CPU `mmap` lets the Linux page cache occupy ~6 GiB of RAM to absorb random expert accesses at `1.27 tok/s`.
 
 ---
 
@@ -104,7 +104,7 @@ Full normalized dataset (**130 records** across 4 engines): [benchmarks.json](..
    - During early testing with `cudaPackages_12_6` against `orin-nano`'s JetPack 7 / L4T R39 (CUDA 13) host driver, `cublasSgemm` (`F32`) silently returned `CUBLAS_STATUS_SUCCESS` without writing `ffn_moe_logits-0` (`[2048, 128] × [2048, N]`) on `Qwen3-30B-A3B`.
    - **Root fix in `flake.nix` (no runtime workaround needed):** Switching `flake.nix` from `pkgs.cudaPackages_12_6` to nixpkgs' default `pkgs.cudaPackages` (`CUDA 13.4` / `libcublas 13.8.2.12`, matching the JetPack 7 driver) resolved the `cublasSgemm` fault natively with standard `F32` router GEMMs, allowing us to remove our temporary `bf16` env workaround completely.
 2. **Jetson `orin-nano` `nvme1` PCIe MSI-X IRQ Loss Under Random `O_DIRECT` Bursts:**
-   - Sequential full-layer `O_DIRECT` reads (`156–275 MiB`) sustain `2.8–2.96 GiB/s` cleanly with zero timeouts. Heavy bursts of tiny random `O_DIRECT` slices (e.g., 128-expert `Qwen3-30B-A3B`) occasionally hit 30-second Tegra NVMe completion-polling timeouts in `dmesg`. Lowering our sequential full-layer crossover from `>=75%` to `>25%` of active experts cut `Qwen3-30B-A3B` TTFT **4.3×** (`59.2 s → 13.8 s`) and total time **6.4×** (`560 s → 88 s`).
+   - Sequential full-layer `O_DIRECT` reads (`156–275 MiB`) sustain `2.8–2.96 GiB/s` cleanly with zero timeouts. Heavy bursts of tiny random `O_DIRECT` slices (e.g., 128-expert `Qwen3-30B-A3B`) occasionally hit 30-second Tegra NVMe completion-polling timeouts in `dmesg`. Lowering our sequential full-layer crossover from `>=75%` to `>25%` of active experts cut `Qwen3-30B-A3B` TTFT **4.3×** (`59.2 s → 13.8 s`) and total time **6.4×** (`560 s → 88 s`) *(no-link: Jetson Tegra PCIe/NVMe kernel quirk observed in local `dmesg`, not an upstream `llama.cpp` bug)*.
 3. **Key Negative & Trade-Off Ablations (Rounds 2–6):**
    - **Multi-threaded `O_DIRECT` (`io_threads=1` vs `2` vs `4`) regressed up to 57% on LUKS2 `dm-crypt`:** `io_threads=1` achieved `3.427 / 1.691 tok/s` vs. `2.127 / 0.719 tok/s` at `io_threads=4`. A single full-layer `pread` already fans 128 KB BIOs across all 6 `kcryptd` workers without breaking sequential NVMe locality.
    - **Draft model Pareto on 8 GB edge hardware:** `Qwen2.5-0.5B` (469 MiB) beat `Qwen2.5-1.5B` (1.04 GiB) by **2.5×–3.0×** because spending ~580 MiB on extra resident target layers beat the negligible acceptance gain.
@@ -119,7 +119,7 @@ Full normalized dataset (**130 records** across 4 engines): [benchmarks.json](..
 3. **AMD APU / Unified-Memory Hosts (e.g., Ryzen 8700G + 64 GB DDR5):** On Linux `amdgpu`, raising `ttm.pages_limit` / `ttm.page_pool_size` above the default 50% RAM cap lets Vulkan iGPUs utilize ~48–54 GB of unified DDR5 for huge resident + TinyLFU expert caches on 123B–235B+ models.
 
 ### B. Upstream `ggml-org/llama.cpp`
-1. **Jetson Tegra Unified Memory (`upstream: ggml-org/llama.cpp#15034`):** When upstream resolves Tegra UMA coherency and re-enables `CUDA_Host` on integrated Jetson GPUs, `layerstream-plugin`'s `uma_zero_copy` path will activate automatically, freeing the `166–277 MiB` `pin_buf` and eliminating the H2D copy step.
+1. **Jetson Tegra Unified Memory (closed upstream `#15034` / `#16308`):** Upstream disabled `CUDA_Host` on integrated Jetson GPUs in `#16308` (closing `#15034`, with no active upstream re-enablement PR yet). Until an upstream fix lands, `layerstream-plugin` keeps `uma_zero_copy=false` by default and provides an opt-in overlay in [0001-cuda-jetson-uma-integrated.patch](../patches/llama.cpp/0001-cuda-jetson-uma-integrated.patch).
 2. **GPUDirect Storage (`cuFile` / KvikIO) on desktop Linux NVIDIA GPUs:** Direct NVMe-to-VRAM transfers bypassing host bounce buffers (desktop-only; unsupported on Jetson L4T today).
 
 ### C. `Mesh-LLM` Ecosystem (`mesh-llm`)

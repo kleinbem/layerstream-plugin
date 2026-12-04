@@ -1,6 +1,6 @@
 # Upstream `llama.cpp` Tracking
 
-`layerstream-plugin` builds against unmodified upstream [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`master`, pinned in [`.github/workflows/maintain.yml`](../.github/workflows/maintain.yml) and [`crates/layerstream-core/build.rs`](../crates/layerstream-core/build.rs)).
+`layerstream-plugin` builds against unmodified upstream [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`master`, pinned in [`flake.nix`](../flake.nix), synced with [`.github/workflows/maintain.yml`](../.github/workflows/maintain.yml), and consumed via `LLAMA_CPP_DIR` in [`crates/layerstream-core/build.rs`](../crates/layerstream-core/build.rs)).
 
 ## Patch Policy
 
@@ -36,4 +36,4 @@
 ## Maintenance Workflow
 
 - `.github/workflows/maintain.yml` opens weekly fast-forward PRs tracking `ggml-org/llama.cpp` `master`.
-- When bumping the pin, re-check this list and remove any workarounds in `llama_compat.hpp` whose upstream PR has landed.
+- When bumping the pin in `flake.nix`, verify that the newly pinned commit contains an upstream fix before removing its workaround in `llama_compat.hpp` (retain `clear_model_no_alloc()` until `#32893` is in the pinned commit).

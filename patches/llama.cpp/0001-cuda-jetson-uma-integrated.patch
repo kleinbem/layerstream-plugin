@@ -5,8 +5,12 @@ Re-enables `cudaDeviceProp::integrated` detection for unified-memory CUDA
 devices (e.g. Jetson Orin Nano / JetPack 7, DGX Spark) so llama.cpp can use
 zero-copy `CUDA_Host` pinned unified buffers without doubling memory usage.
 
-upstream: ggml-org/llama.cpp#15034
-upstream: ggml-org/llama.cpp#16308
+WARNING: Experimental opt-in A/B benchmark overlay only (disabled by default).
+Upstream disabled `integrated` in #16308 due to corrupted output reports
+(e.g. Gemma 3n in #15034); do not enable in production until verified.
+
+Historical: ggml-org/llama.cpp#15034 (closed), ggml-org/llama.cpp#16308 (merged)
+no-link: no active upstream re-enablement PR exists yet; kept as opt-in overlay.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
