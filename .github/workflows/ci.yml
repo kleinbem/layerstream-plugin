@@ -200,27 +200,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Audit root Cargo.lock (RUSTSEC)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Audit bindings/python/Cargo.lock (RUSTSEC)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: bindings/python/Cargo.lock
-
-      - name: Audit bindings/node/Cargo.lock (RUSTSEC)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: bindings/node/Cargo.lock
-
-      - name: Install cargo-deny
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-deny
+          tool: cargo-audit,cargo-deny
+
+      - name: Audit root and binding Cargo.lock files (RUSTSEC)
+        run: |
+          cargo audit --file Cargo.lock
+          cargo audit --file bindings/python/Cargo.lock
+          cargo audit --file bindings/node/Cargo.lock
 
       - name: Check licenses, bans, advisories, and sources (cargo-deny)
         run: cargo deny --locked check
@@ -273,6 +262,10 @@ jobs:
           echo "layerstream-plugin release size: ${KB} KB, cold-start: ${START_MS} ms"
           if [ "$KB" -gt 14000 ]; then
             echo "::error::Release binary ${KB} KB exceeds 14,000 KB budget"
+            exit 1
+          fi
+          if awk "BEGIN { exit !($START_MS > 250.0) }"; then
+            echo "::error::Cold-start ${START_MS} ms exceeds 250 ms budget"
             exit 1
           fi
 

@@ -34,7 +34,12 @@ jobs:
           git checkout -B "$branch"
           git add flake.lock
           git commit -m "chore(nix): update nixpkgs in flake.lock"
-          git push --force-with-lease origin "$branch"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git push --force-with-lease="refs/heads/$branch:refs/remotes/origin/$branch" origin "$branch"
+          else
+            git push origin "$branch"
+          fi
 
           if ! gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number' | grep -q .; then
             gh pr create \
@@ -101,7 +106,12 @@ jobs:
           git checkout -B "$branch"
           git add flake.nix flake.lock
           git commit -m "chore(deps): bump llama.cpp to ${latest_sha:0:9}"
-          git push --force-with-lease origin "$branch"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git push --force-with-lease="refs/heads/$branch:refs/remotes/origin/$branch" origin "$branch"
+          else
+            git push origin "$branch"
+          fi
 
           if ! gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number' | grep -q .; then
             gh pr create \

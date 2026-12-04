@@ -2,7 +2,7 @@
   description = "Out-of-core GGUF layer-streaming inference engine and Mesh-LLM plugin";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/0bb2eedc20e4739f29e8045034f2828ad7054f8f";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     llama-cpp-src = {
       url = "github:ggml-org/llama.cpp/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c";
       flake = false;

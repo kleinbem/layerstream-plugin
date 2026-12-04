@@ -22,7 +22,9 @@ updates:
           - "*"
 
   - package-ecosystem: "pip"
-    directory: "/bindings/python"
+    directories:
+      - "/bindings/python"
+      - "/bindings/python-cuda13"
     schedule:
       interval: "weekly"
     groups:
