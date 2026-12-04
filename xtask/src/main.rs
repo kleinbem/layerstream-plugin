@@ -156,7 +156,11 @@ fn normalize_yaml_scalar(raw: &str) -> std::borrow::Cow<'_, str> {
     if trimmed.starts_with('#') {
         return std::borrow::Cow::Borrowed("");
     }
-    match trimmed.find(" #") {
+    match trimmed
+        .as_bytes()
+        .windows(2)
+        .position(|w| matches!(w, b" #" | b"\t#"))
+    {
         Some(idx) => std::borrow::Cow::Borrowed(trimmed[..idx].trim_end()),
         None => std::borrow::Cow::Borrowed(trimmed),
     }
@@ -830,6 +834,11 @@ mod tests {
             normalize_yaml_scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # pinned"),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+        assert_eq!(
+            normalize_yaml_scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t# pinned"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(normalize_yaml_scalar("abc#def"), "abc#def");
         assert_eq!(normalize_yaml_scalar("\"abc#def\" # trailing"), "abc#def");
         assert_eq!(normalize_yaml_scalar("'abc#def' # trailing"), "abc#def");
 
