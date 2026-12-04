@@ -1,4 +1,4 @@
-"""Property-based (`hypothesis`) and native `pytest-asyncio` tests for Python 3.14+ SDK."""
+"""Property-based (`hypothesis`) and native `pytest-asyncio` tests for Python 3.15+ SDK."""
 
 import asyncio
 import enum
@@ -232,6 +232,7 @@ async def test_native_pytest_asyncio_cancellation_and_pep649_dataclasses(
         )
         obj = parsed_resp.choices[0].message.parsed
         assert isinstance(obj, NestedReport)
+        assert isinstance(obj.mode, Mode)
         assert obj.mode in (Mode.FAST, Mode.SAFE)
         assert obj.tag in ("alpha", "beta", None)
         assert isinstance(obj.pair, tuple) and len(obj.pair) == 2
@@ -241,19 +242,29 @@ async def test_native_pytest_asyncio_cancellation_and_pep649_dataclasses(
         # Task cancellation during async streaming must cleanly close the stream without hanging.
         stream = await client.chat.completions.create(
             messages=[{"role": "user", "content": "a b c"}],
-            max_tokens=64,
+            max_tokens=512,
             stream=True,
         )
+        first_chunk = asyncio.Event()
 
-        async def _consume_one_and_cancel() -> None:
+        async def _consume_until_cancelled() -> None:
             async with stream as s:
-                first = await anext(s)
-                assert first.object == "chat.completion.chunk"
-                raise asyncio.CancelledError
+                async for chunk in s:
+                    assert chunk.object == "chat.completion.chunk"
+                    delta = chunk.choices[0].delta
+                    if delta.content or delta.reasoning_content:
+                        first_chunk.set()
+                        await asyncio.sleep(0)
 
+        consumer = asyncio.create_task(_consume_until_cancelled())
+        await asyncio.wait_for(first_chunk.wait(), timeout=10.0)
+        consumer.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await _consume_one_and_cancel()
+            await asyncio.wait_for(consumer, timeout=10.0)
 
         # Follow-up request succeeds immediately (lock was released cleanly on cancellation).
-        follow = await client.completions.create(prompt="a b", max_tokens=4)
+        follow = await asyncio.wait_for(
+            client.completions.create(prompt="a b", max_tokens=4),
+            timeout=10.0,
+        )
         assert len(follow.choices[0].text) > 0

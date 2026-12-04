@@ -169,7 +169,10 @@ def main() -> int:
                 text=True,
             )
 
-            def _poll_rss() -> None:
+            def _poll_rss(
+                proc: subprocess.Popen[str] = proc,
+                stop_evt: threading.Event = stop_evt,
+            ) -> None:
                 nonlocal peak_rss_mib
                 while not stop_evt.is_set() and proc.poll() is None:
                     rss = read_proc_kb(f"/proc/{proc.pid}/status", "VmHWM:") / 1024.0

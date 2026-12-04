@@ -125,6 +125,8 @@ def _dataclass_to_json_schema(
     props: JsonDict = {}
     required: list[str] = []
     for f in dataclasses.fields(dc_cls):
+        if not f.init:
+            continue
         py_t = resolved_types.get(f.name, f.type)
         props[f.name] = _annotation_to_json_schema(
             py_t, f"{dc_cls.__name__}.{f.name}", _seen=next_seen
@@ -146,29 +148,55 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         cls = typing.cast(type[Any], tp)
         if issubclass(cls, enum.Enum):
             return cls(val)
-        if dataclasses.is_dataclass(cls) and isinstance(val, Mapping):
-            return _instantiate_dataclass(cls, typing.cast(Mapping[str, Any], val))
+        if dataclasses.is_dataclass(cls):
+            if isinstance(val, Mapping):
+                return _instantiate_dataclass(cls, typing.cast(Mapping[str, Any], val))
+            raise TypeError(f"expected mapping for {cls.__name__}")
+        if cls is bool:
+            if not isinstance(val, bool):
+                raise TypeError("expected bool")
+            return val
+        if cls is int:
+            if not isinstance(val, int) or isinstance(val, bool):
+                raise TypeError("expected int")
+            return val
+        if cls is float:
+            if not isinstance(val, (int, float)) or isinstance(val, bool):
+                raise TypeError("expected float")
+            return float(val)
+        if cls is str:
+            if not isinstance(val, str):
+                raise TypeError("expected str")
+            return val
         return val
     origin = get_origin(tp)
     args = get_args(tp)
-    if origin is types.UnionType:
+    if origin in (types.UnionType, typing.Union):
+        if type(val) in args:
+            return val
         for branch in args:
             try:
                 return _coerce_value_for_type(val, branch)
             except TypeError, ValueError, KeyError:
                 continue
         return val
-    if origin in (list, Sequence) and args and isinstance(val, list):
+    if origin in (list, Sequence) and args:
+        if not isinstance(val, list):
+            raise TypeError("expected list")
         items = typing.cast(list[Any], val)
         return [_coerce_value_for_type(v, args[0]) for v in items]
-    if origin is tuple and isinstance(val, list):
+    if origin is tuple:
+        if not isinstance(val, list):
+            raise TypeError("expected list for tuple")
         items = typing.cast(list[Any], val)
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce_value_for_type(v, args[0]) for v in items)
         if args and len(args) == len(items):
             return tuple(_coerce_value_for_type(v, a) for v, a in zip(items, args, strict=True))
         return tuple(items)
-    if origin in (dict, Mapping) and len(args) == 2 and isinstance(val, Mapping):
+    if origin in (dict, Mapping) and len(args) == 2:
+        if not isinstance(val, Mapping):
+            raise TypeError("expected mapping")
         mapping = typing.cast(Mapping[Any, Any], val)
         return {k: _coerce_value_for_type(v, args[1]) for k, v in mapping.items()}
     return val

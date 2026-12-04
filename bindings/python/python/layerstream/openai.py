@@ -69,6 +69,7 @@ class _ModelManager:
         model: Any = None,
         *,
         isolated_worker: bool = False,
+        lazy_init: bool = False,
         model_kwargs: JsonDict,
     ) -> None:
         from . import AutoModel
@@ -79,16 +80,21 @@ class _ModelManager:
         self._model_kwargs = dict(model_kwargs)
         self._models: JsonDict = {}
         self._owned: set[str] = set()
+        self._loading: dict[str, threading.Event] = {}
+        self._generation = 0
         self._default_id: str | None = None
 
         if model is not None:
             if isinstance(model, str):
-                loaded = AutoModel.from_pretrained(
-                    model, isolated_worker=isolated_worker, **self._model_kwargs
-                )
-                self._models[model] = loaded
-                self._owned.add(model)
-                self._default_id = model
+                if lazy_init:
+                    self._default_id = model
+                else:
+                    loaded = AutoModel.from_pretrained(
+                        model, isolated_worker=isolated_worker, **self._model_kwargs
+                    )
+                    self._models[model] = loaded
+                    self._owned.add(model)
+                    self._default_id = model
             elif hasattr(model, "generate") and hasattr(model, "chat"):
                 mid = str(getattr(model, "model_path", None) or "default")
                 self._models[mid] = model
@@ -97,32 +103,61 @@ class _ModelManager:
                 raise TypeError("model must be None, a model spec string, or an AutoModel instance")
 
     def resolve(self, requested_model: str | None) -> tuple[str, Any]:
-        with self._lock:
-            key = requested_model or self._default_id
-            if not key:
-                raise ValueError(
-                    "no model specified; pass `model=...` to OpenAI(...) or `create(model=...)`"
-                )
-            existing = self._models.get(key)
-            if existing is not None and existing.is_loaded:
-                return key, existing
-            if existing is None and len(self._models) == 1 and self._default_id is not None:
-                default_inst = self._models[self._default_id]
-                if default_inst.is_loaded and (
-                    requested_model is None or requested_model == default_inst.model_path
+        while True:
+            wait_evt: threading.Event | None = None
+            with self._lock:
+                key = requested_model or self._default_id
+                if not key:
+                    raise ValueError(
+                        "no model specified; pass `model=...` to OpenAI(...) or `create(model=...)`"
+                    )
+                existing = self._models.get(key)
+                if existing is not None and existing.is_loaded:
+                    return key, existing
+                if (
+                    existing is None
+                    and len(self._models) == 1
+                    and self._default_id is not None
+                    and (default_inst := self._models.get(self._default_id)) is not None
+                    and default_inst.is_loaded
+                    and (requested_model is None or requested_model == default_inst.model_path)
                 ):
                     return self._default_id, default_inst
+                wait_evt = self._loading.get(key)
+                if wait_evt is None:
+                    evt = threading.Event()
+                    self._loading[key] = evt
+                    load_gen = self._generation
+                    break
+            wait_evt.wait()
 
+        try:
             loaded = self._auto_cls.from_pretrained(
                 key,
                 isolated_worker=self._isolated_worker,
                 **self._model_kwargs,
             )
-            self._models[key] = loaded
-            self._owned.add(key)
-            if self._default_id is None:
-                self._default_id = key
-            return key, loaded
+        except BaseException:
+            with self._lock:
+                self._loading.pop(key, None)
+            evt.set()
+            raise
+
+        stale = False
+        with self._lock:
+            self._loading.pop(key, None)
+            if load_gen != self._generation:
+                stale = True
+            else:
+                self._models[key] = loaded
+                self._owned.add(key)
+                if self._default_id is None:
+                    self._default_id = key
+        evt.set()
+        if stale:
+            loaded.unload()
+            raise RuntimeError("OpenAI client was closed during model load")
+        return key, loaded
 
     def list_models(self) -> SyncPage:
         with self._lock:
@@ -131,6 +166,7 @@ class _ModelManager:
 
     def unload_all(self) -> None:
         with self._lock:
+            self._generation += 1
             owned_models = [self._models[k] for k in self._owned if k in self._models]
             for k in list(self._owned):
                 self._models.pop(k, None)
@@ -311,7 +347,7 @@ class _ChatCompletionsResource:
                 max_draft_tokens=max_draft_tokens,
                 **sample_kw,
             )
-            summary = getattr(eng, "last_summary", None)
+            summary = None
 
         if not isinstance(raw, str):
             raise TypeError("expected string chat completion")
@@ -508,7 +544,7 @@ class _CompletionsResource:
                 max_draft_tokens=max_draft_tokens,
                 **sample_kw,
             )
-            summary = getattr(eng, "last_summary", None)
+            summary = None
 
         if not isinstance(text, str):
             raise TypeError("expected string completion")
@@ -542,9 +578,11 @@ class OpenAI:
     ) -> None:
         model_kwargs.pop("api_key", None)
         model_kwargs.pop("base_url", None)
+        lazy_init = bool(model_kwargs.pop("_lazy_init", False))
         self._mgr = _ModelManager(
             model,
             isolated_worker=isolated_worker,
+            lazy_init=lazy_init,
             model_kwargs=model_kwargs,
         )
         self.chat = _ChatNamespace(self._mgr)
@@ -700,6 +738,7 @@ class AsyncOpenAI:
         self._sync_client = OpenAI(
             model,
             isolated_worker=isolated_worker,
+            _lazy_init=isinstance(model, str),
             **model_kwargs,
         )
         self.chat = _AsyncChatNamespace(self._sync_client.chat.completions)
