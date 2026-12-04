@@ -2,12 +2,10 @@ import gc
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -15,6 +13,48 @@ from pathlib import Path
 import pytest
 
 from layerstream import AutoModel, TokenStream, __version__, probe_gpu_memory
+
+
+def _open_exit_waiter(pid: int) -> object | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    synchronize = 0x00100000
+    handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)  # type: ignore[attr-defined]
+    if not handle:
+        raise OSError(f"OpenProcess({pid}) failed: {ctypes.GetLastError()}")  # type: ignore[attr-defined]
+    return handle
+
+
+def _wait_pid_exit(pid: int, waiter: object | None, timeout: float) -> None:
+    if os.name == "nt":
+        import ctypes
+
+        wait_object_0 = 0
+        wait_timeout = 0x102
+        assert waiter is not None
+        try:
+            rc = ctypes.windll.kernel32.WaitForSingleObject(waiter, int(timeout * 1000))  # type: ignore[attr-defined]
+        finally:
+            ctypes.windll.kernel32.CloseHandle(waiter)  # type: ignore[attr-defined]
+        if rc == wait_timeout:
+            raise AssertionError(f"worker pid {pid} still alive after {timeout}s")
+        if rc != wait_object_0:
+            raise AssertionError(f"WaitForSingleObject({pid}) failed with rc={rc}")
+        return
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            raise AssertionError(f"unexpected os.kill({pid}, 0) error: {exc}") from exc
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"worker pid {pid} still alive after {timeout}s")
+        time.sleep(0.05)
 
 
 def test_version_and_probe() -> None:
@@ -97,30 +137,36 @@ def test_gil_released_during_generation(synthetic_gguf: Path) -> None:
         prefer_direct_io=False,
     ) as model:
         done = threading.Event()
-        ticks = 0
+        in_call = threading.Event()
+        in_call_ticks = 0
 
         def ticker() -> None:
-            nonlocal ticks
+            nonlocal in_call_ticks
             while not done.is_set():
-                ticks += 1
+                if in_call.is_set():
+                    in_call_ticks += 1
                 time.sleep(0.001)
 
         worker = threading.Thread(target=ticker)
         worker.start()
         try:
             for _ in range(4):
-                out = model.generate(
-                    "a b c d e f a b c d",
-                    max_tokens=24,
-                    temperature=0.0,
-                    ngram_speculation=False,
-                )
+                in_call.set()
+                try:
+                    out = model.generate(
+                        "a b c d e f a b c d",
+                        max_tokens=24,
+                        temperature=0.0,
+                        ngram_speculation=False,
+                    )
+                finally:
+                    in_call.clear()
                 assert len(out) > 0
         finally:
             done.set()
             worker.join(timeout=5.0)
 
-        assert ticks > 0, "background Python thread made zero progress (GIL was held)"
+        assert in_call_ticks > 0, "background Python thread made zero progress (GIL was held)"
 
 
 def test_from_pretrained_hf_uri_and_base_repo_resolution(
@@ -144,11 +190,14 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
         "utf-8"
     )
 
+    body_downloads = 0
+
     class MockHfHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_GET(self) -> None:
+            nonlocal body_downloads
             if self.path == "/api/models/MockOrg/TinyBase/tree/main?recursive=true":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -162,6 +211,7 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
                 self.end_headers()
                 self.wfile.write(tree_gguf)
             elif self.path == "/MockOrg/TinyBase-GGUF/resolve/main/Synthetic-Q4_K_M.gguf":
+                body_downloads += 1
                 self.send_response(200)
                 self.send_header("ETag", f'"{sha}"')
                 self.send_header("Content-Length", str(len(payload)))
@@ -203,7 +253,9 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
             out = model.generate("a b c", max_tokens=6)
             assert len(out) > 0
 
-        # 2. Explicit hf:// URI hits local cache and opens cleanly
+        assert body_downloads == 1
+
+        # 2. Explicit hf:// URI hits local cache and opens cleanly without re-downloading
         with AutoModel.from_pretrained(
             "hf://MockOrg/TinyBase-GGUF:Synthetic-Q4_K_M.gguf",
             cache_dir=cache_dir,
@@ -214,6 +266,7 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
             prefer_direct_io=False,
         ) as model2:
             assert model2.is_loaded
+        assert body_downloads == 1
 
         # 2b. Explicit quant override works, and unknown quant lists available quants
         with AutoModel.from_pretrained(
@@ -351,35 +404,51 @@ def test_stop_sequences_and_sampling_seed_determinism(synthetic_gguf: Path) -> N
 def test_implicit_stream_drop_cancellation_and_concurrent_threads(
     synthetic_gguf: Path,
 ) -> None:
-    with AutoModel.from_pretrained(
-        str(synthetic_gguf),
-        use_gpu=False,
-        ctx_size=128,
-        batch_size=64,
-        vram_budget_mb=0,
-        prefer_direct_io=False,
-    ) as model:
-        expected = model.generate("a b c d", max_tokens=8, temperature=0.0)
+    script = """
+import gc, sys
+from concurrent.futures import ThreadPoolExecutor
+from layerstream import AutoModel
 
-        # Break out of a stream without `with` / `.close()` -> Drop cancels background worker
-        for chunk in model.generate("a b c d", max_tokens=24, temperature=0.0, stream=True):
-            assert isinstance(chunk, str)
-            break
-        gc.collect()
+with AutoModel.from_pretrained(
+    sys.argv[1],
+    use_gpu=False,
+    ctx_size=128,
+    batch_size=64,
+    vram_budget_mb=0,
+    prefer_direct_io=False,
+) as model:
+    expected = model.generate("a b c d", max_tokens=8, temperature=0.0)
 
-        # Subsequent call acquires the engine lock cleanly without deadlock
-        after = model.generate("a b c d", max_tokens=8, temperature=0.0)
-        assert after == expected
+    # Break out of a stream without `with` / `.close()` -> Drop cancels background worker
+    for chunk in model.generate("a b c d", max_tokens=24, temperature=0.0, stream=True):
+        assert isinstance(chunk, str)
+        break
+    gc.collect()
 
-        # Two threads calling `.generate()` on the same AutoModel serialize cleanly
-        def run_once() -> str:
-            return model.generate("a b c d", max_tokens=8, temperature=0.0)
+    # Subsequent call acquires the engine lock cleanly without deadlock
+    after = model.generate("a b c d", max_tokens=8, temperature=0.0)
+    assert after == expected
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(run_once)
-            f2 = pool.submit(run_once)
-            assert f1.result(timeout=30.0) == expected
-            assert f2.result(timeout=30.0) == expected
+    # Two threads calling `.generate()` on the same AutoModel serialize cleanly
+    def run_once() -> str:
+        return model.generate("a b c d", max_tokens=8, temperature=0.0)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_once)
+        f2 = pool.submit(run_once)
+        assert f1.result(timeout=20.0) == expected
+        assert f2.result(timeout=20.0) == expected
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(synthetic_gguf)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"deadlock check failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
 
 def test_input_validation_and_unload_idempotency(synthetic_gguf: Path) -> None:
@@ -439,104 +508,145 @@ def test_sigint_cancels_streaming_and_non_streaming_generation(
     synthetic_gguf: Path,
 ) -> None:
     """SIGINT must interrupt both stream=False and stream=True and leave the model usable."""
-    with AutoModel.from_pretrained(
-        str(synthetic_gguf),
-        use_gpu=False,
-        ctx_size=256,
-        batch_size=64,
-        vram_budget_mb=0,
-        prefer_direct_io=False,
-    ) as model:
-        # 1. Non-streaming generation must honor SIGINT via py.check_signals().
-        timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
+    script = """
+import signal, sys, threading, time
+from layerstream import AutoModel
+
+with AutoModel.from_pretrained(
+    sys.argv[1],
+    use_gpu=False,
+    ctx_size=256,
+    batch_size=64,
+    vram_budget_mb=0,
+    prefer_direct_io=False,
+) as model:
+    # 1. Non-streaming generation must honor SIGINT via py.check_signals().
+    in_call = False
+    interrupted_in_call = False
+    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        for _ in range(64):
+            in_call = True
+            try:
+                model.generate(
+                    "a b c d e f",
+                    max_tokens=192,
+                    temperature=0.0,
+                    ngram_speculation=False,
+                )
+            except KeyboardInterrupt:
+                interrupted_in_call = in_call
+                break
+            finally:
+                in_call = False
+    finally:
+        timer.cancel()
+    assert interrupted_in_call, "KeyboardInterrupt was not raised inside generate()"
+
+    # Model lock must be cleanly released right after KeyboardInterrupt.
+    recovered = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert isinstance(recovered, str) and len(recovered) > 0
+
+    # 2. Streaming generation must honor SIGINT and join its worker cleanly.
+    in_call = False
+    interrupted_in_call = False
+    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        for _ in range(64):
+            in_call = True
+            try:
+                for _ in model.generate(
+                    "a b c d e f",
+                    max_tokens=192,
+                    temperature=0.0,
+                    stream=True,
+                    ngram_speculation=False,
+                ):
+                    pass
+            except KeyboardInterrupt:
+                interrupted_in_call = in_call
+                break
+            finally:
+                in_call = False
+    finally:
+        timer.cancel()
+    assert interrupted_in_call, "KeyboardInterrupt was not raised inside streaming generate()"
+
+    recovered2 = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert recovered2 == recovered
+
+    # 3. SIGINT must promptly interrupt both stream=False and stream=True while another
+    # retained stream holds the engine mutex (neither call can complete until SIGINT cancels).
+    held_stream = model.generate(
+        "a b c d e f",
+        max_tokens=192,
+        temperature=0.0,
+        stream=True,
+        ngram_speculation=False,
+    )
+    try:
+        assert isinstance(next(held_stream), str)
+        # Let the retained stream fill its 64-slot channel and hold the engine mutex.
+        time.sleep(0.2)
+
+        timer = threading.Timer(0.05, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
         timer.start()
         try:
-            with pytest.raises(KeyboardInterrupt):
-                for _ in range(64):
-                    model.generate(
-                        "a b c d e f",
-                        max_tokens=192,
-                        temperature=0.0,
-                        ngram_speculation=False,
-                    )
+            got_kbi = False
+            try:
+                model.generate(
+                    "a b c d e f",
+                    max_tokens=64,
+                    temperature=0.0,
+                    ngram_speculation=False,
+                )
+            except KeyboardInterrupt:
+                got_kbi = True
+            assert got_kbi, "KeyboardInterrupt was not raised while mutex held (generate)"
         finally:
             timer.cancel()
+        assert time.monotonic() - started < 2.0
 
-        # Model lock must be cleanly released right after KeyboardInterrupt.
-        recovered = model.generate("a b c d", max_tokens=4, temperature=0.0)
-        assert isinstance(recovered, str) and len(recovered) > 0
-
-        # 2. Streaming generation must honor SIGINT and join its worker cleanly.
-        timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
-        timer.start()
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                for _ in range(64):
-                    for _ in model.generate(
-                        "a b c d e f",
-                        max_tokens=192,
-                        temperature=0.0,
-                        stream=True,
-                        ngram_speculation=False,
-                    ):
-                        pass
-        finally:
-            timer.cancel()
-
-        recovered2 = model.generate("a b c d", max_tokens=4, temperature=0.0)
-        assert recovered2 == recovered
-
-        # 3. SIGINT must promptly interrupt both stream=False and stream=True while another
-        # retained stream holds the engine mutex (neither call can complete until SIGINT cancels).
-        held_stream = model.generate(
+        blocked_stream = model.generate(
             "a b c d e f",
-            max_tokens=192,
+            max_tokens=64,
             temperature=0.0,
             stream=True,
             ngram_speculation=False,
         )
+        timer = threading.Timer(0.05, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
+        timer.start()
         try:
-            assert isinstance(next(held_stream), str)
-            # Let the retained stream fill its 64-slot channel and hold the engine mutex.
-            time.sleep(0.2)
-
-            timer = threading.Timer(0.05, signal.raise_signal, args=(signal.SIGINT,))
-            started = time.monotonic()
-            timer.start()
+            got_kbi = False
             try:
-                with pytest.raises(KeyboardInterrupt):
-                    model.generate(
-                        "a b c d e f",
-                        max_tokens=64,
-                        temperature=0.0,
-                        ngram_speculation=False,
-                    )
-            finally:
-                timer.cancel()
-            assert time.monotonic() - started < 2.0
-
-            blocked_stream = model.generate(
-                "a b c d e f",
-                max_tokens=64,
-                temperature=0.0,
-                stream=True,
-                ngram_speculation=False,
-            )
-            timer = threading.Timer(0.05, signal.raise_signal, args=(signal.SIGINT,))
-            started = time.monotonic()
-            timer.start()
-            try:
-                with pytest.raises(KeyboardInterrupt):
-                    next(blocked_stream)
-            finally:
-                timer.cancel()
-                blocked_stream.close()
-            assert time.monotonic() - started < 2.0
+                next(blocked_stream)
+            except KeyboardInterrupt:
+                got_kbi = True
+            assert got_kbi, "KeyboardInterrupt was not raised while mutex held (stream)"
         finally:
-            held_stream.close()
+            timer.cancel()
+            blocked_stream.close()
+        assert time.monotonic() - started < 2.0
+    finally:
+        held_stream.close()
 
-        recovered3 = model.generate("a b c d", max_tokens=4, temperature=0.0)
-        assert recovered3 == recovered
+    recovered3 = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert recovered3 == recovered
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(synthetic_gguf)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"SIGINT test failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
 
 def test_interpreter_exit_with_live_model_and_stream(synthetic_gguf: Path) -> None:
@@ -666,50 +776,12 @@ def test_isolated_worker_parity_and_process_reap(synthetic_gguf: Path) -> None:
         )
         assert iso.kv_trim(2) is True
         iso.kv_clear()
+        exit_waiter = _open_exit_waiter(pid)
 
     # Worker process must be completely terminated and reaped after context exit!
     assert not iso.is_loaded
     assert iso.worker_pid is None
-    # On Windows, `os.kill(pid, 0)` can keep succeeding while the kernel holds the exited
-    # process object (or Defender inspects it); check `GetExitCodeProcess != STILL_ACTIVE`
-    # directly so Windows CI doesn't flake on slow teardown.
-    deadline = time.monotonic() + (10.0 if os.name == "nt" else 0.5)
-    exited = False
-    last_err: OSError | None = None
-    if os.name == "nt":
-        import ctypes
-
-        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        process_query_limited_info = 0x1000
-        still_active = 259
-        while True:
-            handle = k32.OpenProcess(process_query_limited_info, False, pid)
-            if not handle:
-                exited = True
-                break
-            code = ctypes.c_ulong(0)
-            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
-            k32.CloseHandle(handle)
-            if not ok or code.value != still_active:
-                exited = True
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-    else:
-        while True:
-            try:
-                os.kill(pid, 0)
-            except OSError as exc:
-                last_err = exc
-                exited = True
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-    assert exited, f"worker pid {pid} still alive after context exit"
-    if os.name != "nt":
-        assert isinstance(last_err, ProcessLookupError)
+    _wait_pid_exit(pid, exit_waiter, 10.0 if os.name == "nt" else 0.5)
 
 
 def test_grammar_and_json_schema_constrained_decoding(synthetic_json_gguf: Path) -> None:
@@ -794,8 +866,11 @@ def test_grammar_and_json_schema_constrained_decoding(synthetic_json_gguf: Path)
         raw_addl = model.generate("a b", max_tokens=64, temperature=0.0, json_schema=addl_schema)
         parsed_addl = json.loads(raw_addl)
         assert isinstance(parsed_addl, dict)
-        if "count" in parsed_addl:
-            assert type(parsed_addl["count"]) is int
+        for k, v in parsed_addl.items():
+            if k == "count":
+                assert type(v) is int
+            else:
+                assert type(v) is bool
 
         oneof_num_schema = {
             "type": "object",
@@ -985,7 +1060,7 @@ def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -
                 max_tokens=64,
             )
             decoded = json.loads(aresp.choices[0].message.content or "")
-            assert decoded["ok"] in (True, False)
+            assert type(decoded["ok"]) is bool
             assert 2 <= len(decoded["tag"]) <= 4
 
             astream = await aclient.chat.completions.create(
@@ -1012,7 +1087,6 @@ def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -
 
     # Verify isolated worker is reaped when AutoModel is garbage-collected without `.unload()`
     import gc
-    import time
 
     from layerstream import AutoModel
 
@@ -1035,23 +1109,10 @@ def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -
     assert "42" in tmpl_rendered
     pid = leaked.worker_pid
     assert pid is not None
+    exit_waiter = _open_exit_waiter(pid)
     del leaked
     gc.collect()
-    deadline = time.monotonic() + 5.0
-    still_alive = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            still_alive = False
-            break
-        except OSError as exc:
-            if os.name == "nt" and getattr(exc, "winerror", None) == 87:
-                still_alive = False
-                break
-            raise
-        time.sleep(0.05)
-    assert not still_alive, f"isolated worker {pid} still alive after GC"
+    _wait_pid_exit(pid, exit_waiter, 5.0)
 
 
 def test_advisor_check_recommend_pull_and_inspect(
