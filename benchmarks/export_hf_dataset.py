@@ -237,17 +237,18 @@ def main() -> None:
             f.write(json.dumps(rec) + "\n")
     print(f"Wrote JSONL -> {jsonl_path}")
 
+    parquet_path = data_dir / "train-00000-of-00001.parquet"
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
         table = pa.Table.from_pylist(records)
-        parquet_path = data_dir / "train-00000-of-00001.parquet"
         pq.write_table(table, parquet_path)
         print(f"Wrote Parquet -> {parquet_path}")
     except ImportError as exc:
         if args.require_parquet:
             raise SystemExit("pyarrow is required when --require-parquet is set") from exc
+        parquet_path.unlink(missing_ok=True)
         print("pyarrow not installed; skipped Parquet export (JSON/JSONL written).")
 
 

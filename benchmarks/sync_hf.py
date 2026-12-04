@@ -72,8 +72,9 @@ def main() -> None:
         str(args.results_dir),
         "--out-dir",
         str(args.dataset_dir),
-        "--require-parquet",
     ]
+    if not args.dry_run:
+        export_cmd.append("--require-parquet")
     if not args.allow_dirty_swap:
         export_cmd.append("--strict-clean-host")
     subprocess.run(  # noqa: S603 — explicit argv list invoking repo-local export script
