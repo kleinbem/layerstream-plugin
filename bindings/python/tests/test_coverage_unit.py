@@ -562,10 +562,25 @@ async def test_openai_streams_model_manager_and_fallback_engines(
     assert lazy_backend.unloaded is True
 
 
+@dataclasses.dataclass
+class _SchemaTestDetail:
+    count: int
+
+
+@dataclasses.dataclass
+class _SchemaTestItem:
+    name: str
+    extra: str | _SchemaTestDetail
+    num: float | int
+    computed: str = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.computed = self.name.upper()
+
+
 async def test_openai_model_manager_concurrency_and_schema_coercion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import dataclasses
     import threading
 
     from layerstream._schema import (
@@ -579,28 +594,14 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
         lambda: None,
     )
 
-    @dataclasses.dataclass
-    class Detail:
-        count: int
-
-    @dataclasses.dataclass
-    class Item:
-        name: str
-        extra: str | Detail
-        num: float | int
-        computed: str = dataclasses.field(init=False)
-
-        def __post_init__(self) -> None:
-            self.computed = self.name.upper()
-
-    schema = _dataclass_to_json_schema(Item)
+    schema = _dataclass_to_json_schema(_SchemaTestItem)
     assert "computed" not in schema["properties"]
     assert schema["required"] == ["name", "extra", "num"]
 
     inst = _instantiate_dataclass(
-        Item, {"name": "a", "extra": {"count": 5}, "num": 9007199254740993}
+        _SchemaTestItem, {"name": "a", "extra": {"count": 5}, "num": 9007199254740993}
     )
-    assert isinstance(inst.extra, Detail) and inst.extra.count == 5
+    assert isinstance(inst.extra, _SchemaTestDetail) and inst.extra.count == 5
     assert type(inst.num) is int and inst.num == 9007199254740993
     assert inst.computed == "A"
 
@@ -618,7 +619,7 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
         (True, int),
         ("x", float),
         (123, str),
-        ("x", Detail),
+        ("x", _SchemaTestDetail),
         ("x", list[int]),
         ("x", tuple[int, ...]),
         ("x", dict[str, int]),
