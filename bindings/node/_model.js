@@ -320,6 +320,12 @@ class AutoModel {
     throwIfAborted(signal);
 
     if (this._isolated) {
+      if (signal && typeof this._backend.generateStream === "function") {
+        return await this._collectStreamWithCancel(
+          () => this._backend.generateStream(prompt, wireJson),
+          signal,
+        );
+      }
       try {
         const out = await this._backend.generateWithSummary(prompt, wireJson);
         throwIfAborted(signal);
@@ -421,6 +427,13 @@ class AutoModel {
     const wireJson = JSON.stringify(wire);
 
     if (this._isolated) {
+      if (signal && !wire.parseOutput && typeof this._backend.chatStream === "function") {
+        const { text, summary } = await this._collectStreamWithCancel(
+          () => this._backend.chatStream(messagesJson, wireJson),
+          signal,
+        );
+        return { payload: text, summary };
+      }
       try {
         const out = await this._backend.chatWithSummary(messagesJson, wireJson);
         throwIfAborted(signal);
@@ -436,6 +449,19 @@ class AutoModel {
     );
     const payload = wire.parseOutput ? out.parsed : out.text;
     return { payload, summary: out.summary };
+  }
+
+  async _collectStreamWithCancel(openStream, signal) {
+    try {
+      const stream = new TokenStream(openStream(), signal);
+      const chunks = [];
+      for await (const piece of stream) {
+        chunks.push(piece);
+      }
+      return { text: chunks.join(""), summary: stream.lastSummary ?? null };
+    } catch (err) {
+      throw mapNativeError(err, signal);
+    }
   }
 
   async tokenize(text, opts = {}) {

@@ -560,3 +560,137 @@ async def test_openai_streams_model_manager_and_fallback_engines(
         models_page = await aclient.models.list()
         assert [m.id for m in models_page] == ["lazy-spec"]
     assert lazy_backend.unloaded is True
+
+
+@dataclasses.dataclass
+class _SchemaTestDetail:
+    count: int
+
+
+@dataclasses.dataclass
+class _SchemaTestItem:
+    name: str
+    extra: str | _SchemaTestDetail
+    num: float | int
+    computed: str = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.computed = self.name.upper()
+
+
+async def test_openai_model_manager_concurrency_and_schema_coercion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from layerstream._schema import (
+        _coerce_value_for_type,
+        _dataclass_to_json_schema,
+        _instantiate_dataclass,
+    )
+
+    monkeypatch.setattr(
+        "layerstream._schema._get_pydantic",
+        lambda: None,
+    )
+
+    schema = _dataclass_to_json_schema(_SchemaTestItem)
+    assert "computed" not in schema["properties"]
+    assert schema["required"] == ["name", "extra", "num"]
+
+    inst = _instantiate_dataclass(
+        _SchemaTestItem, {"name": "a", "extra": {"count": 5}, "num": 9007199254740993}
+    )
+    assert isinstance(inst.extra, _SchemaTestDetail) and inst.extra.count == 5
+    assert type(inst.num) is int and inst.num == 9007199254740993
+    assert inst.computed == "A"
+
+    assert _coerce_value_for_type(True, bool) is True
+    assert _coerce_value_for_type(7, int) == 7
+    assert _coerce_value_for_type(3, float) == 3.0
+    assert _coerce_value_for_type("ok", str) == "ok"
+    assert _coerce_value_for_type([1, 2], list) == [1, 2]
+    assert _coerce_value_for_type({"a": 1}, dict) == {"a": 1}
+    assert _coerce_value_for_type(None, int | None) is None
+    assert _coerce_value_for_type([1], int | str) == [1]
+
+    for bad_val, bad_tp in [
+        ("x", bool),
+        (True, int),
+        ("x", float),
+        (123, str),
+        ("x", _SchemaTestDetail),
+        ("x", list[int]),
+        ("x", tuple[int, ...]),
+        ("x", dict[str, int]),
+    ]:
+        with pytest.raises(TypeError):
+            _coerce_value_for_type(bad_val, bad_tp)
+
+    # Concurrent resolve (wait_evt.wait), error wakeup, stale load after unload_all, and guarded _default_id
+    entered = threading.Event()
+    release = threading.Event()
+    load_count = 0
+    fail_next = False
+    late_backends: list[_FakeBackend] = []
+
+    def _controlled_load(cls: Any, spec: str, **kw: Any) -> Any:
+        nonlocal load_count, fail_next
+        load_count += 1
+        entered.set()
+        release.wait(timeout=5.0)
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("boom")
+        b = _FakeBackend(model_path=f"/{spec}.gguf")
+        late_backends.append(b)
+        return _LS.AutoModel(b, isolated_worker=False)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", classmethod(_controlled_load))
+
+    # 1. Concurrent resolve for same key waits on wait_evt and loads only once
+    client = ls_openai.AsyncOpenAI("A")
+    mgr = client._sync_client._mgr
+    t1 = asyncio.create_task(asyncio.to_thread(mgr.resolve, "A"))
+    await asyncio.to_thread(entered.wait, 5.0)
+    t2 = asyncio.create_task(asyncio.to_thread(mgr.resolve, "A"))
+    await asyncio.sleep(0.02)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1[0] == "A" and r2[0] == "A"
+    assert load_count == 1
+    await client.unload()
+
+    # 2. Failed load clears reservation and wakes waiters
+    entered.clear()
+    release.clear()
+    fail_next = True
+    client2 = ls_openai.AsyncOpenAI("A")
+    mgr2 = client2._sync_client._mgr
+    t_fail = asyncio.create_task(asyncio.to_thread(mgr2.resolve, "A"))
+    await asyncio.to_thread(entered.wait, 5.0)
+    release.set()
+    with pytest.raises(RuntimeError, match="boom"):
+        await t_fail
+    # Retry succeeds
+    assert mgr2.resolve("A")[0] == "A"
+
+    # 3. Guarded _default_id lookup when AsyncOpenAI("A") first resolves "B", then None
+    client3 = ls_openai.AsyncOpenAI("A")
+    mgr3 = client3._sync_client._mgr
+    assert mgr3.resolve("B")[0] == "B"
+    assert mgr3.resolve(None)[0] == "A"
+    await client3.unload()
+
+    # 4. In-flight load invalidated by unload_all() is unloaded and raises RuntimeError
+    entered.clear()
+    release.clear()
+    client4 = ls_openai.AsyncOpenAI("A")
+    mgr4 = client4._sync_client._mgr
+    t_stale = asyncio.create_task(asyncio.to_thread(mgr4.resolve, "A"))
+    await asyncio.to_thread(entered.wait, 5.0)
+    await client4.unload()
+    release.set()
+    with pytest.raises(RuntimeError, match="closed during model load"):
+        await t_stale
+    assert late_backends[-1].unloaded is True

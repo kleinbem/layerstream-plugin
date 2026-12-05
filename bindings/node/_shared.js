@@ -31,10 +31,14 @@ function throwBridgeError(err) {
 }
 
 function stringifyOptions(opts) {
-  return JSON.stringify(opts, (key, val) => {
-    if (key === "signal" || key === "jsonSchema" || key === "json_schema" || key === "grammar") {
-      return undefined;
-    }
+  const root = isPlainObject(opts) ? { ...opts } : opts;
+  if (isPlainObject(root)) {
+    delete root.signal;
+    delete root.jsonSchema;
+    delete root.json_schema;
+    delete root.grammar;
+  }
+  return JSON.stringify(root, (_key, val) => {
     if (typeof val === "number" && !Number.isFinite(val)) {
       return "__NON_FINITE__";
     }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
-import { createAbortError, isPlainObject, throwIfAborted } from "../_shared.js";
+import { createAbortError, isPlainObject, stringifyOptions, throwIfAborted } from "../_shared.js";
 import {
   AutoModel,
   check,
@@ -799,6 +799,66 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     const unloadP = inFlightClient.unload();
     resolveInFlight(new AutoModel(makeFakeBackend(), false));
     await Promise.allSettled([reqP, unloadP]);
+
+    // Empty client: resolve() raced with close() in the same turn never publishes a model
+    let fromPretrainedCalls = 0;
+    AutoModel.fromPretrained = async () => {
+      fromPretrainedCalls += 1;
+      return new AutoModel(makeFakeBackend(), false);
+    };
+    const raceClient = new OpenAI();
+    const racedReq = raceClient.completions.create({ model: "late-spec", prompt: "hi" });
+    const closeP = raceClient.close();
+    await assert.rejects(() => racedReq, /closed/);
+    await closeP;
+    assert.equal(fromPretrainedCalls, 0);
+    await assert.rejects(
+      () => raceClient.completions.create({ model: "after", prompt: "hi" }),
+      /closed/,
+    );
+
+    // stringifyOptions strips SDK-only keys at root only, preserving nested tool properties
+    const serialized = JSON.parse(
+      stringifyOptions({
+        signal: new AbortController().signal,
+        jsonSchema: {},
+        grammar: "root ::= 'a'",
+        tools: [
+          { parameters: { properties: { signal: { type: "string" } }, required: ["signal"] } },
+        ],
+      }),
+    );
+    assert.equal(serialized.signal, undefined);
+    assert.equal(serialized.jsonSchema, undefined);
+    assert.equal(serialized.grammar, undefined);
+    assert.deepEqual(serialized.tools[0].parameters.properties.signal, { type: "string" });
+
+    // Isolated worker non-streaming generate/chat with AbortSignal routes through cancellable stream
+    const isoStreamBackend = makeFakeBackend();
+    let cancelledStream = false;
+    isoStreamBackend.generateStream = () => ({
+      ...makeFakeNativeStream(["ok"]),
+      lastSummary: { promptTokens: 1, completionTokens: 1, finishReason: "stop" },
+    });
+    isoStreamBackend.chatStream = () => ({
+      async nextChunk() {
+        await new Promise((r) => setTimeout(r, 50));
+        return null;
+      },
+      cancel() {
+        cancelledStream = true;
+      },
+      async close() {},
+    });
+    const isoModel = new AutoModel(isoStreamBackend, true);
+    const acOk = new AbortController();
+    const genRes = await isoModel.generate("hi", { signal: acOk.signal });
+    assert.equal(genRes, "ok");
+    const acAbort = new AbortController();
+    const chatP = isoModel.chat([{ role: "user", content: "hi" }], { signal: acAbort.signal });
+    setTimeout(() => acAbort.abort(), 5);
+    await assert.rejects(() => chatP, /aborted|AbortError/);
+    assert.equal(cancelledStream, true);
   } finally {
     AutoModel.fromPretrained = origFromPretrained;
   }

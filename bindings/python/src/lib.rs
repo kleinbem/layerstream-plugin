@@ -612,6 +612,27 @@ pub(crate) fn map_open_err(err: anyhow::Error) -> PyErr {
 pub struct AutoModel {
     inner: Arc<Mutex<Option<LoadedSession>>>,
     loaded: Arc<AtomicBool>,
+    active_cancels: Arc<Mutex<Vec<std::sync::Weak<AtomicBool>>>>,
+}
+
+fn send_event_or_cancel(
+    tx: &mpsc::SyncSender<StreamEvent>,
+    mut ev: StreamEvent,
+    cancel: &AtomicBool,
+) -> bool {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(ev) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                ev = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 #[pymethods]
@@ -707,6 +728,7 @@ impl AutoModel {
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(loaded))),
             loaded: Arc::new(AtomicBool::new(true)),
+            active_cancels: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -1021,14 +1043,18 @@ impl AutoModel {
     }
 
     fn unload(&self, py: Python<'_>) -> PyResult<()> {
+        self.loaded.store(false, Ordering::Release);
+        {
+            let mut cancels = self.active_cancels.lock();
+            for weak in cancels.drain(..) {
+                if let Some(flag) = weak.upgrade() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
         let inner = self.inner.clone();
-        let loaded = self.loaded.clone();
         py.detach(move || {
-            let dropped = {
-                let mut guard = inner.lock();
-                loaded.store(false, Ordering::Release);
-                guard.take()
-            };
+            let dropped = inner.lock().take();
             drop(dropped);
         });
         Ok(())
@@ -1207,6 +1233,14 @@ impl AutoModel {
 
         let (tx, rx) = mpsc::sync_channel::<StreamEvent>(64);
         let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut cancels = self.active_cancels.lock();
+            if !self.loaded.load(Ordering::Acquire) {
+                return Err(PyRuntimeError::new_err("model has been unloaded"));
+            }
+            cancels.retain(|w| w.strong_count() > 0);
+            cancels.push(Arc::downgrade(&cancel));
+        }
         let worker_cancel = cancel.clone();
         let inner = self.inner.clone();
 
@@ -1233,7 +1267,11 @@ impl AutoModel {
                         if piece.is_empty() {
                             return true;
                         }
-                        tx.send(StreamEvent::Chunk(piece.to_string())).is_ok()
+                        send_event_or_cancel(
+                            &tx,
+                            StreamEvent::Chunk(piece.to_string()),
+                            &worker_cancel,
+                        )
                     },
                 )?;
                 loaded.last_summary = Some(summary.clone());
@@ -1242,11 +1280,15 @@ impl AutoModel {
 
             match res {
                 Ok(Some(summary)) => {
-                    let _ = tx.send(StreamEvent::Done(summary));
+                    let _ = send_event_or_cancel(&tx, StreamEvent::Done(summary), &worker_cancel);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = tx.send(StreamEvent::Err(format!("{e:#}")));
+                    let _ = send_event_or_cancel(
+                        &tx,
+                        StreamEvent::Err(format!("{e:#}")),
+                        &worker_cancel,
+                    );
                 }
             }
         });
