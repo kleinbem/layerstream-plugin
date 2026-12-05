@@ -1,0 +1,26 @@
+From: LayerStream Opt-In Patch Overlay <layerstream@kleinbem.dev>
+Subject: [PATCH] cuda: detect integrated UMA GPUs via cudaDeviceProp::integrated
+
+Re-enables `cudaDeviceProp::integrated` detection for unified-memory CUDA
+devices (e.g. Jetson Orin Nano / JetPack 7, DGX Spark) so llama.cpp can use
+zero-copy `CUDA_Host` pinned unified buffers without doubling memory usage.
+
+WARNING: Experimental opt-in A/B benchmark overlay only (disabled by default).
+Upstream disabled `integrated` in #16308 due to corrupted output reports
+(e.g. Gemma 3n in #15034); do not enable in production until verified.
+
+Historical: ggml-org/llama.cpp#15034 (closed), ggml-org/llama.cpp#16308 (merged)
+no-link: no active upstream re-enablement PR exists yet; kept as opt-in overlay.
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -403,7 +403,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+ 
+         info.default_tensor_split[id] = total_vram;
+         total_vram += device_vram;
+-        info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
++        info.devices[id].integrated = prop.integrated;
+         info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
+         info.devices[id].nsm        = prop.multiProcessorCount;
+         info.devices[id].smpb       = prop.sharedMemPerBlock;
