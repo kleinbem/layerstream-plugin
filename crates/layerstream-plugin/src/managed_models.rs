@@ -325,7 +325,10 @@ fn select_primary_gguf(files: &[String]) -> Result<String> {
 
 /// Prepares all host-managed models via `context.prepare_model_assets`, registers their
 /// resolved GGUF headers (0 MB VRAM) into `registry`, and runs storage preflight checks.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit model prep parameters avoid an internal-only options struct"
+)]
 pub async fn prepare_managed_models(
     context: &PluginContext<'static>,
     plans: &[ManagedModelPlan],
@@ -336,7 +339,10 @@ pub async fn prepare_managed_models(
     allow_slow: bool,
     on_status: impl Fn(String),
 ) -> Result<ModelRegistry> {
-    let default_draft_path = match default_draft_spec {
+    let needs_default_draft = plans
+        .iter()
+        .any(|p| matches!(p.draft_source, ManagedDraftSource::DefaultCli));
+    let default_draft_path = match default_draft_spec.filter(|_| needs_default_draft) {
         Some(spec) => {
             let cache = cache_root.clone();
             Some(

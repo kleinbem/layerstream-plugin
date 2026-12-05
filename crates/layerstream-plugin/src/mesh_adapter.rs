@@ -126,7 +126,10 @@ impl BackendHandle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter entrypoint forwards explicit CLI/runtime flags"
+)]
 pub fn build_plugin(
     endpoint_base: String,
     state: BackendHandle,
@@ -141,7 +144,7 @@ pub fn build_plugin(
     let plugin_name =
         std::env::var("MESH_LLM_PLUGIN_NAME").unwrap_or_else(|_| DEFAULT_PLUGIN_NAME.to_string());
     let startup_state = state.clone();
-    let health_state = state.clone();
+    let health_state = state;
     let health_handle = server_handle_slot.clone();
     let deferred_slot = Arc::new(Mutex::new(deferred_pull));
     let has_managed_models = !managed_startup.plans.is_empty();

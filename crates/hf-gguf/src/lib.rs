@@ -278,9 +278,9 @@ pub fn expand_gguf_shard_filename(filename: &str) -> Vec<String> {
 }
 
 // Host-managed `[[models]]` (`provider = "layerstream"`) use `model_assets.v1` and share
-// mesh-llm's Hugging Face cache directly. Standalone CLI / `--model hf://...` args fall back
-// to `LAYERSTREAM_CACHE_DIR` / XDG cache (tracking: Mesh-LLM/mesh-llm#3192,
-// upstream: Mesh-LLM/mesh-llm#3215).
+// mesh-llm's Hugging Face cache directly; spawned plugins also inherit `HF_HUB_CACHE` /
+// `HF_XET_CACHE` from `mesh-llm` (read by `hf_hub_cache_roots`). Standalone CLI downloads
+// fall back to `LAYERSTREAM_CACHE_DIR` / XDG cache.
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LAYERSTREAM_CACHE_DIR")
         && !dir.trim().is_empty()
@@ -438,21 +438,52 @@ fn find_shards_in_hf_hub_cache(spec: &HfSpec, shards: &[HfSpec]) -> Option<Vec<P
     None
 }
 
-/// Returns `true` if `spec` is a local path OR an `hf://` URI whose shards are all cached.
-pub fn is_path_or_hf_cached(spec: &str, cache_root: &Path) -> bool {
-    if !spec.starts_with(HF_PREFIX) {
-        return true;
-    }
-    let Ok(parsed) = HfSpec::parse(spec) else {
-        return false;
-    };
+/// Resolves an `hf://` URI from local cache only, returning `None` on any cache miss.
+fn resolve_hf_cached_only(uri: &str, cache_root: &Path) -> Option<PathBuf> {
+    let parsed = HfSpec::parse(uri).ok()?;
     let shards = parsed.expand_shards();
-    if find_shards_in_hf_hub_cache(&parsed, &shards).is_some() {
-        return true;
+    if let Some(hub_paths) = find_shards_in_hf_hub_cache(&parsed, &shards) {
+        return hub_paths.into_iter().next();
     }
-    shards
+    if shards
         .iter()
         .all(|shard| is_complete_cached_file(&shard.cache_path(cache_root)))
+    {
+        return shards.into_iter().next().map(|s| s.cache_path(cache_root));
+    }
+    None
+}
+
+/// Returns `true` if `spec` is a local path OR an `hf://` URI whose shards are all cached.
+pub fn is_path_or_hf_cached(spec: &str, cache_root: &Path) -> bool {
+    resolve_path_or_hf_cached_only(spec, cache_root).is_some()
+}
+
+/// Cache-only counterpart to `resolve_model_spec`; returns `None` if an `hf://` target is uncached.
+pub fn resolve_model_spec_cached_only(spec: &str, cache_root: &Path) -> Option<String> {
+    if let Some((alias, target)) = spec.split_once('=') {
+        if target.starts_with(HF_PREFIX) {
+            let local = resolve_hf_cached_only(target, cache_root)?;
+            return Some(format!("{alias}={}", local.display()));
+        }
+        return Some(spec.to_string());
+    }
+
+    if spec.starts_with(HF_PREFIX) {
+        let local = resolve_hf_cached_only(spec, cache_root)?;
+        return Some(local.to_string_lossy().into_owned());
+    }
+
+    Some(spec.to_string())
+}
+
+/// Cache-only counterpart to `resolve_path_or_hf`; returns `None` if an `hf://` target is uncached.
+pub fn resolve_path_or_hf_cached_only(spec: &str, cache_root: &Path) -> Option<PathBuf> {
+    if spec.starts_with(HF_PREFIX) {
+        resolve_hf_cached_only(spec, cache_root)
+    } else {
+        Some(PathBuf::from(spec))
+    }
 }
 
 /// Resolves a `--model` argument (`path`, `alias=path`, `hf://...`, or `alias=hf://...`).
@@ -694,7 +725,16 @@ pub(crate) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<Str
     if loc.starts_with('/') {
         Ok(format!("{origin}{loc}"))
     } else {
-        Ok(format!("{origin}/{loc}"))
+        let base_path = base_url
+            .parse::<ureq::http::Uri>()
+            .ok()
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        Ok(format!("{origin}{dir}{loc}"))
     }
 }
 
@@ -887,10 +927,14 @@ fn download_with_resume(
         )));
     }
     let _thread_reentry_guard = ThreadPartLockGuard(lock_key);
+    #[cfg(test)]
+    tests::notify_before_part_lock();
     let _lock = PartLock::acquire(&lock_path)?;
 
     // Another concurrent process may have completed the download while we waited for the lock.
     if is_complete_cached_file(dest) {
+        #[cfg(test)]
+        tests::record_post_lock_cache_hit();
         if let Some(cb) = on_progress {
             let sz = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
             cb(&DownloadProgress {
@@ -1038,7 +1082,7 @@ fn download_with_resume(
     let resp_etag = extract_etag(resp.headers());
     let expected_sha256 =
         extract_expected_sha256(resp.headers(), hub_redirected, hub_sha256.as_deref())
-            .or(saved_meta.sha256.clone());
+            .or(saved_meta.sha256);
 
     // If the server returned 206 with a different ETag (ignoring If-Range), restart from byte 0!
     let mut resuming = status == 206 && existing_len > 0;

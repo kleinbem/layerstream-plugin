@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::undocumented_unsafe_blocks)]
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "integration tests serialize env var mutation"
+)]
 
 //! Pure unit tests covering review findings:
 //! - P1-2: padded-vocab draft compatibility (`152,064` vs `151,936`)

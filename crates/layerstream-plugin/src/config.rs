@@ -12,6 +12,7 @@ const MIN_STREAMING_STORAGE_MIB_S: f64 = 150.0;
 const OVERSIZE_GUARD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 #[derive(Debug, Clone, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "clap CLI flags struct")]
 pub struct EngineArgs {
     /// GGUF model path or `hf://org/repo:file.gguf` (optionally prefixed with `alias=`). Repeatable.
     #[arg(long = "model", value_name = "SPEC")]
@@ -107,6 +108,31 @@ impl DeferredPullPlan {
         )?;
         run_preflight_checks(&registry, self.use_gpu, self.allow_slow, false)?;
         Ok(registry)
+    }
+
+    /// Cache-only counterpart to `execute` for plugin startup: never triggers network downloads.
+    pub fn try_execute_cached(&self) -> Result<Option<ModelRegistry>> {
+        let mut resolved_models = Vec::with_capacity(self.models.len());
+        for spec in &self.models {
+            let Some(resolved) = hf::resolve_model_spec_cached_only(spec, &self.cache_root) else {
+                return Ok(None);
+            };
+            resolved_models.push(resolved);
+        }
+        let resolved_draft = match self.draft_model.as_deref() {
+            Some(spec) => match hf::resolve_path_or_hf_cached_only(spec, &self.cache_root) {
+                Some(path) => Some(path),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let registry = ModelRegistry::from_sources(
+            &resolved_models,
+            self.models_dir.as_deref(),
+            resolved_draft,
+        )?;
+        run_preflight_checks(&registry, self.use_gpu, self.allow_slow, false)?;
+        Ok(Some(registry))
     }
 }
 
@@ -213,6 +239,12 @@ impl EngineArgs {
         };
         let (registry, deferred) = if needs_defer {
             (ModelRegistry::default(), Some(plan))
+        } else if defer_uncached_hf {
+            // Avoid synchronous HF network fallback if cache maintenance evicted an entry after has_uncached_hf().
+            match plan.try_execute_cached()? {
+                Some(registry) => (registry, None),
+                None => (ModelRegistry::default(), Some(plan)),
+            }
         } else {
             (plan.execute()?, None)
         };
@@ -451,7 +483,6 @@ mod tests {
         args.vram_budget_mb = "2048".to_string();
         args.no_gpu = false;
         let (cfg, deferred) = args
-            .clone()
             .into_server_config_with_deferred(false, Some(45))
             .expect("valid numeric vram budget");
         assert!(deferred.is_none());
@@ -470,6 +501,15 @@ mod tests {
         bad_kv.kv_cache_type = "fp99".to_string();
         assert!(bad_kv.into_server_config().is_err());
 
+        // Uncached hf:// draft model with no uncached target models still triggers has_uncached_hf()
+        let mut draft_only_hf = base_args();
+        draft_only_hf.models.clear();
+        draft_only_hf.draft_model = Some("hf://org/nonexistent-repo:draft.gguf".to_string());
+        assert!(!draft_only_hf.has_model_sources());
+        assert!(draft_only_hf.has_uncached_hf());
+        draft_only_hf.draft_model = None;
+        assert!(!draft_only_hf.has_uncached_hf());
+
         // Uncached hf:// model + draft triggers deferred pull plan
         let mut hf_args = base_args();
         hf_args.models = vec!["hf://org/nonexistent-repo:model.gguf".to_string()];
@@ -479,7 +519,18 @@ mod tests {
         let (_cfg2, deferred2) = hf_args
             .into_server_config_with_deferred(true, None)
             .expect("deferred hf plan");
-        assert!(deferred2.is_some());
+        let plan2 = deferred2.expect("deferred hf plan");
+        assert!(plan2.try_execute_cached().unwrap().is_none());
+
+        let draft_miss_plan = DeferredPullPlan {
+            models: Vec::new(),
+            models_dir: None,
+            draft_model: Some("hf://org/nonexistent-repo:draft.gguf".to_string()),
+            cache_root: plan2.cache_root,
+            use_gpu: false,
+            allow_slow: false,
+        };
+        assert!(draft_miss_plan.try_execute_cached().unwrap().is_none());
 
         // Invalid --profile -> error
         let mut bad_prof = base_args();
@@ -548,6 +599,23 @@ mod tests {
         };
         let registry = plan.execute().expect("execute local plan");
         assert_eq!(registry.len(), 1);
+        let cached_reg = plan
+            .try_execute_cached()
+            .expect("try_execute_cached")
+            .expect("local cache hit");
+        assert_eq!(cached_reg.len(), 1);
+        let (defer_cfg, defer_plan) = EngineArgs {
+            models: vec![format!("tiny={}", model_path.display())],
+            draft_model: Some(draft_path.display().to_string()),
+            cache_dir: Some(dir.clone()),
+            no_gpu: true,
+            allow_slow: true,
+            ..base_args()
+        }
+        .into_server_config_with_deferred(true, None)
+        .expect("defer_uncached_hf with local model");
+        assert!(defer_plan.is_none());
+        assert_eq!(defer_cfg.registry.len(), 1);
         run_preflight_checks(&registry, false, true, true).expect("print_report=true");
         run_preflight_checks(&registry, false, false, false).expect("print_report=false");
 

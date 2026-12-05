@@ -37,15 +37,21 @@ pub(super) unsafe extern "C" fn rust_load_tensors_cb(
         let mut requests = Vec::with_capacity(tensor_count);
         for i in 0..tensor_count {
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let c_name = unsafe { *tensor_names.add(i) };
+            let name_ptr = unsafe { tensor_names.add(i) };
+            // SAFETY: `name_ptr` is within the `tensor_names` array.
+            let c_name = unsafe { *name_ptr };
             // SAFETY: C++ FFI wrote a NUL-terminated string into `err_buf` / `name_buf` or passed a valid C string pointer.
             let Ok(name) = unsafe { CStr::from_ptr(c_name) }.to_str() else {
                 return -2;
             };
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let off = unsafe { *tensor_offsets.add(i) } as usize;
+            let off_ptr = unsafe { tensor_offsets.add(i) };
+            // SAFETY: `off_ptr` is within the `tensor_offsets` array.
+            let off = unsafe { *off_ptr } as usize;
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let sz = unsafe { *tensor_sizes.add(i) } as usize;
+            let sz_ptr = unsafe { tensor_sizes.add(i) };
+            // SAFETY: `sz_ptr` is within the `tensor_sizes` array.
+            let sz = unsafe { *sz_ptr } as usize;
             if off.saturating_add(sz) > dst_cap {
                 return -3;
             }
@@ -63,7 +69,6 @@ pub(super) unsafe extern "C" fn rust_load_tensors_cb(
     res.unwrap_or(-99)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn rust_load_layer_direct_cb(
     user_data: *mut c_void,
     layer_idx: i32,
@@ -100,15 +105,21 @@ pub(super) unsafe extern "C" fn rust_load_layer_direct_cb(
         let mut requests = Vec::with_capacity(tensor_count);
         for i in 0..tensor_count {
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let c_name = unsafe { *tensor_names.add(i) };
+            let name_ptr = unsafe { tensor_names.add(i) };
+            // SAFETY: `name_ptr` is within the `tensor_names` array.
+            let c_name = unsafe { *name_ptr };
             // SAFETY: C++ FFI wrote a NUL-terminated string into `err_buf` / `name_buf` or passed a valid C string pointer.
             let Ok(name) = unsafe { CStr::from_ptr(c_name) }.to_str() else {
                 return -2;
             };
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let off = unsafe { *tensor_offsets.add(i) } as usize;
+            let off_ptr = unsafe { tensor_offsets.add(i) };
+            // SAFETY: `off_ptr` is within the `tensor_offsets` array.
+            let off = unsafe { *off_ptr } as usize;
             // SAFETY: `i < n_tensors`, and C++ caller guarantees the parallel metadata arrays have at least `n_tensors` elements.
-            let sz = unsafe { *tensor_sizes.add(i) } as usize;
+            let sz_ptr = unsafe { tensor_sizes.add(i) };
+            // SAFETY: `sz_ptr` is within the `tensor_sizes` array.
+            let sz = unsafe { *sz_ptr } as usize;
             requests.push((name, off, sz));
         }
 

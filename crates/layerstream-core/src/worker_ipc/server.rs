@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    Arc, AtomicBool, BufRead, BufReader, Context, DownloadProgress, Duration, HashMap, HashSet,
+    IncomingChatMessage, LoadedSession, Mutex, OpenSessionOptions, Ordering, ProgressCallback,
+    Read, Result, SocketAddr, TcpStream, Value, WorkerGenParams, WorkerOpenParams, anyhow, bail,
+    classify_error, inject_tools_into_messages, json, mpsc, parse_assistant_output, send_json_line,
+    thread,
+};
 
 type CancelState = Arc<Mutex<(HashSet<u64>, HashMap<u64, Arc<AtomicBool>>)>>;
 
@@ -401,6 +407,7 @@ fn build_chat_messages(
 
 #[cfg(test)]
 mod tests {
+    use super::super::*;
     use super::*;
 
     #[test]
@@ -841,7 +848,7 @@ mod tests {
             max_tokens: 4,
             temperature: 0.0,
             parse_output: true,
-            tools: Some(tools.clone()),
+            tools: Some(tools),
             ..WorkerGenParams::default()
         };
         let (gen_txt, gen_sum) = client.generate("abc", &gp).expect("generate");

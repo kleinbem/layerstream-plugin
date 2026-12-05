@@ -57,6 +57,10 @@ impl WorkerError {
 
 /// Serializable model-open parameters sent from parent to isolated worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON-RPC wire schema mirrors OpenSessionOptions flags"
+)]
 pub struct WorkerOpenParams {
     pub model: String,
     #[serde(default)]

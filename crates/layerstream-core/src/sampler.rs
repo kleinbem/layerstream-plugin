@@ -1,6 +1,11 @@
 //! Rust implementation of token sampling, speculative rejection verification,
 //! and GBNF grammar-constrained decoding (migrated from `cpp/sampler_eval.cpp`).
 
+#![expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "C ABI sampler calls and raw pointer indexing"
+)]
+
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr;
@@ -276,7 +281,10 @@ enum StepResult {
     SamplerError(c_int),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sampling parameters map directly to C/FFI sampler fields"
+)]
 fn run_sampler_step(
     raw_logits: &[f32],
     pen_smpl: *mut LlamaSampler,
@@ -881,7 +889,6 @@ pub unsafe extern "C" fn ls_engine_eval_verify_greedy(
 
 /// # Safety
 /// `eng` must be a valid `LsEngine` handle; `tokens` must hold `n_tokens > 1` elements.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ls_engine_eval_verify_sample(
     eng: *mut LsEngine,
     tokens: *const i32,
@@ -1022,7 +1029,6 @@ pub unsafe extern "C" fn ls_grammar_accept(
 
 /// # Safety
 /// `eng` must be a valid `LsEngine` handle; `grammar` may be null (falls back to unconstrained eval).
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ls_engine_eval_with_grammar(
     eng: *mut LsEngine,
     tokens: *const i32,
@@ -1140,7 +1146,6 @@ pub unsafe extern "C" fn ls_engine_eval_with_grammar(
 
 /// # Safety
 /// `eng` and `grammar` must be valid live handles; `tokens` must hold `n_tokens > 1` elements.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ls_engine_eval_verify_with_grammar(
     eng: *mut LsEngine,
     tokens: *const i32,

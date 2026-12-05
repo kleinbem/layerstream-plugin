@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests panic on assertion failure"
+)]
 
 //! End-to-end test for built-in MTP (Multi-Token Prediction) self-speculation on a tiny
 //! synthetic `glm4moe` GGUF (`2` trunk layers + `1` NextN/MTP head = `3` total blocks).
@@ -319,21 +322,20 @@ fn mtp_self_speculation_matches_reference_greedy_parity_and_null_guards() {
     let mut err_buf = [0 as std::ffi::c_char; 128];
     let mut dummy = [0i32; 4];
     // SAFETY: null pointer guard test.
-    unsafe {
-        assert_eq!(
-            ls_engine_mtp_draft(
-                ptr::null_mut(),
-                0,
-                0,
-                4,
-                dummy.as_mut_ptr(),
-                err_buf.as_mut_ptr(),
-                err_buf.len()
-            ),
-            -1
-        );
-        ls_engine_mtp_accept(ptr::null_mut(), 0);
-    }
+    let rc = unsafe {
+        ls_engine_mtp_draft(
+            ptr::null_mut(),
+            0,
+            0,
+            4,
+            dummy.as_mut_ptr(),
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    assert_eq!(rc, -1);
+    // SAFETY: null pointer guard test.
+    unsafe { ls_engine_mtp_accept(ptr::null_mut(), 0) };
 
     let gguf = write_synthetic_glm4moe_mtp_gguf();
 

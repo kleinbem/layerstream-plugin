@@ -1,5 +1,6 @@
 use super::ENV_LOCK;
 use crate::*;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn parses_colon_slash_and_revision_specs() {
@@ -144,12 +145,13 @@ fn resumable_range_download_etag_sha256_and_offline_cache_hit() {
         }
     });
 
-    let tmp = std::env::temp_dir().join(format!("layerstream-hf-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
-
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::set_var("HF_ENDPOINT", format!("http://{addr}")) };
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let tmp = tmp_dir.path().to_path_buf();
+    let mut env = super::EnvGuard::new();
+    let env_iso = tmp_dir.path().join("env_iso");
+    fs::create_dir_all(&env_iso).unwrap();
+    env.isolate_hf_cache(&env_iso);
+    env.set("HF_ENDPOINT", format!("http://{addr}"));
 
     // 1. Pre-populate partial `.part` + matching `.part.meta` ETag -> verifies 206 resume + SHA-256.
     let uri = "hf://testorg/testrepo:model.gguf";
@@ -203,23 +205,20 @@ fn resumable_range_download_etag_sha256_and_offline_cache_hit() {
     assert_eq!(fs::read(&local4).unwrap(), payload_v2);
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::remove_var("HF_ENDPOINT") };
-    let _ = fs::remove_dir_all(&tmp);
+    drop(env);
     server.join().unwrap();
 }
 
 #[test]
-#[expect(
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "serialized test env var batch"
-)]
 fn stalls_time_out_cleanly() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
     let server = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
             let mut req = [0u8; 1024];
@@ -228,27 +227,31 @@ fn stalls_time_out_cleanly() {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
             );
             let _ = sock.flush();
-            std::thread::sleep(Duration::from_secs(3));
+            // Hold socket open beyond the 1s read timeout until test finishes (bounded to 5s).
+            let start = std::time::Instant::now();
+            while !stop_srv.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     });
 
-    let tmp = std::env::temp_dir().join(format!("layerstream-hf-stall-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut env = super::EnvGuard::new();
+    let env_iso = tmp_dir.path().join("env_iso");
+    fs::create_dir_all(&env_iso).unwrap();
+    env.isolate_hf_cache(&env_iso);
+    env.set("HF_ENDPOINT", format!("http://{addr}"));
+    env.set("LAYERSTREAM_HF_READ_TIMEOUT_SECS", "1");
 
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe {
-        std::env::set_var("HF_ENDPOINT", format!("http://{addr}"));
-        std::env::set_var("LAYERSTREAM_HF_READ_TIMEOUT_SECS", "1");
-    }
-    let err = ensure_hf_downloaded("hf://stallorg/stallrepo:model.gguf", &tmp);
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe {
-        std::env::remove_var("HF_ENDPOINT");
-        std::env::remove_var("LAYERSTREAM_HF_READ_TIMEOUT_SECS");
-    }
-    assert!(err.is_err(), "stalled download must time out");
-    let _ = fs::remove_dir_all(&tmp);
+    let err = ensure_hf_downloaded("hf://stallorg/stallrepo:model.gguf", tmp_dir.path())
+        .expect_err("stalled download must time out");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("timed out") || msg.contains("timeout"),
+        "expected timeout error, got: {msg}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    drop(env);
     let _ = server.join();
 }
 
@@ -259,8 +262,16 @@ fn cache_path_prevents_repo_and_revision_collisions() {
     let b = HfSpec::parse("hf://org--a/b:model.gguf@main").unwrap();
     assert_ne!(a.cache_path(tmp), b.cache_path(tmp));
 
-    let r1 = HfSpec::parse("hf://org/repo:model.gguf@feat/a").unwrap();
-    let r2 = HfSpec::parse("hf://org/repo:model.gguf@feat_a").unwrap();
+    let r1 = HfSpec {
+        repo_id: "org/repo".into(),
+        revision: "feat/a".into(),
+        filename: "model.gguf".into(),
+    };
+    let r2 = HfSpec {
+        repo_id: "org/repo".into(),
+        revision: "feat_a".into(),
+        filename: "model.gguf".into(),
+    };
     assert_ne!(r1.cache_path(tmp), r2.cache_path(tmp));
 }
 
@@ -334,6 +345,42 @@ fn typed_hf_errors_and_alias_resolution_and_cache_check() {
     // Local paths pass through `resolve_model_spec` preserving `alias=`.
     let aliased = format!("my-model={}", local_gguf.display());
     assert_eq!(resolve_model_spec(&aliased, tmp.path()).unwrap(), aliased);
+    assert_eq!(
+        resolve_model_spec_cached_only(&aliased, tmp.path()).as_deref(),
+        Some(aliased.as_str())
+    );
+    assert_eq!(
+        resolve_model_spec_cached_only(local_gguf.to_str().unwrap(), tmp.path()).as_deref(),
+        local_gguf.to_str()
+    );
+    assert_eq!(
+        resolve_path_or_hf_cached_only(local_gguf.to_str().unwrap(), tmp.path()),
+        Some(local_gguf.clone())
+    );
+    let missing_hf = "hf://nonexistent-org/nonexistent-repo:missing-unique-xyz.gguf";
+    let aliased_missing_hf = format!("my-model={missing_hf}");
+    assert!(resolve_model_spec_cached_only(missing_hf, tmp.path()).is_none());
+    assert!(resolve_model_spec_cached_only(&aliased_missing_hf, tmp.path()).is_none());
+    assert!(resolve_path_or_hf_cached_only(missing_hf, tmp.path()).is_none());
+
+    // Cached hf:// spec resolves via cache-only fast path without network access.
+    let cached_spec = HfSpec::parse("hf://test-org/test-repo:cached.gguf").unwrap();
+    let cached_path = cached_spec.cache_path(tmp.path());
+    fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+    fs::write(&cached_path, b"GGUF\x03\x00\x00\x00cached").unwrap();
+    let cached_uri = "hf://test-org/test-repo:cached.gguf";
+    assert_eq!(
+        resolve_model_spec_cached_only(cached_uri, tmp.path()),
+        Some(cached_path.to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        resolve_model_spec_cached_only(&format!("alias={cached_uri}"), tmp.path()),
+        Some(format!("alias={}", cached_path.display()))
+    );
+    assert_eq!(
+        resolve_path_or_hf_cached_only(cached_uri, tmp.path()),
+        Some(cached_path)
+    );
     assert!(is_model_spec_cached(
         local_gguf.to_str().unwrap(),
         tmp.path()
@@ -385,9 +432,9 @@ fn typed_hf_errors_and_alias_resolution_and_cache_check() {
 
 #[test]
 fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_redirects() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     let _env_guard = ENV_LOCK.lock().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -395,28 +442,38 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
     let body = b"GGUF_PAYLOAD_0123456789ABCDEF".to_vec();
     let body_sha = to_hex_lower(&Sha256::digest(&body));
     let req_count = Arc::new(AtomicUsize::new(0));
+    let req_log: Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let body_srv = body.clone();
     let sha_srv = body_sha;
     let cnt_srv = req_count;
+    let log_srv = req_log.clone();
+    let stop_srv = stop.clone();
 
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for stream_res in listener.incoming() {
-            let Ok(mut stream) = stream_res else { break };
-            let mut req_buf = [0u8; 4096];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            if n == 0 {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(req) = super::read_http_request_headers(&mut stream) else {
                 continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            };
             let first = req.lines().next().unwrap_or("");
             let path = first.split_whitespace().nth(1).unwrap_or("");
             let has_range = req.to_ascii_lowercase().contains("\nrange:");
+            log_srv.lock().unwrap().push((path.to_string(), has_range));
             cnt_srv.fetch_add(1, Ordering::SeqCst);
 
-            if path.ends_with("/__stop") {
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                break;
-            } else if path.ends_with("/err404.gguf") {
+            if path.ends_with("/err404.gguf") {
                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
             } else if path.ends_with("/loop.gguf") {
                 let resp = format!(
@@ -490,9 +547,12 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
         }
     });
 
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::set_var("HF_ENDPOINT", format!("http://{addr}")) };
     let tmp = tempfile::tempdir().unwrap();
+    let mut env = super::EnvGuard::new();
+    let env_iso = tmp.path().join("env_iso");
+    fs::create_dir_all(&env_iso).unwrap();
+    env.isolate_hf_cache(&env_iso);
+    env.set("HF_ENDPOINT", format!("http://{addr}"));
 
     // 1. HTTP 404 -> HfError::Http
     assert!(matches!(
@@ -513,10 +573,14 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
     ));
 
     // 4. SHA-256 mismatch -> HfError::DownloadFailed & partial cleaned up
+    let spec_badsha = HfSpec::parse("hf://o/r:badsha.gguf").unwrap();
+    let dest_badsha = spec_badsha.cache_path(tmp.path());
     assert!(matches!(
         ensure_hf_downloaded("hf://o/r:badsha.gguf", tmp.path()).unwrap_err(),
         HfError::DownloadFailed(_)
     ));
+    assert!(!part_path_for(&dest_badsha).exists());
+    assert!(!meta_path_for(&dest_badsha).exists());
 
     // 5. HTTP 416 on stale .part restarts cleanly from byte 0
     let spec416 = HfSpec::parse("hf://o/r:r416.gguf").unwrap();
@@ -547,6 +611,22 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
     let p_flip = ensure_hf_downloaded("hf://o/r:etag_flip.gguf", tmp.path()).unwrap();
     assert_eq!(fs::read(&p_flip).unwrap(), body);
 
+    {
+        let log = req_log.lock().unwrap();
+        let r416_ranges: Vec<bool> = log
+            .iter()
+            .filter(|(p, _)| p.ends_with("/r416.gguf"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(r416_ranges, vec![true, false]);
+        let flip_ranges: Vec<bool> = log
+            .iter()
+            .filter(|(p, _)| p.ends_with("/etag_flip.gguf"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(flip_ranges, vec![true, false]);
+    }
+
     // 7. Paginated Hugging Face tree listing via `Link: <...>; rel="next"` + API 500 error
     let cands = list_hf_gguf_candidates("Org/Paged", "main").unwrap();
     assert_eq!(cands.len(), 2);
@@ -555,10 +635,8 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
         HfError::Http(_)
     ));
 
-    // Signal server shutdown.
-    let _ = ureq::get(&format!("http://{addr}/__stop")).call();
-    // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
-    unsafe { std::env::remove_var("HF_ENDPOINT") };
+    stop.store(true, Ordering::SeqCst);
+    drop(env);
     server.join().unwrap();
 }
 
@@ -568,7 +646,7 @@ fn download_handles_416_range_mismatch_etag_change_truncation_sha_mismatch_and_r
     reason = "serialized test env var batch"
 )]
 fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     let _env_guard = ENV_LOCK.lock().unwrap();
@@ -702,17 +780,29 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
     let body = b"GGUF_CONTENT_RANGE_AND_REENTRY_TEST".to_vec();
     let body_srv = body.clone();
     let saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let req_log: Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let auth_srv = saw_auth.clone();
+    let log_srv = req_log.clone();
+    let stop_srv = stop.clone();
 
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for stream_res in listener.incoming() {
-            let Ok(mut stream) = stream_res else { break };
-            let mut req_buf = [0u8; 4096];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            if n == 0 {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some(req) = super::read_http_request_headers(&mut stream) else {
                 continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            };
             let path = req
                 .lines()
                 .next()
@@ -720,14 +810,12 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
                 .unwrap_or("");
             let lower = req.to_ascii_lowercase();
             let has_range = lower.contains("\nrange:");
+            log_srv.lock().unwrap().push((path.to_string(), has_range));
             if lower.contains("authorization: bearer file-tok-123") {
                 auth_srv.store(true, std::sync::atomic::Ordering::SeqCst);
             }
 
-            if path.ends_with("/__stop") {
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                break;
-            } else if path.ends_with("/badcr.gguf") {
+            if path.ends_with("/badcr.gguf") {
                 if has_range {
                     // Return mismatched Content-Range start (99 != 5) -> client restarts from byte 0.
                     let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 99-110/200\r\nContent-Length: 12\r\nConnection: close\r\n\r\n123456789012";
@@ -755,10 +843,8 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
         }
     });
 
-    // SAFETY: Serialized by `ENV_LOCK`.
-    unsafe {
-        std::env::set_var("HF_ENDPOINT", format!("http://{addr}"));
-    }
+    let mut endpoint_env = super::EnvGuard::new();
+    endpoint_env.set("HF_ENDPOINT", format!("http://{addr}"));
 
     // Mismatched Content-Range on resume restarts cleanly from byte 0.
     let spec_cr = HfSpec::parse("hf://o/r:badcr.gguf").unwrap();
@@ -790,6 +876,22 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
     let p_rel = ensure_hf_downloaded("hf://o/r:rel_redir.gguf", &empty_cache).unwrap();
     assert_eq!(fs::read(&p_rel).unwrap(), body);
 
+    {
+        let log = req_log.lock().unwrap();
+        let badcr_ranges: Vec<bool> = log
+            .iter()
+            .filter(|(p, _)| p.ends_with("/badcr.gguf"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(badcr_ranges, vec![true, false]);
+        let rel_ranges: Vec<bool> = log
+            .iter()
+            .filter(|(p, _)| p.ends_with("/rel_redir.gguf"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(rel_ranges, vec![false]);
+    }
+
     // Re-entrant download from inside progress callback fails closed instead of deadlocking.
     let reentry_cache = empty_cache.clone();
     let reentry_cb: ProgressCallback = Arc::new(move |_ev| {
@@ -804,13 +906,13 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
     assert!(matches!(reentry_err, HfError::DownloadFailed(_)));
     assert!(reentry_err.to_string().contains("re-entrant"));
 
-    let _ = ureq::get(&format!("http://{addr}/__stop")).call();
+    stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
+    drop(endpoint_env);
 
     // Restore all modified environment variables.
     // SAFETY: Serialized by `ENV_LOCK`.
     unsafe {
-        std::env::remove_var("HF_ENDPOINT");
         match saved_lc {
             Some(v) => std::env::set_var("LAYERSTREAM_CACHE_DIR", v),
             None => std::env::remove_var("LAYERSTREAM_CACHE_DIR"),
@@ -871,7 +973,10 @@ fn covers_flock_race_emit_download_progress_and_link_parser_edge_cases() {
     let cache_dir = tmp.path().to_path_buf();
     let saw_cached = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = saw_cached.clone();
+    let (miss_tx, miss_rx) = std::sync::mpsc::channel();
+    let post_lock_before = super::POST_LOCK_CACHE_HITS.load(Ordering::SeqCst);
     let t2 = std::thread::spawn(move || {
+        super::set_before_part_lock_signal(Some(miss_tx));
         let cb: ProgressCallback = Arc::new(move |p| {
             if p.cached && p.done {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -880,12 +985,16 @@ fn covers_flock_race_emit_download_progress_and_link_parser_edge_cases() {
         });
         ensure_hf_downloaded_with_progress("hf://Org/Race:model.gguf", &cache_dir, Some(&cb))
     });
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    miss_rx.recv().unwrap();
     fs::write(&dest, b"COMPLETED_BY_OTHER_PROCESS").unwrap();
     drop(lock);
     let resolved = t2.join().unwrap().unwrap();
     assert_eq!(resolved, dest);
     assert!(saw_cached.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        super::POST_LOCK_CACHE_HITS.load(Ordering::SeqCst) > post_lock_before,
+        "worker must observe cache hit via post-lock check"
+    );
 
     // 3. `parse_next_link_url` edge cases: relative next URL, comma-separated links, missing rel.
     let mut h1 = ureq::http::HeaderMap::new();

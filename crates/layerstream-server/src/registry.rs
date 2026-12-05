@@ -1,5 +1,6 @@
 //! Multi-model GGUF registry (reads only GGUF headers at startup -> 0 MB VRAM).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,25 @@ pub struct ModelEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ModelRegistry {
     models: BTreeMap<String, ModelEntry>,
+}
+
+/// Resolves `path` to an absolute path while preserving its symlink filename (needed for HF snapshot shards).
+fn resolve_preserving_symlink(path: &Path, label: &str) -> Result<PathBuf> {
+    let target = std::fs::canonicalize(path)
+        .with_context(|| format!("resolve {label} {}", path.display()))?;
+    let Some(file_name) = path.file_name() else {
+        return Ok(target);
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Cow::Borrowed(p),
+        _ => Cow::Owned(
+            std::env::current_dir()
+                .with_context(|| format!("resolve current dir for {}", path.display()))?,
+        ),
+    };
+    let abs_parent = std::fs::canonicalize(parent.as_ref())
+        .with_context(|| format!("resolve {label} parent {}", parent.display()))?;
+    Ok(abs_parent.join(file_name))
 }
 
 impl ModelRegistry {
@@ -70,13 +90,24 @@ impl ModelRegistry {
         explicit_id: Option<String>,
         draft_path: Option<PathBuf>,
     ) -> Result<()> {
-        let canonical = std::fs::canonicalize(path)
-            .with_context(|| format!("resolve model path {}", path.display()))?;
-        let index = GgufIndex::open(&canonical)?;
+        let preserved = resolve_preserving_symlink(path, "model path")?;
+        let (canonical, index) = match GgufIndex::open(&preserved) {
+            Ok(idx) => (preserved, idx),
+            Err(preserved_err) => {
+                let target = std::fs::canonicalize(path)
+                    .with_context(|| format!("resolve model path {}", path.display()))?;
+                if target != preserved
+                    && let Ok(idx) = GgufIndex::open(&target)
+                {
+                    (target, idx)
+                } else {
+                    return Err(preserved_err.into());
+                }
+            }
+        };
         let canonical_draft = match draft_path {
             Some(dp) => {
-                let cdp = std::fs::canonicalize(&dp)
-                    .with_context(|| format!("resolve draft model path {}", dp.display()))?;
+                let cdp = resolve_preserving_symlink(&dp, "draft model path")?;
                 // Fail closed at startup (0 MB VRAM) if the draft model's tokenizer vocabulary
                 // does not match the target model (allowing <=256 padded trailing entries).
                 check_gguf_draft_compatible(&canonical, &cdp).with_context(|| {
@@ -211,6 +242,36 @@ mod tests {
         assert!(!is_secondary_shard(Path::new("m-00001-of-00002.gguf")));
         assert!(is_secondary_shard(Path::new("m-00002-of-00002.gguf")));
         assert_eq!(derive_model_id(Path::new("m-00001-of-00002.gguf")), "m");
+
+        #[cfg(unix)]
+        {
+            let blob = dir.join("sha256_blob_deadbeef");
+            std::fs::copy(&fake_gguf, &blob).unwrap();
+            let shard_link = dir.join("sharded-00001-of-00001.gguf");
+            std::os::unix::fs::symlink(&blob, &shard_link).unwrap();
+            reg.register_file(&shard_link, Some("sharded".to_string()), None)
+                .unwrap();
+            let entry = reg.get("sharded").unwrap();
+            assert_eq!(
+                entry.path.file_name().and_then(|n| n.to_str()),
+                Some("sharded-00001-of-00001.gguf")
+            );
+
+            // Split model whose primary shard is symlinked and shard 2 sits only beside target.
+            let target_dir = dir.join("target-shards");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let t1 = target_dir.join("split-00001-of-00002.gguf");
+            let t2 = target_dir.join("split-00002-of-00002.gguf");
+            std::fs::copy(&fake_gguf, &t1).unwrap();
+            std::fs::copy(&fake_gguf, &t2).unwrap();
+            let split_link = dir.join("split-00001-of-00002.gguf");
+            std::os::unix::fs::symlink(&t1, &split_link).unwrap();
+            reg.register_file(&split_link, Some("split-target".to_string()), None)
+                .unwrap();
+            let split_entry = reg.get("split-target").unwrap();
+            assert_eq!(split_entry.path, std::fs::canonicalize(&t1).unwrap());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
