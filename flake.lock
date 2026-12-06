@@ -3,17 +3,17 @@
     "llama-cpp-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796082642,
-        "narHash": "sha256-7s2vzhyZU5FDwJcjN6kVhAw8VOOdw5jSTNnY4D/3mWU=",
+        "lastModified": 1796553397,
+        "narHash": "sha256-BDIpw2bi9vuMZHX9PSSTDn7hkG1bBdW7w431Y1IIjN0=",
         "owner": "ggml-org",
         "repo": "llama.cpp",
-        "rev": "1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c",
+        "rev": "4f96610ea3b7f35e27e16664dd5f3ece21cde843",
         "type": "github"
       },
       "original": {
         "owner": "ggml-org",
         "repo": "llama.cpp",
-        "rev": "1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c",
+        "rev": "4f96610ea3b7f35e27e16664dd5f3ece21cde843",
         "type": "github"
       }
     },
