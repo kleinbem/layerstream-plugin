@@ -16,11 +16,13 @@ from typing import Any
 
 def extract_json_array(raw: str) -> list[dict[str, Any]]:
     """Extract the trailing JSON array from stdout that may include bracketed library banners."""
+    if not raw.strip():
+        return []
     pos = len(raw)
     while True:
         idx = raw.rfind("[", 0, pos)
         if idx == -1:
-            return []
+            raise json.JSONDecodeError("no valid JSON array found", raw, 0)
         candidate = raw[idx:].strip()
         try:
             data = json.loads(candidate)
@@ -89,6 +91,9 @@ def normalize_record(
         "temperature": rec.get("temperature"),
         "seed": rec.get("seed"),
         "threads": rec.get("threads"),
+        "ngl": rec.get("ngl"),
+        "extra_args": rec.get("extra_args"),
+        "max_memory": rec.get("max_memory"),
         "kv_cache_type": rec.get("kv_cache_type"),
         "vram_budget_auto": rec.get("vram_budget_auto"),
         "vram_budget_mb": rec.get("vram_budget_mb"),
@@ -103,6 +108,8 @@ def normalize_record(
         "decode_tok_per_s": rec.get("decode_tok_per_s"),
         "decode_tok_per_s_min": rec.get("decode_tok_per_s_min"),
         "decode_tok_per_s_max": rec.get("decode_tok_per_s_max"),
+        "prefill_tok_per_s": rec.get("prefill_tok_per_s"),
+        "n_batch": rec.get("n_batch"),
         "total_tok_per_s": rec.get("total_tok_per_s"),
         "total_tok_per_s_min": rec.get("total_tok_per_s_min"),
         "total_tok_per_s_max": rec.get("total_tok_per_s_max"),
@@ -135,7 +142,9 @@ def normalize_record(
         "current_rss_mib": rec.get("current_rss_mib"),
         "mem_avail_before_mib": rec.get("mem_avail_before_mib"),
         "mem_avail_after_mib": rec.get("mem_avail_after_mib"),
+        "swap_used_before_mib": rec.get("swap_used_before_mib"),
         "swap_delta_mib": rec.get("swap_delta_mib"),
+        "dirty_swap_override": rec.get("dirty_swap_override"),
         "cuda_max_allocated_mib": rec.get("cuda_max_allocated_mib"),
         "page_cache_delta_mib": rec.get("page_cache_delta_mib"),
         "page_cache_delta_since_start_mib": rec.get("page_cache_delta_since_start_mib"),
@@ -154,14 +163,9 @@ def normalize_record(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--results-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-
+def collect_records(results_dir: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for path in sorted(args.results_dir.rglob("*.json")):
+    for path in sorted(results_dir.rglob("*.json")):
         if path.name == "hardware.json" or path.stat().st_size == 0:
             continue
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -175,6 +179,49 @@ def main() -> None:
         records.extend(
             normalize_record(item, path.name, round_name, dir_hw, dir_hw_id) for item in items
         )
+    return records
+
+
+MAX_CLEAN_SWAP_MIB = 64.0
+
+
+def find_dirty_swap_records(records: list[dict[str, Any]]) -> list[str]:
+    bad: list[str] = []
+    for rec in records:
+        swap_before = rec.get("swap_used_before_mib")
+        override = bool(rec.get("dirty_swap_override"))
+        if override or (isinstance(swap_before, (int, float)) and swap_before > MAX_CLEAN_SWAP_MIB):
+            bad.append(
+                f"{rec.get('round')}/{rec.get('source_file')} "
+                f"(swap_used_before_mib={swap_before}, dirty_swap_override={override})"
+            )
+    return bad
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--results-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument(
+        "--strict-clean-host",
+        action="store_true",
+        help="Fail if any record has dirty_swap_override=true or swap_used_before_mib > 64 MiB",
+    )
+    parser.add_argument(
+        "--require-parquet",
+        action="store_true",
+        help="Fail if pyarrow is unavailable or Parquet generation fails",
+    )
+    args = parser.parse_args()
+
+    records = collect_records(args.results_dir)
+    if args.strict_clean_host:
+        dirty = find_dirty_swap_records(records)
+        if dirty:
+            raise SystemExit(
+                "Refusing to export dirty-swap benchmark record(s) for publication:\n  - "
+                + "\n  - ".join(dirty)
+            )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     data_dir = args.out_dir / "data"
@@ -190,15 +237,18 @@ def main() -> None:
             f.write(json.dumps(rec) + "\n")
     print(f"Wrote JSONL -> {jsonl_path}")
 
+    parquet_path = data_dir / "train-00000-of-00001.parquet"
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
         table = pa.Table.from_pylist(records)
-        parquet_path = data_dir / "train-00000-of-00001.parquet"
         pq.write_table(table, parquet_path)
         print(f"Wrote Parquet -> {parquet_path}")
-    except ImportError:
+    except ImportError as exc:
+        if args.require_parquet:
+            raise SystemExit("pyarrow is required when --require-parquet is set") from exc
+        parquet_path.unlink(missing_ok=True)
         print("pyarrow not installed; skipped Parquet export (JSON/JSONL written).")
 
 

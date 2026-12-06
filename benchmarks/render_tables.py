@@ -25,11 +25,11 @@ def main() -> None:
 
     print("## Full Normalized Table\n")
     print(
-        "| Round | Engine | Mode | Model | Workload | R | Load (s) | TTFT (s) | "
+        "| Round | Engine | Mode | Status | Model | Workload | R | Load (s) | TTFT (s) | "
         "Decode (tok/s) | Total (tok/s) | Sweeps | Acc/Draft | Peak RSS (MiB) | "
         "Cache Δ (MiB) | Watts | J/tok |"
     )
-    print("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in rows:
         acc_draft = (
             f"{r['accepted_tokens']}/{r['drafted_tokens']}"
@@ -40,6 +40,7 @@ def main() -> None:
             f"| {r.get('round', '—')} "
             f"| {r.get('engine', '—')} "
             f"| `{r.get('mode', '—')}` "
+            f"| `{r.get('status', 'ok')}` "
             f"| `{r.get('model', '—')}` "
             f"| `{r.get('workload', '—')}` "
             f"| {fmt(r.get('resident_layers'), digits=0)} "
