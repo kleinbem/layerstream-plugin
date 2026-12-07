@@ -68,7 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
-          ref: 1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c
+          ref: 309dc3403ad7ce504ef0dec3d3cae079d08e0616
           path: third_party/llama.cpp
 
       - name: Install Linux build dependencies
