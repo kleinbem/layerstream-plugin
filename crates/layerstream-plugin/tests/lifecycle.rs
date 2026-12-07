@@ -5,16 +5,17 @@
 //! (e.g. `qwen2.5-0.5b-instruct-q4_k_m.gguf`) and run on CPU (`--no-gpu`).
 //! Run: `cargo test --release -p layerstream-plugin --test lifecycle -- --nocapture --test-threads 1`
 
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use anyhow::{Context, Result, bail};
+use common::HostListener;
 use mesh_llm_plugin::{LocalStream, PROTOCOL_VERSION, proto, read_envelope, write_envelope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
@@ -27,11 +28,10 @@ fn test_model() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
-fn plugin_command(socket: &Path) -> Command {
+fn plugin_command(host: &HostListener) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"));
-    cmd.env("MESH_LLM_PLUGIN_ENDPOINT", socket)
-        .env("MESH_LLM_PLUGIN_TRANSPORT", "unix")
-        .env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
+    host.configure(&mut cmd);
+    cmd.env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
         .env("RUST_LOG", "warn")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -65,9 +65,8 @@ struct Running {
 }
 
 async fn start_plugin(model: &Path, extra: &[&str]) -> Result<Running> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
     let mut args: Vec<String> = vec![
         "--model".into(),
         model.display().to_string(),
@@ -78,9 +77,8 @@ async fn start_plugin(model: &Path, extra: &[&str]) -> Result<Running> {
         "4096".into(),
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
-    let child = plugin_command(&socket).args(&args).spawn()?;
-    let (stream, _) = timeout(HOST_CONNECT_TIMEOUT, listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let child = plugin_command(&listener).args(&args).spawn()?;
+    let mut stream = timeout(HOST_CONNECT_TIMEOUT, listener.accept()).await??;
     let init = exchange(
         &mut stream,
         1,
@@ -192,6 +190,10 @@ async fn sigterm_during_generation_exits_promptly() -> Result<()> {
         eprintln!("skipped: LAYERSTREAM_TEST_MODEL not set");
         return Ok(());
     };
+    if !cfg!(unix) {
+        eprintln!("skipped: Windows has no SIGTERM");
+        return Ok(());
+    }
     let mut p = start_plugin(&model, &[]).await?;
     let _req = post(p.port, "/v1/chat/completions", &chat_body(900, false)).await?;
     sleep(Duration::from_secs(3)).await;
@@ -295,11 +297,10 @@ async fn hf_model_download_does_not_block_host_connect() -> Result<()> {
         }
     });
 
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
     let cache = dir.path().join("cache");
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .env("HF_ENDPOINT", format!("http://{mock_addr}"))
         .env("LAYERSTREAM_CACHE_DIR", &cache)
         .env_remove("HF_TOKEN")
