@@ -1,18 +1,18 @@
 //! End-to-end Mesh-LLM plugin IPC protocol tests against the real `layerstream-plugin` binary
 //! (modeled on official Mesh-LLM plugin protocol/lifecycle suites).
 
-#![cfg(unix)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+mod common;
+
 use anyhow::{Context, Result, bail};
+use common::HostListener;
 use mesh_llm_plugin::models::{ASSET_CAPABILITY, AssetPlan, CONFIG_ENV, PreparedModelAssets};
 use mesh_llm_plugin::{LocalStream, PROTOCOL_VERSION, proto, read_envelope, write_envelope};
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -36,11 +36,10 @@ async fn exchange(
     response.payload.context("missing response payload")
 }
 
-fn plugin_command(socket: &Path) -> Command {
+fn plugin_command(host: &HostListener) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"));
-    cmd.env("MESH_LLM_PLUGIN_ENDPOINT", socket)
-        .env("MESH_LLM_PLUGIN_TRANSPORT", "unix")
-        .env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
+    host.configure(&mut cmd);
+    cmd.env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
         .env_remove(CONFIG_ENV)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -79,21 +78,19 @@ fn write_minimal_gguf(path: &Path) -> Result<()> {
 
 #[tokio::test]
 async fn executable_handshake_health_and_clean_shutdown() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
+    let dir = tempfile::tempdir()?;
     let models_dir = dir.path().join("models");
     std::fs::create_dir_all(&models_dir)?;
-    let listener = UnixListener::bind(&socket)?;
+    let listener = HostListener::bind(dir.path())?;
 
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .args([
             "--no-gpu",
             "--models-dir",
             &models_dir.display().to_string(),
         ])
         .spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     // 1. Initialize handshake.
     let init = exchange(
@@ -158,8 +155,7 @@ async fn executable_handshake_health_and_clean_shutdown() -> Result<()> {
 
 #[tokio::test]
 async fn managed_models_prepare_assets_and_register_via_model_assets_v1() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
+    let dir = tempfile::tempdir()?;
     let snapshot_dir = dir.path().join("hf-snapshot");
     std::fs::create_dir_all(&snapshot_dir)?;
     let shard1 = snapshot_dir.join("demo-00001-of-00002.gguf");
@@ -170,7 +166,7 @@ async fn managed_models_prepare_assets_and_register_via_model_assets_v1() -> Res
     let local_gguf = dir.path().join("cli-local.gguf");
     write_minimal_gguf(&local_gguf)?;
 
-    let listener = UnixListener::bind(&socket)?;
+    let listener = HostListener::bind(dir.path())?;
     let managed_env = serde_json::to_string(&json!([
         {
             "model": "org/demo-gguf@v1",
@@ -184,7 +180,7 @@ async fn managed_models_prepare_assets_and_register_via_model_assets_v1() -> Res
         }
     ]))?;
 
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .env(CONFIG_ENV, managed_env)
         .args([
             "--no-gpu",
@@ -192,8 +188,7 @@ async fn managed_models_prepare_assets_and_register_via_model_assets_v1() -> Res
             &format!("cli-model={}", local_gguf.display()),
         ])
         .spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     // 1. Initialize handshake advertising model_assets.v1.
     let init = exchange(
@@ -330,9 +325,8 @@ async fn managed_models_prepare_assets_and_register_via_model_assets_v1() -> Res
 
 #[tokio::test]
 async fn managed_models_without_host_capability_returns_startup_disabled() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
     let managed_env = serde_json::to_string(&json!([
         {
             "model": "org/demo-gguf",
@@ -341,12 +335,11 @@ async fn managed_models_without_host_capability_returns_startup_disabled() -> Re
         }
     ]))?;
 
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .env(CONFIG_ENV, managed_env)
         .args(["--no-gpu"])
         .spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     let resp = exchange(
         &mut stream,
@@ -374,9 +367,8 @@ async fn managed_models_without_host_capability_returns_startup_disabled() -> Re
 
 #[tokio::test]
 async fn invalid_managed_model_config_returns_startup_disabled() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
     let managed_env = serde_json::to_string(&json!([
         {
             "model": "org/demo-gguf",
@@ -384,12 +376,11 @@ async fn invalid_managed_model_config_returns_startup_disabled() -> Result<()> {
         }
     ]))?;
 
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .env(CONFIG_ENV, managed_env)
         .args(["--no-gpu"])
         .spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     let resp = exchange(
         &mut stream,
@@ -421,9 +412,8 @@ async fn invalid_managed_model_config_returns_startup_disabled() -> Result<()> {
 
 #[tokio::test]
 async fn managed_model_host_error_surfaces_in_health() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
     let managed_env = serde_json::to_string(&json!([
         {
             "model": "org/demo-gguf",
@@ -432,12 +422,11 @@ async fn managed_model_host_error_surfaces_in_health() -> Result<()> {
         }
     ]))?;
 
-    let mut child = plugin_command(&socket)
+    let mut child = plugin_command(&listener)
         .env(CONFIG_ENV, managed_env)
         .args(["--no-gpu"])
         .spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     let init = exchange(
         &mut stream,
@@ -501,13 +490,11 @@ async fn managed_model_host_error_surfaces_in_health() -> Result<()> {
 
 #[tokio::test]
 async fn zero_models_returns_startup_disabled() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
 
-    let mut child = plugin_command(&socket).args(["--no-gpu"]).spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut child = plugin_command(&listener).args(["--no-gpu"]).spawn()?;
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     let resp = exchange(
         &mut stream,
@@ -534,13 +521,11 @@ async fn zero_models_returns_startup_disabled() -> Result<()> {
 
 #[tokio::test]
 async fn incompatible_host_protocol_is_rejected() -> Result<()> {
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let socket = dir.path().join("host.sock");
-    let listener = UnixListener::bind(&socket)?;
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
 
-    let mut child = plugin_command(&socket).args(["--no-gpu"]).spawn()?;
-    let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
-    let mut stream = LocalStream::Unix(stream);
+    let mut child = plugin_command(&listener).args(["--no-gpu"]).spawn()?;
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
 
     let resp = exchange(
         &mut stream,
