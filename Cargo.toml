@@ -59,13 +59,9 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.mesh-llm-plugin]
 opt-level = "z"
-[profile.release.package.mesh-llm-config]
-opt-level = "z"
-[profile.release.package.mesh-llm-types]
+[profile.release.package.mesh-llm-plugin-config]
 opt-level = "z"
 [profile.release.package.toml]
-opt-level = "z"
-[profile.release.package.toml_edit]
 opt-level = "z"
 
 [workspace.dependencies]
@@ -80,7 +76,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 io-uring = "0.7"
 libc = "0.2"
-mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "653186d45441fcc250026c01f5624c45350d8edd" }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "f54b4dea0259f213c1b473907c9df5a52b3054f5" }
 parking_lot = "0.13"
 quick_cache = "0.7"
 serde = { version = "1", features = ["derive"] }
