@@ -169,7 +169,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         stalled
             .write_all(
-                b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{",
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
             )
             .await
             .unwrap();
