@@ -165,7 +165,14 @@ mod tests {
         // Stalled client connection must not wedge shutdown past the drain deadline.
         let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
-        let _stalled = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        let mut stalled = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        use tokio::io::AsyncWriteExt;
+        stalled
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{",
+            )
+            .await
+            .unwrap();
         let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
