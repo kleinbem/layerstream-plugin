@@ -103,6 +103,10 @@ class _ModelManager:
             else:
                 raise TypeError("model must be None, a model spec string, or an AutoModel instance")
 
+    @property
+    def fallback_lock(self) -> threading.Lock:
+        return self._fallback_lock
+
     def resolve(self, requested_model: str | None) -> tuple[str, Any]:
         caller_gen: int | None = None
         while True:
@@ -342,7 +346,7 @@ class _ChatCompletionsResource:
                 **sample_kw,
             )
         else:
-            with self._mgr._fallback_lock:
+            with self._mgr.fallback_lock:
                 raw = eng.chat(
                     messages,
                     max_tokens=eff_max,
@@ -540,7 +544,7 @@ class _CompletionsResource:
                 **sample_kw,
             )
         else:
-            with self._mgr._fallback_lock:
+            with self._mgr.fallback_lock:
                 text = eng.generate(
                     prompt,
                     max_tokens=max_tokens,
