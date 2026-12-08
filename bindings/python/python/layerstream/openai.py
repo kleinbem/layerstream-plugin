@@ -76,6 +76,7 @@ class _ModelManager:
 
         self._auto_cls = AutoModel
         self._lock = threading.Lock()
+        self._fallback_lock = threading.Lock()
         self._isolated_worker = isolated_worker
         self._model_kwargs = dict(model_kwargs)
         self._models: JsonDict = {}
@@ -341,18 +342,19 @@ class _ChatCompletionsResource:
                 **sample_kw,
             )
         else:
-            raw = eng.chat(
-                messages,
-                max_tokens=eff_max,
-                stop=stop,
-                stream=False,
-                tools=tools,
-                grammar=grammar,
-                ngram_speculation=ngram_speculation,
-                max_draft_tokens=max_draft_tokens,
-                **sample_kw,
-            )
-            summary = getattr(eng, "last_summary", None)
+            with self._mgr._fallback_lock:
+                raw = eng.chat(
+                    messages,
+                    max_tokens=eff_max,
+                    stop=stop,
+                    stream=False,
+                    tools=tools,
+                    grammar=grammar,
+                    ngram_speculation=ngram_speculation,
+                    max_draft_tokens=max_draft_tokens,
+                    **sample_kw,
+                )
+                summary = getattr(eng, "last_summary", None)
 
         if not isinstance(raw, str):
             raise TypeError("expected string chat completion")
@@ -538,18 +540,19 @@ class _CompletionsResource:
                 **sample_kw,
             )
         else:
-            text = eng.generate(
-                prompt,
-                max_tokens=max_tokens,
-                stop=stop,
-                stream=False,
-                grammar=grammar,
-                json_schema=json_schema,
-                ngram_speculation=ngram_speculation,
-                max_draft_tokens=max_draft_tokens,
-                **sample_kw,
-            )
-            summary = getattr(eng, "last_summary", None)
+            with self._mgr._fallback_lock:
+                text = eng.generate(
+                    prompt,
+                    max_tokens=max_tokens,
+                    stop=stop,
+                    stream=False,
+                    grammar=grammar,
+                    json_schema=json_schema,
+                    ngram_speculation=ngram_speculation,
+                    max_draft_tokens=max_draft_tokens,
+                    **sample_kw,
+                )
+                summary = getattr(eng, "last_summary", None)
 
         if not isinstance(text, str):
             raise TypeError("expected string completion")

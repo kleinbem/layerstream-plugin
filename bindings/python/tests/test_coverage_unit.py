@@ -697,8 +697,17 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
     mgr4 = client4._sync_client._mgr
     t_stale = asyncio.create_task(asyncio.to_thread(mgr4.resolve, "A"))
     await asyncio.to_thread(entered.wait, 5.0)
+    waiter_entered = threading.Event()
+    orig_evt = mgr4._loading["A"]
+    orig_wait = orig_evt.wait
+
+    def _tracked_wait(timeout: float | None = None) -> bool:
+        waiter_entered.set()
+        return orig_wait(timeout)
+
+    orig_evt.wait = _tracked_wait
     t_waiter = asyncio.create_task(asyncio.to_thread(mgr4.resolve, "A"))
-    await asyncio.sleep(0.05)
+    await asyncio.to_thread(waiter_entered.wait, 5.0)
     await client4.unload()
     release.set()
     with pytest.raises(RuntimeError, match="closed during model load"):
