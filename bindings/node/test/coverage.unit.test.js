@@ -817,6 +817,13 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
       /closed/,
     );
 
+    // unload() frees models while leaving the client reusable for subsequent requests
+    const reusableClient = new OpenAI({ model: "reusable-spec" });
+    await reusableClient.completions.create({ prompt: "hi" });
+    await reusableClient.unload();
+    const afterUnload = await reusableClient.completions.create({ prompt: "hi again" });
+    assert.equal(afterUnload.model, "reusable-spec");
+
     // stringifyOptions strips SDK-only keys at root only, preserving nested tool properties
     const serialized = JSON.parse(
       stringifyOptions({
@@ -836,10 +843,21 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     // Isolated worker non-streaming generate/chat with AbortSignal routes through cancellable stream
     const isoStreamBackend = makeFakeBackend();
     let cancelledStream = false;
-    isoStreamBackend.generateStream = () => ({
-      ...makeFakeNativeStream(["ok"]),
-      lastSummary: { promptTokens: 1, completionTokens: 1, finishReason: "stop" },
+    const expectedSummary = { promptTokens: 1, completionTokens: 2, finishReason: "length" };
+    isoStreamBackend.generateStream = () =>
+      makeFakeNativeStream(["ok"], { summary: expectedSummary });
+    isoStreamBackend.chatStream = () =>
+      makeFakeNativeStream(["chat-ok"], { summary: expectedSummary });
+    const isoModel = new AutoModel(isoStreamBackend, true);
+    const acOk = new AbortController();
+    const genRes = await isoModel._generateWithSummary("hi", { signal: acOk.signal });
+    assert.equal(genRes.text, "ok");
+    assert.deepEqual(genRes.summary, expectedSummary);
+    const chatRes = await isoModel._chatWithSummary([{ role: "user", content: "hi" }], {
+      signal: acOk.signal,
     });
+    assert.equal(chatRes.payload, "chat-ok");
+    assert.deepEqual(chatRes.summary, expectedSummary);
     isoStreamBackend.chatStream = () => ({
       async nextChunk() {
         await new Promise((r) => setTimeout(r, 50));
@@ -850,10 +868,6 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
       },
       async close() {},
     });
-    const isoModel = new AutoModel(isoStreamBackend, true);
-    const acOk = new AbortController();
-    const genRes = await isoModel.generate("hi", { signal: acOk.signal });
-    assert.equal(genRes, "ok");
     const acAbort = new AbortController();
     const chatP = isoModel.chat([{ role: "user", content: "hi" }], { signal: acAbort.signal });
     setTimeout(() => acAbort.abort(), 5);

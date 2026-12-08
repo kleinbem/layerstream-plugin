@@ -261,6 +261,8 @@ class CompletionStream {
 class ModelManager {
   constructor(initialModel, openOptions) {
     this._initialModel = initialModel;
+    this._initialSpec =
+      typeof initialModel === "string" && initialModel.length > 0 ? initialModel : null;
     this._openOptions = openOptions;
     this._models = new Map();
     this._owned = new Set();
@@ -387,8 +389,10 @@ class ModelManager {
     }
   }
 
-  async unloadAll() {
-    this._closed = true;
+  async unloadAll({ close = false } = {}) {
+    if (close) {
+      this._closed = true;
+    }
     await this._drainInFlight();
 
     let firstError = null;
@@ -412,6 +416,9 @@ class ModelManager {
         }
       }
       await this._drainInFlight();
+    }
+    if (!close && this._initialSpec && !this._models.has(this._initialSpec)) {
+      this._initialModel = this._initialSpec;
     }
     if (firstError) {
       throw firstError;
@@ -598,11 +605,11 @@ class OpenAI {
   }
 
   async close() {
-    await this.unload();
+    await this._mgr.unloadAll({ close: true });
   }
 
   async [ASYNC_DISPOSE]() {
-    await this.unload();
+    await this.close();
   }
 }
 

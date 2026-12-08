@@ -15,7 +15,7 @@ const prompt =
   process.env.LAYERSTREAM_PROMPT ??
   "In 3 concise bullet points, explain why O_DIRECT helps NVMe layer streaming for LLMs.";
 
-const mem = probeGpuMemory(true);
+const mem = await probeGpuMemory(true);
 if (mem) {
   const freeGib = (mem.freeBytes / 1024 ** 3).toFixed(1);
   const totalGib = (mem.totalBytes / 1024 ** 3).toFixed(1);

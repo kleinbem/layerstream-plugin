@@ -458,7 +458,7 @@ class AutoModel {
       for await (const piece of stream) {
         chunks.push(piece);
       }
-      return { text: chunks.join(""), summary: stream.lastSummary ?? null };
+      return { text: chunks.join(""), summary: stream.summary ?? null };
     } catch (err) {
       throw mapNativeError(err, signal);
     }
