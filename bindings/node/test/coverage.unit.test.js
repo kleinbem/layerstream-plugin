@@ -816,6 +816,7 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
       () => raceClient.completions.create({ model: "after", prompt: "hi" }),
       /closed/,
     );
+    await assert.rejects(() => raceClient.models.list(), /closed/);
 
     // unload() frees models while leaving the client reusable for subsequent requests
     const reusableClient = new OpenAI({ model: "reusable-spec" });

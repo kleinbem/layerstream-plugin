@@ -368,7 +368,13 @@ class ModelManager {
   }
 
   async listModels() {
+    if (this._closed) {
+      throw new Error("OpenAI client is closed");
+    }
     await this._ensureInitialLoaded();
+    if (this._closed) {
+      throw new Error("OpenAI client is closed");
+    }
     const data = [];
     for (const [id, inst] of this._models.entries()) {
       if (inst.isLoaded) {
@@ -417,7 +423,9 @@ class ModelManager {
       }
       await this._drainInFlight();
     }
-    if (!close && this._initialSpec && !this._models.has(this._initialSpec)) {
+    if (close) {
+      this._initialModel = null;
+    } else if (this._initialSpec && !this._models.has(this._initialSpec)) {
       this._initialModel = this._initialSpec;
     }
     if (firstError) {
