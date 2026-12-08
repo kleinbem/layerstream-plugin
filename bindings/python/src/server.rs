@@ -358,29 +358,10 @@ pub(crate) fn start_server(
                 state.clone(),
             )));
 
-            let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
-            let mut serve_fut = std::pin::pin!(serve_with_state_until(
-                listener,
-                run_state,
-                api_key,
-                async move {
-                    let _ = shutdown_rx.await;
-                    let _ = drain_tx.send(());
-                }
-            ));
-            tokio::select! {
-                _ = &mut serve_fut => {}
-                _ = async {
-                    let _ = drain_rx.await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                } => {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        state.residency.evict_now(),
-                    )
-                    .await;
-                }
-            }
+            let _ = serve_with_state_until(listener, run_state, api_key, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
         });
         rt.shutdown_timeout(Duration::from_secs(2));
     });

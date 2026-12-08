@@ -44,7 +44,9 @@ def main() -> None:
                 "json_schema": {"name": "edge_recommendation", "strict": True, "schema": schema},
             },
         )
-        content = resp.choices[0].message.content or "{}"
+        content = resp.choices[0].message.content
+        if not content:
+            raise SystemExit("Model returned empty content (increase --max-tokens).")
         print(json.dumps(json.loads(content), indent=2))
 
 

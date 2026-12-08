@@ -2,7 +2,7 @@
 
 Companion CUDA 13.5 backend plugin package (`libggml-cuda.so`) for [`layerstream`](https://pypi.org/project/layerstream/) on Linux `x86_64` and `aarch64` (`manylinux_2_34`), targeting Ampere (`sm_80`) through Blackwell (`sm_120a` / `sm_121a`, including NVIDIA Jetson Orin on JetPack 7 and DGX Spark GB10).
 
-Requires an NVIDIA CUDA 13 host driver (`>= 580`; built with CUDA 13.5, it runs on older 13.x drivers through CUDA minor-version compatibility; older GPUs or drivers use the Vulkan backend bundled in `layerstream`). Install via the `cuda` extra (no local CUDA Toolkit or `nvcc` required):
+Requires an NVIDIA CUDA 13 host driver (`>= 580` for native SASS targets: `sm_89` Ada / `sm_120a` Blackwell on `x86_64`, `sm_87` Jetson Orin / `sm_121a` DGX Spark on `aarch64`; PTX-only targets `sm_80` Ampere on `x86_64` only and `sm_90` Hopper require a CUDA 13.5+ driver since minor-version compatibility does not cover newer PTX JIT, and the `aarch64` wheel has no `sm_80` support; older GPUs or drivers use the Vulkan backend bundled in `layerstream`). Install via the `cuda` extra (no local CUDA Toolkit or `nvcc` required):
 
 ```bash
 pip install "layerstream[cuda]"
