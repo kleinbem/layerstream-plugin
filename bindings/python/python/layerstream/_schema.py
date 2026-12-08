@@ -163,7 +163,10 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         if cls is float:
             if not isinstance(val, (int, float)) or isinstance(val, bool):
                 raise TypeError("expected float")
-            return float(val)
+            try:
+                return float(val)
+            except OverflowError as exc:
+                raise ValueError("integer out of range for float") from exc
         if cls is str:
             if not isinstance(val, str):
                 raise TypeError("expected str")

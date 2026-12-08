@@ -103,9 +103,14 @@ class _ModelManager:
                 raise TypeError("model must be None, a model spec string, or an AutoModel instance")
 
     def resolve(self, requested_model: str | None) -> tuple[str, Any]:
+        caller_gen: int | None = None
         while True:
             wait_evt: threading.Event | None = None
             with self._lock:
+                if caller_gen is not None and caller_gen != self._generation:
+                    raise RuntimeError("OpenAI client was closed during model load")
+                if caller_gen is None:
+                    caller_gen = self._generation
                 key = requested_model or self._default_id
                 if not key:
                     raise ValueError(
@@ -347,7 +352,7 @@ class _ChatCompletionsResource:
                 max_draft_tokens=max_draft_tokens,
                 **sample_kw,
             )
-            summary = None
+            summary = getattr(eng, "last_summary", None)
 
         if not isinstance(raw, str):
             raise TypeError("expected string chat completion")
@@ -544,7 +549,7 @@ class _CompletionsResource:
                 max_draft_tokens=max_draft_tokens,
                 **sample_kw,
             )
-            summary = None
+            summary = getattr(eng, "last_summary", None)
 
         if not isinstance(text, str):
             raise TypeError("expected string completion")

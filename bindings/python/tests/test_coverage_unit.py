@@ -520,13 +520,17 @@ async def test_openai_streams_model_manager_and_fallback_engines(
     )
     client = ls_openai.OpenAI(model=plain)
     assert client.models.list().data[0].id == "/plain/m.gguf"
+    plain.last_summary = {"prompt_tokens": 2, "completion_tokens": 3, "finish_reason": "length"}
     chat_resp = client.chat.completions.create(
         model="/plain/m.gguf",
         messages=[{"role": "user", "content": "hi"}],
     )
     assert chat_resp.choices[0].finish_reason == "tool_calls"
+    assert chat_resp.usage is not None and chat_resp.usage.total_tokens == 5
     comp_resp = client.completions.create(prompt="hi")
     assert comp_resp.choices[0].text == "plain-gen"
+    assert comp_resp.choices[0].finish_reason == "length"
+    assert comp_resp.usage is not None and comp_resp.usage.total_tokens == 5
 
     # Non-string guard branches in _ChatCompletionsResource & _CompletionsResource
     bad_eng = _PlainEngine({"not": "str"}, 999)
@@ -627,6 +631,9 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
         with pytest.raises(TypeError):
             _coerce_value_for_type(bad_val, bad_tp)
 
+    with pytest.raises(ValueError, match="out of range"):
+        _coerce_value_for_type(10**400, float)
+
     # Concurrent resolve (wait_evt.wait), error wakeup, stale load after unload_all, and guarded _default_id
     entered = threading.Event()
     release = threading.Event()
@@ -682,15 +689,21 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
     assert mgr3.resolve(None)[0] == "A"
     await client3.unload()
 
-    # 4. In-flight load invalidated by unload_all() is unloaded and raises RuntimeError
+    # 4. In-flight load and waiting callers invalidated by unload_all() raise RuntimeError
     entered.clear()
     release.clear()
+    before_count = len(late_backends)
     client4 = ls_openai.AsyncOpenAI("A")
     mgr4 = client4._sync_client._mgr
     t_stale = asyncio.create_task(asyncio.to_thread(mgr4.resolve, "A"))
     await asyncio.to_thread(entered.wait, 5.0)
+    t_waiter = asyncio.create_task(asyncio.to_thread(mgr4.resolve, "A"))
+    await asyncio.sleep(0.05)
     await client4.unload()
     release.set()
     with pytest.raises(RuntimeError, match="closed during model load"):
         await t_stale
+    with pytest.raises(RuntimeError, match="closed during model load"):
+        await t_waiter
+    assert len(late_backends) == before_count + 1
     assert late_backends[-1].unloaded is True
