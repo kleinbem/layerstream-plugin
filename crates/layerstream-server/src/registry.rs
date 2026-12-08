@@ -118,6 +118,7 @@ impl ModelRegistry {
         explicit_id: Option<String>,
         draft_path: Option<PathBuf>,
     ) -> Result<()> {
+        let id_source = resolve_preserving_symlink(path, "model path")?;
         let (canonical, index) = open_model_index(path, "model path")?;
         let canonical_draft = match draft_path {
             Some(dp) => {
@@ -136,7 +137,7 @@ impl ModelRegistry {
             None => None,
         };
         let is_explicit = explicit_id.is_some();
-        let id = explicit_id.unwrap_or_else(|| derive_model_id(&canonical));
+        let id = explicit_id.unwrap_or_else(|| derive_model_id(&id_source));
         if !is_explicit && self.models.contains_key(&id) {
             tracing::warn!(
                 model_id = %id,
@@ -286,31 +287,32 @@ mod tests {
             assert_eq!(split_entry.path, std::fs::canonicalize(&t1).unwrap());
 
             // Non-shard alias symlink to split model shard 1 must resolve to canonical target
-            // so all shards are kept rather than silently opening only shard 1.
+            // so all shards are kept, while directory discovery still derives the alias ID.
+            let canonical_t1 = std::fs::canonicalize(&t1).unwrap();
             let alias_link = dir.join("friendly.gguf");
             std::os::unix::fs::symlink(&t1, &alias_link).unwrap();
             let (alias_resolved, alias_idx) = open_model_index(&alias_link, "model path").unwrap();
-            assert_eq!(alias_resolved, std::fs::canonicalize(&t1).unwrap());
+            assert_eq!(alias_resolved, canonical_t1);
             assert_eq!(alias_idx.shards.len(), 2);
-            reg.register_file(&alias_link, Some("split-alias".to_string()), None)
-                .unwrap();
-            let alias_entry = reg.get("split-alias").unwrap();
-            assert_eq!(alias_entry.path, std::fs::canonicalize(&t1).unwrap());
+            reg.register_file(&alias_link, None, None).unwrap();
+            let alias_entry = reg.get("friendly").unwrap();
+            assert_eq!(alias_entry.path, canonical_t1);
 
             // Split draft model whose primary shard is symlinked and shard 2 sits beside target.
             let draft_link = dir.join("draft-00001-of-00002.gguf");
             std::os::unix::fs::symlink(&t1, &draft_link).unwrap();
             let (draft_resolved, draft_idx) =
                 open_model_index(&draft_link, "draft model path").unwrap();
-            assert_eq!(draft_resolved, std::fs::canonicalize(&t1).unwrap());
+            assert_eq!(draft_resolved, canonical_t1);
             assert_eq!(draft_idx.shards.len(), 2);
             let draft_err = reg
                 .register_file(&t1, Some("with-split-draft".to_string()), Some(draft_link))
                 .unwrap_err();
             assert!(
-                draft_err
-                    .to_string()
-                    .contains("target-shards/split-00001-of-00002.gguf"),
+                draft_err.to_string().contains(&format!(
+                    "incompatible --draft-model {} for target ",
+                    canonical_t1.display()
+                )),
                 "{draft_err:#}"
             );
         }

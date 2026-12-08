@@ -563,22 +563,22 @@ mod tests {
             parse_and_validate(&["layerstream-plugin", "--model", "foo.gguf", "serve"]).is_err()
         );
 
-        // Environment-derived EngineArgs (e.g. LAYERSTREAM_CACHE_DIR) must not block subcommands.
-        let prev_cache = std::env::var_os("LAYERSTREAM_CACHE_DIR");
-        // SAFETY: test-only scoped env var override restored immediately below.
-        unsafe { std::env::set_var("LAYERSTREAM_CACHE_DIR", "/tmp/ls-env-cache") };
-        let env_res = parse_and_validate(&["layerstream-plugin", "pull", "org/model:Q4_K_M"]);
-        match prev_cache {
-            Some(v) => {
-                // SAFETY: restores saved LAYERSTREAM_CACHE_DIR.
-                unsafe { std::env::set_var("LAYERSTREAM_CACHE_DIR", v) }
-            }
-            None => {
-                // SAFETY: removes test-only LAYERSTREAM_CACHE_DIR override.
-                unsafe { std::env::remove_var("LAYERSTREAM_CACHE_DIR") }
-            }
+        if std::env::var_os("LS_TEST_PULL_ENV_CHILD").is_some() {
+            parse_and_validate(&["layerstream-plugin", "pull", "org/model:Q4_K_M"])
+                .expect("LAYERSTREAM_CACHE_DIR must not block subcommands");
+            return;
         }
-        env_res.expect("LAYERSTREAM_CACHE_DIR must not block subcommands");
+
+        // Environment-derived EngineArgs (e.g. LAYERSTREAM_CACHE_DIR) must not block subcommands.
+        // Run in a child process so parallel tests never observe concurrent env mutation.
+        let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--exact")
+            .arg("tests::validate_cli_rejects_misplaced_engine_flags_and_accepts_subcommands")
+            .env("LAYERSTREAM_CACHE_DIR", "/tmp/ls-env-cache")
+            .env("LS_TEST_PULL_ENV_CHILD", "1")
+            .status()
+            .expect("spawn child test for env var check");
+        assert!(status.success(), "child env-var check failed: {status}");
 
         validate_api_key(None).expect("none key ok");
         validate_api_key(Some("secret-token")).expect("non-empty key ok");
