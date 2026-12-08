@@ -112,6 +112,27 @@ fn generate_worker_token() -> Result<String> {
     Ok(hex)
 }
 
+fn build_worker_registry(models: &[WorkerModelSpec]) -> Result<ModelRegistry> {
+    let mut registry = ModelRegistry::default();
+    for (idx, m) in models.iter().enumerate() {
+        if let Err(err) = registry.register_file(&m.path, Some(m.id.clone()), m.draft_path.clone())
+        {
+            if idx == 0 {
+                bail!(
+                    "default model '{}' ({}) failed to register in worker: {err:#}",
+                    m.id,
+                    m.path.display()
+                );
+            }
+            tracing::warn!(model_id = %m.id, path = %m.path.display(), "skipping unavailable model in worker: {err:#}");
+        }
+    }
+    if !models.is_empty() && registry.list().is_empty() {
+        bail!("all configured models failed to register in worker");
+    }
+    Ok(registry)
+}
+
 /// Entrypoint for the hidden `layerstream _worker` subprocess.
 pub async fn run_worker_process() -> Result<()> {
     let mut stdin_reader = BufReader::new(tokio::io::stdin());
@@ -129,16 +150,7 @@ pub async fn run_worker_process() -> Result<()> {
     let spec: WorkerSpec =
         serde_json::from_str(spec_line.trim()).context("parse worker spec JSON")?;
 
-    let mut registry = ModelRegistry::default();
-    for m in &spec.models {
-        if let Err(err) = registry.register_file(&m.path, Some(m.id.clone()), m.draft_path.clone())
-        {
-            tracing::warn!(model_id = %m.id, path = %m.path.display(), "skipping unavailable model in worker: {err:#}");
-        }
-    }
-    if !spec.models.is_empty() && registry.list().is_empty() {
-        bail!("all configured models failed to register in worker");
-    }
+    let registry = build_worker_registry(&spec.models)?;
 
     let cfg = ServerConfig {
         registry,
@@ -1607,5 +1619,54 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!coord.is_loaded());
         Ok(())
+    }
+
+    #[test]
+    fn build_worker_registry_rejects_unavailable_default_model() {
+        let dir = std::env::temp_dir().join(format!("ls-worker-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let valid = dir.join("valid.gguf");
+        std::fs::write(
+            &valid,
+            b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .expect("write gguf");
+        let missing = dir.join("missing.gguf");
+
+        // Missing default model (index 0) must fail rather than promoting index 1.
+        let err = build_worker_registry(&[
+            WorkerModelSpec {
+                id: "default-missing".to_string(),
+                path: missing.clone(),
+                draft_path: None,
+            },
+            WorkerModelSpec {
+                id: "secondary".to_string(),
+                path: valid.clone(),
+                draft_path: None,
+            },
+        ])
+        .expect_err("missing default model must bail");
+        assert!(err.to_string().contains("default-missing"), "{err:#}");
+
+        // Missing non-default model (index > 0) is skipped while keeping index 0 as default.
+        let reg = build_worker_registry(&[
+            WorkerModelSpec {
+                id: "primary".to_string(),
+                path: valid,
+                draft_path: None,
+            },
+            WorkerModelSpec {
+                id: "secondary-missing".to_string(),
+                path: missing,
+                draft_path: None,
+            },
+        ])
+        .expect("missing secondary model is skipped");
+        assert_eq!(reg.first().map(|m| m.id.as_str()), Some("primary"));
+        assert_eq!(reg.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

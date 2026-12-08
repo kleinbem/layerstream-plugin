@@ -6,7 +6,7 @@ mod worker;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use layerstream_core::{hf, probe_dir_storage_mib_per_s};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -122,26 +122,11 @@ enum Command {
     Worker,
 }
 
-fn validate_cli(cli: &Cli) -> Result<()> {
-    let args = &cli.plugin_args;
-    if cli.command.is_some()
-        && (!args.models.is_empty()
-            || args.models_dir.is_some()
-            || args.draft_model.is_some()
-            || args.cache_dir.is_some()
-            || args.ctx_size != 4096
-            || args.vram_budget_mb != "auto"
-            || args.kv_cache_type != "q8_0"
-            || args.in_process
-            || args.no_gpu
-            || args.allow_slow
-            || args.low_vram
-            || args.profile != "auto"
-            || args.expert_cache_mb.is_some()
-            || args.batch_size.is_some()
-            || args.idle_timeout_secs.is_some()
-            || args.threads.is_some()
-            || args.max_draft_tokens != 8)
+fn validate_cli(matches: &clap::ArgMatches) -> Result<()> {
+    if matches.subcommand().is_some()
+        && Cli::command().get_arguments().any(|arg| {
+            matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
+        })
     {
         anyhow::bail!(
             "engine flags (such as --model, --in-process, --idle-timeout-secs) must be placed after the subcommand (for example: 'layerstream-plugin serve --model ...')"
@@ -358,8 +343,9 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    validate_cli(&cli)?;
+    let matches = Cli::command().get_matches();
+    validate_cli(&matches)?;
+    let cli = Cli::from_arg_matches(&matches)?;
 
     if let Some(Command::Pull { spec, cache_dir }) = cli.command {
         let _ = run_pull_command(&spec, cache_dir)?;
@@ -564,18 +550,35 @@ mod tests {
 
     #[test]
     fn validate_cli_rejects_misplaced_engine_flags_and_accepts_subcommands() {
-        let ok = Cli::try_parse_from(["layerstream-plugin", "check", "--no-gpu"])
-            .expect("parse valid check");
-        validate_cli(&ok).expect("valid subcommand passes");
+        let parse_and_validate = |args: &[&str]| -> Result<Cli> {
+            let matches = Cli::command().try_get_matches_from(args)?;
+            validate_cli(&matches)?;
+            Ok(Cli::from_arg_matches(&matches)?)
+        };
 
-        let misplaced = Cli::try_parse_from(["layerstream-plugin", "--no-gpu", "check"])
-            .expect("parse misplaced flag");
-        assert!(validate_cli(&misplaced).is_err());
+        parse_and_validate(&["layerstream-plugin", "check", "--no-gpu"])
+            .expect("valid subcommand passes");
+        assert!(parse_and_validate(&["layerstream-plugin", "--no-gpu", "check"]).is_err());
+        assert!(
+            parse_and_validate(&["layerstream-plugin", "--model", "foo.gguf", "serve"]).is_err()
+        );
 
-        let misplaced_model =
-            Cli::try_parse_from(["layerstream-plugin", "--model", "foo.gguf", "serve"])
-                .expect("parse misplaced model");
-        assert!(validate_cli(&misplaced_model).is_err());
+        if std::env::var_os("LS_TEST_PULL_ENV_CHILD").is_some() {
+            parse_and_validate(&["layerstream-plugin", "pull", "org/model:Q4_K_M"])
+                .expect("LAYERSTREAM_CACHE_DIR must not block subcommands");
+            return;
+        }
+
+        // Environment-derived EngineArgs (e.g. LAYERSTREAM_CACHE_DIR) must not block subcommands.
+        // Run in a child process so parallel tests never observe concurrent env mutation.
+        let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--exact")
+            .arg("tests::validate_cli_rejects_misplaced_engine_flags_and_accepts_subcommands")
+            .env("LAYERSTREAM_CACHE_DIR", "/tmp/ls-env-cache")
+            .env("LS_TEST_PULL_ENV_CHILD", "1")
+            .status()
+            .expect("spawn child test for env var check");
+        assert!(status.success(), "child env-var check failed: {status}");
 
         validate_api_key(None).expect("none key ok");
         validate_api_key(Some("secret-token")).expect("non-empty key ok");
