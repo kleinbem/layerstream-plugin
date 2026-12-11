@@ -11,9 +11,9 @@
 
   outputs =
     {
-      self,
       nixpkgs,
       llama-cpp-src,
+      ...
     }:
     let
       inherit (nixpkgs) lib;

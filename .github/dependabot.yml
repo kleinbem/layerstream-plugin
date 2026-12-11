@@ -4,6 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns:
@@ -16,6 +18,8 @@ updates:
       - "/bindings/node"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       rust-deps:
         patterns:
@@ -27,6 +31,8 @@ updates:
       - "/bindings/python-cuda13"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       python-deps:
         patterns:
@@ -36,6 +42,8 @@ updates:
     directory: "/bindings/node"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       node-deps:
         patterns:
