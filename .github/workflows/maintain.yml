@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: true # git push below uses the checkout's token
 
-      - uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3.24.3
+      - uses: DeterminateSystems/determinate-nix-action@dc616ff0f765e3d16f5719801515cdfbddd37cd2 # v3.24.4
 
       - name: Update nixpkgs in flake.lock and open PR if changed
         env:
@@ -62,7 +62,7 @@ jobs:
         with:
           persist-credentials: true # git push below uses the checkout's token
 
-      - uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3.24.3
+      - uses: DeterminateSystems/determinate-nix-action@dc616ff0f765e3d16f5719801515cdfbddd37cd2 # v3.24.4
 
       - name: Check latest ggml-org/llama.cpp master and open bump PR if ahead
         env:
