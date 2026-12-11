@@ -42,6 +42,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify tag matches workspace, plugin, Python, and Node versions
         if: startsWith(github.ref, 'refs/tags/v')
@@ -67,6 +69,7 @@ jobs:
       - name: Checkout pinned llama.cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ggml-org/llama.cpp
           ref: 309dc3403ad7ce504ef0dec3d3cae079d08e0616
           path: third_party/llama.cpp
@@ -201,10 +204,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout pinned llama.cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ggml-org/llama.cpp
           ref: 309dc3403ad7ce504ef0dec3d3cae079d08e0616
           path: third_party/llama.cpp
@@ -315,10 +321,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout pinned llama.cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ggml-org/llama.cpp
           ref: 309dc3403ad7ce504ef0dec3d3cae079d08e0616
           path: third_party/llama.cpp
@@ -394,10 +403,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout pinned llama.cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ggml-org/llama.cpp
           ref: 309dc3403ad7ce504ef0dec3d3cae079d08e0616
           path: third_party/llama.cpp
@@ -418,6 +430,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
+          package-manager-cache: false
           node-version: "26"
 
       - name: Build native Node addon, run smoke tests, and record SHA-256
@@ -569,6 +582,8 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: vars.NPM_PUBLISH == 'true'
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: vars.NPM_PUBLISH == 'true'
@@ -580,6 +595,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: vars.NPM_PUBLISH == 'true'
         with:
+          package-manager-cache: false
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
 
