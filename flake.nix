@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     llama-cpp-src = {
-      url = "github:ggml-org/llama.cpp/309dc3403ad7ce504ef0dec3d3cae079d08e0616";
+      url = "github:ggml-org/llama.cpp/80d05b1e6341d6b2c40833417e9b9ce9ea82d3b7";
       flake = false;
     };
   };
