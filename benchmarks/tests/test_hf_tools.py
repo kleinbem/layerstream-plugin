@@ -10,13 +10,18 @@ Live Hugging Face Hub tests (using HF PRO's higher API rate limits and free
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import threading
+import urllib.error
 import urllib.request
+from email.message import Message
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -85,6 +90,8 @@ def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path
 
     records: list[dict[str, Any]] = json.loads(json_path.read_text(encoding="utf-8"))
     assert len(records) >= 180
+    assert len(records[0]) == 88
+    assert {"ngl", "extra_args", "max_memory"} <= set(records[0].keys())
     # Regression guard: round12 multi_turn records must never fabricate "0.1.0".
     r12 = [r for r in records if r.get("round") == "round12_v063"]
     assert r12, "expected round12_v063 records"
@@ -98,6 +105,10 @@ def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path
         assert row["hardware_id"] == "colab-g4-rtx-pro-6000-96gb-cuda"
         assert row["workload"] == "long_prompt_3k"
         assert row["n_batch"] in (256, 512, 1024, 2048, 4096)
+    no_stream = [r for r in g4 if r.get("mode") == "g4_sweep2_235b-auto-b512-no-active-streaming"]
+    assert len(no_stream) == 1
+    assert no_stream[0]["warmup"] is False
+    assert "warmup=false" in (no_stream[0].get("notes") or "")
 
 
 def test_export_hf_dataset_strict_clean_host_rejects_dirty_swap(tmp_path: Path) -> None:
@@ -196,13 +207,43 @@ def test_hf_estimator_gguf_header_parser_and_hf_headers(monkeypatch: pytest.Monk
     assert "Authorization" not in est._hf_headers()
     monkeypatch.setenv("HF_TOKEN", "hf_test_token_123")
     assert est._hf_headers()["Authorization"] == "Bearer hf_test_token_123"
+    assert "Authorization" not in est._hf_headers(include_token=False)
+
+    # Unredirected Authorization header prevents leaking HF_TOKEN across redirects (#775).
+    authed_req = est._build_hf_request(
+        "https://huggingface.co/api/models/org/repo", include_token=True
+    )
+    assert "Authorization" not in authed_req.headers
+    assert authed_req.unredirected_hdrs.get("Authorization") == "Bearer hf_test_token_123"
+
+    # Large string arrays (>4096 short tokens) that fit inside 256 KiB are traversed (#777).
+    many_tokens = struct.pack("<IQ", 8, 4100) + b"".join(_gguf_str("a") for _ in range(4100))
+    raw_large_arr = _build_synthetic_gguf(
+        [
+            ("general.architecture", 8, _gguf_str("qwen3moe")),
+            ("tokenizer.ggml.tokens", 9, many_tokens),
+            ("qwen3moe.expert_count", 4, _gguf_u32(128)),
+            ("qwen3moe.expert_used_count", 4, _gguf_u32(8)),
+        ]
+    )
+    meta_arr = est._parse_gguf_header(raw_large_arr)
+    assert meta_arr["architecture"] == "qwen3moe"
+    assert meta_arr["expert_count"] == 128
+    assert meta_arr["expert_used_count"] == 8
 
 
-def test_hf_estimator_recommender_and_mocked_fit() -> None:
+def test_hf_estimator_recommender_and_mocked_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
 
     rec = est.recommend_edge_model(8.0, "coding")
-    assert "Recommended" in rec or "layerstream" in rec.lower()
+    assert "layerstream serve hf://" in rec
+    assert "serve --model" not in rec
+    assert "+267.0 MiB" in rec
+    assert "0.6.2" in rec
+
+    rec_reason = est.recommend_edge_model(8.0, "reasoning")
+    assert "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf" in rec_reason
+    assert "serve --model" not in rec_reason
 
     # Mocked HF tree + header probe for estimate_hf_gguf_fit
     fake_tree = json.dumps(
@@ -226,11 +267,14 @@ def test_hf_estimator_recommender_and_mocked_fit() -> None:
     ).encode("utf-8")
 
     class _FakeResp:
-        def __init__(self, payload: bytes) -> None:
+        def __init__(self, payload: bytes, headers: dict[str, str] | None = None) -> None:
             self._payload = payload
+            self.headers = headers or {}
+            self.last_read_size: int | None = None
 
-        def read(self) -> bytes:
-            return self._payload
+        def read(self, size: int = -1) -> bytes:
+            self.last_read_size = size
+            return self._payload if size < 0 else self._payload[:size]
 
         def __enter__(self) -> _FakeResp:
             return self
@@ -238,8 +282,16 @@ def test_hf_estimator_recommender_and_mocked_fit() -> None:
         def __exit__(self, *_args: object) -> None:
             return None
 
+    seen_requests: list[urllib.request.Request] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 10) -> _FakeResp:
+        assert timeout > 0
+        seen_requests.append(req)
+        return _FakeResp(fake_tree)
+
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_private_token")
     with (
-        patch.object(urllib.request, "urlopen", return_value=_FakeResp(fake_tree)),
+        patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen),
         patch.object(
             est,
             "_probe_remote_gguf_header",
@@ -249,19 +301,265 @@ def test_hf_estimator_recommender_and_mocked_fit() -> None:
         md = est.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
     assert "Q4_K_M" in md
     assert "qwen3" in md
+    assert "layerstream serve hf://" in md
+    assert "serve --model" not in md
     assert "`GGUF`" not in md
     assert "imatrix" not in md.lower()
     assert "mmproj" not in md.lower()
+    # Caller-selected repositories never receive HF_TOKEN (#736).
+    assert seen_requests
+    assert "Authorization" not in seen_requests[0].headers
+    assert "Authorization" not in seen_requests[0].unredirected_hdrs
+
+    # Private repository returning 401/403 is refused cleanly (#736).
+    def _deny_private(req: urllib.request.Request, timeout: int = 10) -> _FakeResp:
+        assert timeout > 0
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", Message(), None)
+
+    with patch.object(urllib.request, "urlopen", side_effect=_deny_private):
+        refused = est.estimate_hf_gguf_fit("private-org/secret-gguf", 8.0, 1500.0)
+    assert "private or gated" in refused
+
+    # Multi-page tree pagination aggregates split GGUF shards across pages (#778).
+    page1 = _FakeResp(
+        json.dumps(
+            [
+                {
+                    "type": "file",
+                    "path": "Model-Q4_K_M-00001-of-00002.gguf",
+                    "lfs": {"size": 4 * 1024**3},
+                }
+            ]
+        ).encode("utf-8"),
+        headers={
+            "Link": '<https://huggingface.co/api/models/org/paged/tree/main?recursive=true&cursor=p2>; rel="next"'
+        },
+    )
+    page2 = _FakeResp(
+        json.dumps(
+            [
+                {
+                    "type": "file",
+                    "path": "Model-Q4_K_M-00002-of-00002.gguf",
+                    "lfs": {"size": 4 * 1024**3},
+                }
+            ]
+        ).encode("utf-8"),
+    )
+    pages = iter([page1, page2])
+    with (
+        patch.object(urllib.request, "urlopen", side_effect=lambda *_a, **_kw: next(pages)),
+        patch.object(est, "_probe_remote_gguf_header", return_value={"architecture": "llama"}),
+    ):
+        paged_md = est.estimate_hf_gguf_fit("org/paged", 8.0, 2800.0)
+    assert "8.00" in paged_md
+    assert "Full GPU Resident" not in paged_md
+
+    # Header Range probe enforces the 256 KiB read cap even if origin ignores Range (#776).
+    oversized = _build_synthetic_gguf([("general.architecture", 8, _gguf_str("llama"))]) + (
+        b"\x00" * 600_000
+    )
+    probe_resp = _FakeResp(oversized)
+    with patch.object(urllib.request, "urlopen", return_value=probe_resp):
+        probed = est._probe_remote_gguf_header("org/model", "model.gguf")
+    assert probe_resp.last_read_size == 262_144
+    assert probed["architecture"] == "llama"
 
 
-def test_mcp_server_benchmark_queries() -> None:
-    pytest.importorskip("gradio")
+def test_bench_colibri_tree_rss_and_group_termination(tmp_path: Path) -> None:
+    col = _load_module("layerstream_bench_colibri_test", BENCHMARKS_DIR / "bench_colibri.py")
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "100/task/100").mkdir(parents=True)
+    (fake_proc / "200/task/200").mkdir(parents=True)
+    (fake_proc / "100/task/100/children").write_text("200\n", encoding="utf-8")
+    (fake_proc / "200/task/200/children").write_text("", encoding="utf-8")
+    (fake_proc / "100/status").write_text(
+        "VmHWM:\t    8192 kB\nVmRSS:\t    8192 kB\n", encoding="utf-8"
+    )
+    (fake_proc / "200/status").write_text(
+        "VmHWM:\t 2707456 kB\nVmRSS:\t 2621440 kB\n", encoding="utf-8"
+    )
+    assert col.tree_peak_rss_mib(100, proc_root=fake_proc) == pytest.approx(2644.0, abs=0.5)
+
+    # Verify process-group kill terminates a child holding inherited stdout open (#849).
+    launcher_code = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", launcher_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        proc.communicate(timeout=0.3)
+    col.terminate_process_group(proc)
+    out_s, _err_s = proc.communicate(timeout=3)
+    assert out_s == ""
+
+
+def test_hf_compare_dry_manifest_isolation_baseline_label_and_sse_errors(tmp_path: Path) -> None:
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+    work = tmp_path / "hf-work"
+    env1 = {
+        **os.environ,
+        "DRY": "1",
+        "W": str(work),
+        "RUNNERS": "mesh-off ollama",
+        "WORKLOADS": "alternating",
+        "REPS": "1",
+    }
+    res1 = subprocess.run(  # noqa: S603 — resolved bash binary running repo benchmark in DRY=1 mode
+        [bash_bin, str(BENCHMARKS_DIR / "hf-compare.sh")],
+        env=env1,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "ollama (0.6B baseline)" in res1.stdout
+    summary1 = json.loads((work / "out/summary.json").read_text(encoding="utf-8"))
+    assert [r["runner"] for r in summary1] == ["mesh-off", "ollama (0.6B baseline)"]
+    assert "0.6B baseline" in summary1[1]["slot2_model"]
+
+    # Second run in the same work dir with RUNNERS=mesh-on excludes earlier mesh-off/ollama (#782).
+    env2 = {**env1, "RUNNERS": "mesh-on"}
+    subprocess.run(  # noqa: S603 — resolved bash binary running repo benchmark in DRY=1 mode
+        [bash_bin, str(BENCHMARKS_DIR / "hf-compare.sh")],
+        env=env2,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    summary2 = json.loads((work / "out/summary.json").read_text(encoding="utf-8"))
+    assert [r["runner"] for r in summary2] == ["mesh-on"]
+
+    # Generated chat_sse.py rejects HTTP-200 streams carrying an in-band SSE error (#784).
+    class _SseErrHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
+                b'data: {"error":{"message":"gpu_oom"}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _SseErrHandler)
+    thr = threading.Thread(target=srv.handle_request, daemon=True)
+    thr.start()
+    try:
+        port = srv.server_address[1]
+        sse_proc = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(work / "bin/chat_sse.py"),
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                "plugin-1",
+                "qwen2.5-32b",
+                "16",
+                "hello",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    finally:
+        srv.server_close()
+    thr.join(timeout=2)
+    sse_rec = json.loads(sse_proc.stdout)
+    assert sse_rec["http"] == 200
+    assert sse_rec["ok"] is False
+    assert sse_rec["tok_s"] is None
+    assert sse_rec["error"] == "gpu_oom"
+
+
+def _ensure_gradio_or_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        import gradio  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+
+    class _Comp:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def __enter__(self) -> _Comp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def change(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def click(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def load(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    stub = ModuleType("gradio")
+    for attr in (
+        "Blocks",
+        "Button",
+        "Checkbox",
+        "DataFrame",
+        "Dropdown",
+        "Examples",
+        "Markdown",
+        "Plot",
+        "Radio",
+        "Row",
+        "Slider",
+        "Tab",
+        "Tabs",
+        "Textbox",
+    ):
+        setattr(stub, attr, _Comp)
+    themes = ModuleType("gradio.themes")
+    themes.__dict__["Soft"] = _Comp
+    stub.__dict__["themes"] = themes
+    monkeypatch.setitem(sys.modules, "gradio", stub)
+
+
+def test_mcp_server_benchmark_queries(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("pandas")
     pytest.importorskip("plotly")
+    _ensure_gradio_or_stub(monkeypatch)
     mcp = _load_module("layerstream_mcp_server_test", BENCHMARKS_DIR / "mcp_server.py")
 
     queried = mcp.query_benchmarks("14B", "layerstream-plugin", "code_edit", "round12_v063", 10)
     assert "14B" in queried
+    assert "| Mode | Status |" in queried
+    assert "r12_14b_b5400_draft05b" in queried
+    assert "r12_14b_auto_draft05b" in queried
+
+    # Multi-turn TTFT measurements and speedup are rendered (#734).
+    mt_q = mcp.query_benchmarks(
+        "14B", "layerstream-plugin", "multi_turn_prefix_reuse", "round12_v063", 10
+    )
+    assert "14.31 → 2.65 (5.41x)" in mt_q
+    mt_figs = mcp._build_pareto_charts(
+        "14B", "layerstream-plugin", "multi_turn_prefix_reuse", "all"
+    )
+    assert "Multi-Turn" in (mt_figs[0].layout.title.text or "")
+
+    # Failed competitor runs display error status in tables and are excluded from charts (#735).
+    failed_q = mcp.query_benchmarks("14B", "llama.cpp", "all", "all", 20)
+    assert "error_rc_1" in failed_q
+    llama_figs = mcp._build_pareto_charts("14B", "llama.cpp", "all", "all")
+    assert len(llama_figs[0].data) == 0
 
     prog = mcp.compare_round_progression("Qwen2.5-14B", "code_edit")
     assert "round12_v063" in prog

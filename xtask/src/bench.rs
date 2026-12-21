@@ -595,6 +595,16 @@ pub fn cmd_check_regressions(args: &[String]) -> Result<(), String> {
     run_check_regressions(&baseline, &candidate, logs_dir.as_deref(), &cfg)
 }
 
+fn apply_round_overrides(cases: &mut [(String, PathBuf, Vec<String>)], allow_dirty_swap: bool) {
+    if allow_dirty_swap {
+        for (_, _, extra) in cases {
+            if !extra.iter().any(|a| a == "--allow-dirty-swap") {
+                extra.push("--allow-dirty-swap".to_string());
+            }
+        }
+    }
+}
+
 fn run_case(
     bench_bin: &Path,
     out_dir: &Path,
@@ -915,6 +925,8 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    apply_round_overrides(&mut cases, allow_dirty_swap);
+
     for (name, model, extra) in &cases {
         if !model.is_file() {
             println!("SKIP {name}: missing model {}", model.display());
@@ -1027,5 +1039,36 @@ mod tests {
         );
         assert!(has_nvme_timeout("kernel: nvme0: I/O tag 12 timeout"));
         assert!(!has_nvme_timeout("normal log line"));
+    }
+
+    #[test]
+    fn apply_round_overrides_forwards_allow_dirty_swap() {
+        let mut cases = vec![(
+            "r12_olmoe".to_string(),
+            PathBuf::from("OLMoE.gguf"),
+            vec!["--mode".to_string(), "r12_olmoe".to_string()],
+        )];
+        apply_round_overrides(&mut cases, false);
+        assert!(!cases[0].2.iter().any(|a| a == "--allow-dirty-swap"));
+
+        apply_round_overrides(&mut cases, true);
+        assert_eq!(
+            cases[0]
+                .2
+                .iter()
+                .filter(|a| *a == "--allow-dirty-swap")
+                .count(),
+            1
+        );
+        // Idempotent when called again.
+        apply_round_overrides(&mut cases, true);
+        assert_eq!(
+            cases[0]
+                .2
+                .iter()
+                .filter(|a| *a == "--allow-dirty-swap")
+                .count(),
+            1
+        );
     }
 }

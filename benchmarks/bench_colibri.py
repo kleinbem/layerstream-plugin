@@ -17,8 +17,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -73,9 +76,75 @@ def read_proc_kb(path: str, prefix: str) -> int:
         for line in Path(path).read_text(encoding="utf-8").splitlines():
             if line.startswith(prefix):
                 return int(line.split()[1])
-    except OSError:
+    except OSError, ValueError:
         pass
     return 0
+
+
+def _collect_tree_pids(root_pid: int, proc_root: Path = Path("/proc")) -> set[int]:
+    """Return root_pid plus all live descendants and same-process-group members."""
+    pids: set[int] = {root_pid}
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop()
+        for children_file in proc_root.glob(f"{cur}/task/*/children"):
+            try:
+                raw = children_file.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for tok in raw.split():
+                if tok.isdigit():
+                    cid = int(tok)
+                    if cid not in pids:
+                        pids.add(cid)
+                        queue.append(cid)
+
+    for stat_file in proc_root.glob("[0-9]*/stat"):
+        try:
+            raw = stat_file.read_text(encoding="utf-8")
+            rparen = raw.rfind(")")
+            if rparen == -1:
+                continue
+            fields = raw[rparen + 2 :].split()
+            if len(fields) >= 3:
+                pid = int(stat_file.parent.name)
+                ppid = int(fields[1])
+                pgrp = int(fields[2])
+                if pgrp == root_pid or ppid in pids:
+                    pids.add(pid)
+        except OSError, ValueError:
+            continue
+    return pids
+
+
+def tree_peak_rss_mib(root_pid: int, proc_root: Path = Path("/proc")) -> float:
+    """Measure peak memory across launcher and spawned engine descendants (in MiB).
+
+    When `c/coli` spawns a separate engine subprocess (e.g. `olmoe` or `qwen36`),
+    reading only `root_pid` misses the model's memory. Among descendants (or
+    `root_pid` when invoked directly on an engine binary), tracks both summed live
+    `VmRSS` across the tree and individual `VmHWM` high-water marks.
+    """
+    pids = _collect_tree_pids(root_pid, proc_root)
+    descendants = pids - {root_pid}
+    target_pids = descendants or pids
+    total_rss_kb = 0
+    max_hwm_kb = 0
+    for pid in target_pids:
+        status_path = str(proc_root / str(pid) / "status")
+        rss_kb = read_proc_kb(status_path, "VmRSS:")
+        hwm_kb = read_proc_kb(status_path, "VmHWM:")
+        total_rss_kb += rss_kb
+        max_hwm_kb = max(max_hwm_kb, hwm_kb)
+    return max(total_rss_kb, max_hwm_kb) / 1024.0
+
+
+def terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Kill the entire launcher + engine process group so inherited pipes close."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
 
 
 def mem_snapshot() -> dict[str, float]:
@@ -167,6 +236,7 @@ def main() -> int:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
 
             def _poll_rss(
@@ -175,17 +245,26 @@ def main() -> int:
             ) -> None:
                 nonlocal peak_rss_mib
                 while not stop_evt.is_set() and proc.poll() is None:
-                    rss = read_proc_kb(f"/proc/{proc.pid}/status", "VmHWM:") / 1024.0
+                    rss = tree_peak_rss_mib(proc.pid)
                     peak_rss_mib = max(peak_rss_mib, rss)
-                    time.sleep(0.2)
+                    time.sleep(0.1)
 
             rss_t = threading.Thread(target=_poll_rss, daemon=True)
             rss_t.start()
             try:
                 out_s, err_s = proc.communicate(timeout=args.timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                out_s, err_s = proc.communicate()
+                terminate_process_group(proc)
+                try:
+                    out_s, err_s = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+                    out_s, err_s = "", ""
                 status = f"timeout_{args.timeout}s"
             finally:
                 rss_t.join(timeout=1)
