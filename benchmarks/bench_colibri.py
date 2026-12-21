@@ -118,12 +118,11 @@ def _collect_tree_pids(root_pid: int, proc_root: Path = Path("/proc")) -> set[in
 
 
 def tree_peak_rss_mib(root_pid: int, proc_root: Path = Path("/proc")) -> float:
-    """Measure peak memory across launcher and spawned engine descendants (in MiB).
+    """Measure peak memory of spawned engine descendants (in MiB).
 
     When `c/coli` spawns a separate engine subprocess (e.g. `olmoe` or `qwen36`),
-    reading only `root_pid` misses the model's memory. Among descendants (or
-    `root_pid` when invoked directly on an engine binary), tracks both summed live
-    `VmRSS` across the tree and individual `VmHWM` high-water marks.
+    measures the engine descendants (excluding the Python launcher's own RSS);
+    when invoked directly on an engine binary with no children, measures `root_pid`.
     """
     pids = _collect_tree_pids(root_pid, proc_root)
     descendants = pids - {root_pid}
@@ -266,6 +265,15 @@ def main() -> int:
                         proc.wait(timeout=1)
                     out_s, err_s = "", ""
                 status = f"timeout_{args.timeout}s"
+            except BaseException:
+                terminate_process_group(proc)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
+                raise
             finally:
                 rss_t.join(timeout=1)
             stdout_txt = out_s or ""

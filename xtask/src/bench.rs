@@ -22,6 +22,7 @@ pub(crate) struct BenchRecord {
     pub ttft_speedup_x: Option<f64>,
     pub peak_rss_mib: Option<f64>,
     pub swap_delta_mib: Option<f64>,
+    pub dirty_swap_override: Option<bool>,
     pub joules_per_tok: Option<f64>,
     pub using_gpu: Option<bool>,
     pub backend_name: Option<String>,
@@ -220,6 +221,7 @@ fn parse_bench_object(obj: &str) -> BenchRecord {
         ttft_speedup_x: json_f64_field(obj, "ttft_speedup_x"),
         peak_rss_mib: json_f64_field(obj, "peak_rss_mib"),
         swap_delta_mib: json_f64_field(obj, "swap_delta_mib"),
+        dirty_swap_override: json_bool_field(obj, "dirty_swap_override"),
         joules_per_tok: json_f64_field(obj, "joules_per_tok"),
         using_gpu: json_bool_field(obj, "using_gpu"),
         backend_name: json_str_field(obj, "backend_name"),
@@ -375,12 +377,20 @@ fn check_pair(
     let mut warns = Vec::new();
     let mut fails = Vec::new();
 
-    let c_swap = cand.swap_delta_mib.unwrap_or(0.0);
-    if c_swap > cfg.max_swap_mib {
-        fails.push(format!(
-            "FAIL [{model} {workload}] swap delta +{c_swap:.1} MiB exceeds {:.1} MiB",
-            cfg.max_swap_mib
-        ));
+    match cand.swap_delta_mib {
+        Some(c_swap) if c_swap > cfg.max_swap_mib => {
+            fails.push(format!(
+                "FAIL [{model} {workload}] swap delta +{c_swap:.1} MiB exceeds {:.1} MiB",
+                cfg.max_swap_mib
+            ));
+        }
+        None if cand.dirty_swap_override == Some(true) => {
+            warns.push(format!(
+                "WARN [{model} {workload}] swap delta unavailable (waived via --allow-dirty-swap); threshold {:.1} MiB could not be verified",
+                cfg.max_swap_mib
+            ));
+        }
+        _ => {}
     }
 
     if cand.using_gpu == Some(true)
@@ -1017,6 +1027,20 @@ mod tests {
             check_pair(&key, Some(&recs[0]), &bad, &RegressionThresholds::default());
         assert_eq!(fails.len(), 1);
         assert!(fails[0].contains("swap delta"));
+
+        // Waived runs with unavailable swap delta emit an explicit warning instead of silently passing as 0.0.
+        let mut waived = recs[0].clone();
+        waived.swap_delta_mib = None;
+        waived.dirty_swap_override = Some(true);
+        let (_w_row, w_warns, w_fails) = check_pair(
+            &key,
+            Some(&recs[0]),
+            &waived,
+            &RegressionThresholds::default(),
+        );
+        assert!(w_fails.is_empty());
+        assert_eq!(w_warns.len(), 1);
+        assert!(w_warns[0].contains("swap delta unavailable"));
 
         // Common swap and CPU-fallback checks also apply to multi-turn records.
         let mt_key = (

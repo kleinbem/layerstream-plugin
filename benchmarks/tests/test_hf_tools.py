@@ -424,7 +424,15 @@ def test_hf_compare_dry_manifest_isolation_baseline_label_and_sse_errors(tmp_pat
     assert "ollama (0.6B baseline)" in res1.stdout
     summary1 = json.loads((work / "out/summary.json").read_text(encoding="utf-8"))
     assert [r["runner"] for r in summary1] == ["mesh-off", "ollama (0.6B baseline)"]
-    assert "0.6B baseline" in summary1[1]["slot2_model"]
+    assert summary1[1]["slot2_model"] == "bench-0.6b (0.6B baseline)"
+    ollama_raw = [
+        json.loads(line)
+        for line in (work / "out/ollama/alternating/results.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert [r["model"] for r in ollama_raw if r["label"].startswith("plugin-")] == ["bench-0.6b"]
 
     # Second run in the same work dir with RUNNERS=mesh-on excludes earlier mesh-off/ollama (#782).
     env2 = {**env1, "RUNNERS": "mesh-on"}

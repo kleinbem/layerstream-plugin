@@ -404,10 +404,18 @@ fn main() -> Result<()> {
                      pass --allow-dirty-swap to run without swap telemetry."
                 );
             }
-            eprintln!(
-                "WARNING: SwapTotal/SwapFree unavailable; swap fields will be recorded as null"
-            );
-            None
+            if allow_dirty_swap {
+                eprintln!(
+                    "WARNING: SwapTotal/SwapFree unavailable; continuing due to --allow-dirty-swap \
+                     (results tagged dirty_swap_override=true, swap fields null)"
+                );
+                Some(true)
+            } else {
+                eprintln!(
+                    "WARNING: SwapTotal/SwapFree unavailable; swap fields will be recorded as null"
+                );
+                None
+            }
         }
     };
 

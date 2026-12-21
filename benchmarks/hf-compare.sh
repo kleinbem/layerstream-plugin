@@ -28,7 +28,7 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
 fi
 
 mkdir -p "$W/models" "$W/out" "$W/bin"
-RUN_MANIFEST="$W/out/current_runs.txt"
+RUN_MANIFEST="$W/out/current_runs.$$.txt"
 : > "$RUN_MANIFEST"
 cd "$W"
 
@@ -225,7 +225,7 @@ for path in paths:
     })
     slot2_model = ", ".join(slot2_models) if slot2_models else "-"
     runner_label = "ollama (0.6B baseline)" if runner == "ollama" else runner
-    if runner == "ollama" and slot2_model != "-" and "0.6B" not in slot2_model:
+    if runner == "ollama" and slot2_model != "-" and "baseline" not in slot2_model.lower():
         slot2_model = f"{slot2_model} (0.6B baseline)"
 
     ttfts = [r["ttft_s"] for r in recs if is_ok(r) and r.get("ttft_s") is not None]
@@ -401,7 +401,7 @@ if [ "$DRY" = "1" ]; then
   for r in $RUNNERS; do
     for wl in $WORKLOADS; do
       if [ "$r" = "ollama" ]; then
-        run_workload "$r" "$wl" "http://127.0.0.1:11434" "bench-14b" "bench-0.6b (0.6B baseline)" "bench-0.6b"
+        run_workload "$r" "$wl" "http://127.0.0.1:11434" "bench-14b" "bench-0.6b" "bench-0.6b"
       else
         run_workload "$r" "$wl" "http://127.0.0.1:19337" "native-qwen3-14b" "qwen2.5-32b" "native-qwen3-0.6b"
       fi
@@ -427,16 +427,21 @@ log "models (background download)"
   cd "$W/models"
   dl_pids=()
   curl -fsSL -o native.gguf https://huggingface.co/unsloth/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf &
-  dl_pids+=($!)
+  dl_pids+=("$!")
   curl -fsSL -o big.gguf https://huggingface.co/bartowski/Qwen2.5-32B-Instruct-GGUF/resolve/main/Qwen2.5-32B-Instruct-Q4_K_M.gguf &
-  dl_pids+=($!)
+  dl_pids+=("$!")
   curl -fsSL -o draft.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf &
-  dl_pids+=($!)
+  dl_pids+=("$!")
   curl -fsSL -o small.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf &
-  dl_pids+=($!)
+  dl_pids+=("$!")
+  dl_failed=0
   for pid in "${dl_pids[@]}"; do
-    wait "$pid"
+    if ! wait "$pid"; then
+      dl_failed=1
+      kill "${dl_pids[@]}" 2>/dev/null || true
+    fi
   done
+  [ "$dl_failed" -eq 0 ]
 ) > "$W/out/models.log" 2>&1 &
 MODELS_PID=$!
 
@@ -568,7 +573,7 @@ run_ollama_runner() {
     # Ollama cannot host layerstream directly; compare native-14b <-> 0.6B swap baseline.
     for wl in $WORKLOADS; do
       log "ollama (0.6B baseline) / $wl"
-      run_workload "ollama" "$wl" "http://127.0.0.1:$api" "bench-14b" "bench-0.6b (0.6B baseline)" "bench-0.6b"
+      run_workload "ollama" "$wl" "http://127.0.0.1:$api" "bench-14b" "bench-0.6b" "bench-0.6b"
     done
   )
 }
