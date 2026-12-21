@@ -705,6 +705,21 @@ fn extract_header_sha256(headers: &ureq::http::HeaderMap, key: &str) -> Option<S
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "ring keeps the stripped CLI binary under the 14 MB release budget vs aws-lc-sys"
+)]
+pub(crate) fn ring_tls_config() -> ureq::tls::TlsConfig {
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    let provider = PROVIDER
+        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .clone();
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(provider)
+        .build()
+}
+
 pub(crate) fn url_origin(url: &str) -> Option<String> {
     let parsed = url.parse::<ureq::http::Uri>().ok()?;
     let scheme = parsed.scheme_str()?;
@@ -988,6 +1003,7 @@ fn download_with_resume(
     // LFS SHA-256) before following redirects to CDNs such as Xet-bridge whose 200 `ETag`
     // is a 64-hex CAS identifier rather than the file's SHA-256.
     let agent = ureq::Agent::config_builder()
+        .tls_config(ring_tls_config())
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))

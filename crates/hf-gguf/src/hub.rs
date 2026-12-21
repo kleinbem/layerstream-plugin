@@ -334,6 +334,7 @@ pub fn list_hf_gguf_candidates(repo_id: &str, revision: &str) -> Result<Vec<HfGg
     let initial_origin = url_origin(&initial_url);
 
     let agent = ureq::Agent::config_builder()
+        .tls_config(crate::ring_tls_config())
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
@@ -988,6 +989,7 @@ pub fn fetch_hf_collection(slug_or_url: &str) -> Result<HfCollection> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_string());
     let agent = ureq::Agent::config_builder()
+        .tls_config(crate::ring_tls_config())
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()

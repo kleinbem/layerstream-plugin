@@ -332,6 +332,7 @@ fn fetch_remote_header_bytes(spec: &HfSpec, max_bytes: usize) -> Result<Vec<u8>>
     // Handle redirects manually so `Authorization: Bearer` is only sent to the initial Hub origin
     // and never leaked to redirected CDN hosts.
     let agent = ureq::Agent::config_builder()
+        .tls_config(crate::ring_tls_config())
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS)))
         .http_status_as_error(false)

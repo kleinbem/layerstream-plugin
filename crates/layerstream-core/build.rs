@@ -681,6 +681,7 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=MetalKit");
         }
     } else if target_os == "windows" {
+        println!("cargo:rustc-link-lib=advapi32");
         if use_vulkan {
             println!("cargo:rustc-link-lib=vulkan-1");
         }

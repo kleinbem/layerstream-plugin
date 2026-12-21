@@ -290,6 +290,7 @@ pub fn parse_zram_mm_stat_mem_used_bytes(mm_stat: &str) -> Option<u64> {
     parts.next()?.parse().ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn detect_zram_physical_used_bytes_in(sys_block_dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(sys_block_dir) else {
         return 0;

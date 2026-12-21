@@ -85,9 +85,7 @@ impl ExpertSliceCache {
             cache.set_capacity(new_budget as u64);
         }
         if used > new_budget {
-            let est_items = (new_budget / (256 * 1024)).max(16);
             self.cache = Some(QuickCache::with_weighter(
-                est_items,
                 new_budget as u64,
                 SliceByteWeighter,
             ));
@@ -121,11 +119,10 @@ impl ExpertSliceCache {
         if budget == 0 {
             return None;
         }
-        Some(self.cache.get_or_insert_with(|| {
-            // Estimate ~256 KiB per expert slice (min 16 slots for small unit-test budgets).
-            let est_items = (budget / (256 * 1024)).max(16);
-            QuickCache::with_weighter(est_items, budget as u64, SliceByteWeighter)
-        }))
+        Some(
+            self.cache
+                .get_or_insert_with(|| QuickCache::with_weighter(budget as u64, SliceByteWeighter)),
+        )
     }
 
     pub(crate) fn get_and_touch(&mut self, key: SliceKey) -> Option<&[u8]> {
