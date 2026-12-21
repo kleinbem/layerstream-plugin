@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Cross-app single-GPU handoff benchmark on HF Jobs (NVIDIA L4 24 GB):
-# compares mesh-llm (exclusive_gpu off/on), llama-swap, and Ollama on the same
-# GGUFs, prompts, and workload profiles (alternating, bursty, coexistence).
+# compares mesh-llm (exclusive_gpu off/on) and llama-swap on the same 14B/32B/0.6B
+# GGUFs, plus an Ollama native-14B <-> 0.6B swap baseline across identical prompts
+# and workload profiles (alternating, bursty, coexistence).
 #
 # Usage (HF Jobs, ~$0.60-$1.00 on l4x1):
-#   hf jobs run --flavor l4x1 --timeout 2h -e REF=kleinbem/plugin-vram-handoff \
+#   hf jobs run --flavor l4x1 --timeout 2h -e REF=main \
 #     nvidia/cuda:13.5.0-runtime-ubuntu26.04 \
 #     bash -c "$(cat benchmarks/hf-compare.sh)"
 #
@@ -12,7 +13,7 @@
 #   DRY=1 W=/tmp/hf-compare-dry bash benchmarks/hf-compare.sh
 set -euo pipefail
 
-REF="${REF:-kleinbem/plugin-vram-handoff}"
+REF="${REF:-main}"
 MESH_REPO="${MESH_REPO:-https://github.com/Mesh-LLM/mesh-llm}"
 LS_VER="${LS_VER:-0.6.3}"
 RUNNERS="${RUNNERS:-mesh-off mesh-on llama-swap ollama}"
@@ -27,6 +28,8 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
 fi
 
 mkdir -p "$W/models" "$W/out" "$W/bin"
+RUN_MANIFEST="$W/out/current_runs.$$.txt"
+: > "$RUN_MANIFEST"
 cd "$W"
 
 log() { printf '\n=== %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -75,6 +78,8 @@ tokens = 0
 usage_tokens = None
 http_code = 0
 err = None
+saw_done = False
+saw_finish = False
 
 try:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -84,11 +89,21 @@ try:
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
-            if not data or data == "[DONE]":
+            if not data:
+                continue
+            if data == "[DONE]":
+                saw_done = True
                 continue
             try:
                 obj = json.loads(data)
             except json.JSONDecodeError:
+                continue
+            if obj.get("error"):
+                eobj = obj["error"]
+                if isinstance(eobj, dict):
+                    err = str(eobj.get("code") or eobj.get("message") or eobj)[:120]
+                else:
+                    err = str(eobj)[:120]
                 continue
             if isinstance(obj.get("usage"), dict):
                 ct = obj["usage"].get("completion_tokens")
@@ -96,7 +111,10 @@ try:
                     usage_tokens = ct
             choices = obj.get("choices") or []
             if choices:
-                delta = choices[0].get("delta") or {}
+                c0 = choices[0] or {}
+                if c0.get("finish_reason"):
+                    saw_finish = True
+                delta = c0.get("delta") or {}
                 if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
                     if ttft is None:
                         ttft = time.monotonic() - t0
@@ -114,67 +132,108 @@ except Exception as e:
 
 total = time.monotonic() - t0
 final_tokens = usage_tokens if usage_tokens is not None else tokens
+completed = (
+    http_code == 200
+    and err is None
+    and (saw_done or saw_finish)
+    and final_tokens > 0
+)
+if http_code == 200 and err is None and not completed:
+    err = "incomplete_stream"
 decode_s = max(total - (ttft or 0.0), 0.001)
-tok_s = round(final_tokens / decode_s, 2) if (http_code == 200 and final_tokens > 0) else None
+tok_s = round(final_tokens / decode_s, 2) if completed else None
 
 print(json.dumps({
     "label": label,
+    "model": model,
     "http": http_code,
-    "ttft_s": round(ttft, 3) if ttft is not None else None,
+    "ok": completed,
+    "ttft_s": round(ttft, 3) if (completed and ttft is not None) else None,
     "total_s": round(total, 3),
-    "completion_tokens": final_tokens if http_code == 200 else None,
+    "completion_tokens": final_tokens if completed else None,
     "tok_s": tok_s,
-    "error": err,
+    "error": None if completed else err,
 }))
 PY
 chmod +x "$W/bin/chat_sse.py"
 
 # ---------------------------------------------------------------------------
-# Summary renderer (aggregates all runner/workload JSONL files into Markdown + JSON)
+# Summary renderer (aggregates current invocation's JSONL files into Markdown + JSON)
 # ---------------------------------------------------------------------------
 cat > "$W/bin/summarize.py" <<'PY'
 #!/usr/bin/env python3
-"""Aggregate runner/workload results into summary.json and a Markdown table."""
+"""Aggregate runner/workload results from the current manifest into summary.json and Markdown."""
 import glob
 import json
 import os
 import sys
 
 out_dir = sys.argv[1]
+manifest_path = sys.argv[2] if len(sys.argv) > 2 else None
 rows = []
 
-for path in sorted(glob.glob(os.path.join(out_dir, "*", "*", "results.jsonl"))):
+if manifest_path and os.path.exists(manifest_path):
+    seen = set()
+    paths = []
+    with open(manifest_path, encoding="utf-8") as mf:
+        for raw_path in mf:
+            p = raw_path.strip()
+            if p and p not in seen and os.path.exists(p):
+                seen.add(p)
+                paths.append(p)
+else:
+    paths = sorted(glob.glob(os.path.join(out_dir, "*", "*", "results.jsonl")))
+
+for path in paths:
     parts = path.split(os.sep)
     runner, workload = parts[-3], parts[-2]
-    recs = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    with open(path, encoding="utf-8") as rf:
+        recs = [json.loads(line) for line in rf if line.strip()]
     gpu_path = os.path.join(os.path.dirname(path), "gpu.txt")
     peak_vram = 0
     idle_vram = 0
     if os.path.exists(gpu_path):
         vals = []
-        for line in open(gpu_path, encoding="utf-8"):
-            f = line.strip().split()
-            if len(f) >= 2:
-                try:
-                    vals.append(int(f[1].split(",")[0]))
-                except ValueError:
-                    pass
+        with open(gpu_path, encoding="utf-8") as gf:
+            for line in gf:
+                f = line.strip().split()
+                if len(f) >= 2:
+                    try:
+                        vals.append(int(f[1].split(",")[0]))
+                    except ValueError:
+                        pass
         if vals:
             peak_vram = max(vals)
             idle_vram = vals[-1]
+
+    def is_ok(rec):
+        if "ok" in rec:
+            return bool(rec["ok"]) and rec.get("error") is None
+        return rec.get("http") == 200 and rec.get("error") is None
 
     def tally(prefix):
         sub = [r for r in recs if r["label"].startswith(prefix)]
         if not sub:
             return "-"
-        ok = sum(1 for r in sub if r["http"] == 200)
+        ok = sum(1 for r in sub if is_ok(r))
         return f"{ok}/{len(sub)}"
 
-    ttfts = [r["ttft_s"] for r in recs if r["http"] == 200 and r.get("ttft_s") is not None]
-    toks = [r["tok_s"] for r in recs if r["http"] == 200 and r.get("tok_s") is not None]
+    slot2_models = sorted({
+        str(r["model"])
+        for r in recs
+        if r["label"].startswith("plugin-") and r.get("model")
+    })
+    slot2_model = ", ".join(slot2_models) if slot2_models else "-"
+    runner_label = "ollama (0.6B baseline)" if runner == "ollama" else runner
+    if runner == "ollama" and slot2_model != "-" and "baseline" not in slot2_model.lower():
+        slot2_model = f"{slot2_model} (0.6B baseline)"
+
+    ttfts = [r["ttft_s"] for r in recs if is_ok(r) and r.get("ttft_s") is not None]
+    toks = [r["tok_s"] for r in recs if is_ok(r) and r.get("tok_s") is not None]
     rows.append({
-        "runner": runner,
+        "runner": runner_label,
         "workload": workload,
+        "slot2_model": slot2_model,
         "native_ok": tally("native-"),
         "plugin_ok": tally("plugin-"),
         "small_ok": tally("small-"),
@@ -187,12 +246,12 @@ for path in sorted(glob.glob(os.path.join(out_dir, "*", "*", "results.jsonl"))):
 with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
     json.dump(rows, f, indent=2)
 
-print("\n| Runner | Workload | Native OK | Plugin OK | Small OK | Avg TTFT (s) | Avg Decode (tok/s) | Peak VRAM (MiB) | Idle VRAM (MiB) |")
-print("|---|---|---|---|---|---:|---:|---:|---:|")
+print("\n| Runner | Workload | Slot-2 Model | Native OK | Slot-2 / Plugin OK | Small OK | Avg TTFT (s) | Avg Decode (tok/s) | Peak VRAM (MiB) | Idle VRAM (MiB) |")
+print("|---|---|---|---|---|---|---:|---:|---:|---:|")
 for r in rows:
     ttft = f"{r['avg_ttft_s']:.2f}" if r["avg_ttft_s"] is not None else "-"
     tok = f"{r['avg_tok_s']:.2f}" if r["avg_tok_s"] is not None else "-"
-    print(f"| {r['runner']} | {r['workload']} | {r['native_ok']} | {r['plugin_ok']} | {r['small_ok']} | {ttft} | {tok} | {r['peak_vram_mib']} | {r['idle_vram_mib']} |")
+    print(f"| {r['runner']} | {r['workload']} | {r['slot2_model']} | {r['native_ok']} | {r['plugin_ok']} | {r['small_ok']} | {ttft} | {tok} | {r['peak_vram_mib']} | {r['idle_vram_mib']} |")
 PY
 chmod +x "$W/bin/summarize.py"
 
@@ -204,11 +263,16 @@ run_workload() {
   local run_dir="$W/out/$runner/$workload"
   mkdir -p "$run_dir"
   : > "$run_dir/results.jsonl"
+  printf '%s\n' "$run_dir/results.jsonl" >> "$RUN_MANIFEST"
+
+  sample_gpu_once() {
+    printf '%s %s\n' "$(date +%s.%N)" \
+      "$(nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits | head -1 | tr -d ' ')"
+  }
 
   gpu_sampler() {
     while :; do
-      printf '%s %s\n' "$(date +%s.%N)" \
-        "$(nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits | head -1 | tr -d ' ')"
+      sample_gpu_once
       sleep 0.25
     done
   }
@@ -216,13 +280,13 @@ run_workload() {
   gpu_sampler > "$run_dir/gpu.txt" &
   local sampler_pid=$!
   # shellcheck disable=SC2064
-  trap "kill $sampler_pid 2>/dev/null || true" RETURN
+  trap "kill $sampler_pid 2>/dev/null || true; wait $sampler_pid 2>/dev/null || true" RETURN
 
   call_model() {
     local label=$1 model=$2 max=$3 prompt=$4
     if [ "$DRY" = "1" ]; then
-      printf '{"label":"%s","http":200,"ttft_s":0.100,"total_s":0.500,"completion_tokens":%s,"tok_s":100.0,"error":null}\n' \
-        "$label" "$max" >> "$run_dir/results.jsonl"
+      printf '{"label":"%s","model":"%s","http":200,"ok":true,"ttft_s":0.100,"total_s":0.500,"completion_tokens":%s,"tok_s":100.0,"error":null}\n' \
+        "$label" "$model" "$max" >> "$run_dir/results.jsonl"
       return
     fi
     python3 "$W/bin/chat_sse.py" "$api_url/v1/chat/completions" "$label" "$model" "$max" "$prompt" \
@@ -267,6 +331,11 @@ run_workload() {
       return 1
       ;;
   esac
+
+  trap - RETURN
+  kill "$sampler_pid" 2>/dev/null || true
+  wait "$sampler_pid" 2>/dev/null || true
+  sample_gpu_once >> "$run_dir/gpu.txt"
 }
 
 # ---------------------------------------------------------------------------
@@ -331,10 +400,14 @@ if [ "$DRY" = "1" ]; then
   write_llama_swap_config "$W/out/llama-swap.yaml" "/usr/local/bin/llama-server" "$W/layerstream/layerstream"
   for r in $RUNNERS; do
     for wl in $WORKLOADS; do
-      run_workload "$r" "$wl" "http://127.0.0.1:19337" "native-qwen3-14b" "qwen2.5-32b" "native-qwen3-0.6b"
+      if [ "$r" = "ollama" ]; then
+        run_workload "$r" "$wl" "http://127.0.0.1:11434" "bench-14b" "bench-0.6b" "bench-0.6b"
+      else
+        run_workload "$r" "$wl" "http://127.0.0.1:19337" "native-qwen3-14b" "qwen2.5-32b" "native-qwen3-0.6b"
+      fi
     done
   done
-  python3 "$W/bin/summarize.py" "$W/out"
+  python3 "$W/bin/summarize.py" "$W/out" "$RUN_MANIFEST"
   log "DRY=1 complete"
   exit 0
 fi
@@ -352,11 +425,23 @@ nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 log "models (background download)"
 (
   cd "$W/models"
+  dl_pids=()
   curl -fsSL -o native.gguf https://huggingface.co/unsloth/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf &
+  dl_pids+=("$!")
   curl -fsSL -o big.gguf https://huggingface.co/bartowski/Qwen2.5-32B-Instruct-GGUF/resolve/main/Qwen2.5-32B-Instruct-Q4_K_M.gguf &
+  dl_pids+=("$!")
   curl -fsSL -o draft.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf &
+  dl_pids+=("$!")
   curl -fsSL -o small.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf &
-  wait
+  dl_pids+=("$!")
+  dl_failed=0
+  for pid in "${dl_pids[@]}"; do
+    if ! wait "$pid"; then
+      dl_failed=1
+      kill "${dl_pids[@]}" 2>/dev/null || true
+    fi
+  done
+  [ "$dl_failed" -eq 0 ]
 ) > "$W/out/models.log" 2>&1 &
 MODELS_PID=$!
 
@@ -383,15 +468,17 @@ if printf ' %s ' "$RUNNERS" | grep -qE ' mesh-off | mesh-on '; then
 fi
 
 LLAMA_SWAP=""
-LLAMA_SERVER=""
+LLAMA_SERVER="${LLAMA_SERVER:-}"
 if printf ' %s ' "$RUNNERS" | grep -q ' llama-swap '; then
   log "install llama-swap + llama-server"
   ls_url=$(curl -fsSL https://api.github.com/repos/mostlygeek/llama-swap/releases/latest \
     | jq -r '.assets[] | select(.name | test("linux_amd64\\.tar\\.gz$")) | .browser_download_url' | head -1)
   curl -fsSL "$ls_url" | tar xz -C "$W/bin"
   LLAMA_SWAP="$W/bin/llama-swap"
-  # Reuse Skippy's llama-server if present, else fetch llama.cpp's Ubuntu CUDA 13.5 release.
-  LLAMA_SERVER=$(find "$W/runtime-cache" -name 'llama-server' -type f 2>/dev/null | head -1 || true)
+  # Preserve caller-supplied LLAMA_SERVER; otherwise reuse Skippy's binary or fetch llama.cpp CUDA 13.5.
+  if [ -z "$LLAMA_SERVER" ]; then
+    LLAMA_SERVER=$(find "$W/runtime-cache" -name 'llama-server' -type f 2>/dev/null | head -1 || true)
+  fi
   if [ -z "$LLAMA_SERVER" ]; then
     mkdir -p "$W/llama-cpp"
     rel_json=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5")
@@ -419,7 +506,7 @@ ls -lh "$W/models"
 wait_http() {
   local url=$1
   for _ in $(seq 300); do
-    curl -fsS "$url" >/dev/null 2>&1 && return 0
+    curl -fsS --connect-timeout 2 --max-time 5 "$url" >/dev/null 2>&1 && return 0
     sleep 1
   done
   return 1
@@ -482,11 +569,11 @@ run_ollama_runner() {
     printf 'FROM %s\nPARAMETER num_ctx 16384\n' "$W/models/native.gguf" > "$W/out/Modelfile.14b"
     printf 'FROM %s\nPARAMETER num_ctx 2048\n' "$W/models/small.gguf" > "$W/out/Modelfile.small"
     ollama create bench-14b -f "$W/out/Modelfile.14b" >/dev/null
-    ollama create bench-small -f "$W/out/Modelfile.small" >/dev/null
-    # Ollama cannot host layerstream directly; compare native-14b <-> small swap baseline.
+    ollama create bench-0.6b -f "$W/out/Modelfile.small" >/dev/null
+    # Ollama cannot host layerstream directly; compare native-14b <-> 0.6B swap baseline.
     for wl in $WORKLOADS; do
-      log "ollama / $wl"
-      run_workload "ollama" "$wl" "http://127.0.0.1:$api" "bench-14b" "bench-small" "bench-small"
+      log "ollama (0.6B baseline) / $wl"
+      run_workload "ollama" "$wl" "http://127.0.0.1:$api" "bench-14b" "bench-0.6b" "bench-0.6b"
     done
   )
 }
@@ -502,4 +589,4 @@ for r in $RUNNERS; do
 done
 
 log "summary"
-python3 "$W/bin/summarize.py" "$W/out"
+python3 "$W/bin/summarize.py" "$W/out" "$RUN_MANIFEST"

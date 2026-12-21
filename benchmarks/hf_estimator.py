@@ -69,16 +69,55 @@ KNOWN_QUANTS = (
 )
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})$")
+LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+MAX_HEADER_PROBE_BYTES = 262_144
 
 
-def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"User-Agent": "layerstream-hf-space/0.6.3"}
-    token = os.environ.get("HF_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+def _hf_headers(
+    extra: dict[str, str] | None = None,
+    *,
+    include_token: bool = True,
+) -> dict[str, str]:
+    headers = {"User-Agent": "layerstream-hf-space/0.6.4"}
+    if include_token:
+        token = os.environ.get("HF_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     if extra:
         headers.update(extra)
     return headers
+
+
+def _build_hf_request(
+    url: str,
+    extra: dict[str, str] | None = None,
+    *,
+    include_token: bool = False,
+) -> urllib.request.Request:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc != "huggingface.co":
+        msg = f"unexpected non-Hugging-Face URL: {url!r}"
+        raise ValueError(msg)
+    headers = _hf_headers(extra, include_token=include_token)
+    auth = headers.pop("Authorization", None)
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310 — https://huggingface.co enforced above
+    if auth:
+        # Workaround for upstream: python/cpython#77842 — keep Authorization off cross-host redirects.
+        req.add_unredirected_header("Authorization", auth)
+    return req
+
+
+def _extract_next_hf_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    m = LINK_NEXT_RE.search(link_header)
+    if not m:
+        return None
+    next_url = m.group(1).strip()
+    parsed = urllib.parse.urlparse(next_url)
+    if parsed.scheme != "https" or parsed.netloc != "huggingface.co":
+        return None
+    return next_url
 
 
 def _extract_quant(path: str) -> str:
@@ -93,16 +132,22 @@ def _extract_quant(path: str) -> str:
     return "GGUF"
 
 
-def _probe_remote_gguf_header(repo_id: str, filename: str) -> dict[str, Any]:
+def _probe_remote_gguf_header(
+    repo_id: str,
+    filename: str,
+    *,
+    include_token: bool = False,
+) -> dict[str, Any]:
     """Fetch only the first 256 KiB of a remote GGUF via HTTP Range and parse key metadata."""
     url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(filename, safe='/')}"
-    req = urllib.request.Request(
+    req = _build_hf_request(
         url,
-        headers=_hf_headers({"Range": "bytes=0-262143"}),
+        {"Range": f"bytes=0-{MAX_HEADER_PROBE_BYTES - 1}"},
+        include_token=include_token,
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 — hardcoded https://huggingface.co URL
-            buf = resp.read()
+            buf = resp.read(MAX_HEADER_PROBE_BYTES)
     except urllib.error.URLError:
         return {}
     except TimeoutError:
@@ -175,7 +220,8 @@ def _parse_gguf_header(buf: bytes) -> dict[str, Any]:
                     return None
                 pos += total
                 return True
-            if count > 4096:
+            min_elem_bytes = 8 if elem_type == 8 else 12 if elem_type == 9 else 1
+            if pos + count * min_elem_bytes > len(buf):
                 return None
             for _ in range(count):
                 if skip_val(elem_type) is None:
@@ -248,11 +294,32 @@ def estimate_hf_gguf_fit(
         )
 
     tree_url = f"https://huggingface.co/api/models/{clean_repo}/tree/main?recursive=true"
-    req = urllib.request.Request(tree_url, headers=_hf_headers())
+    entries: list[dict[str, Any]] = []
+    next_url: str | None = tree_url
+    seen_urls: set[str] = set()
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:  # noqa: S310 — hardcoded https://huggingface.co API
-            entries = json.loads(resp.read().decode("utf-8"))
+        for _ in range(32):
+            if next_url is None or next_url in seen_urls:
+                break
+            seen_urls.add(next_url)
+            req = _build_hf_request(next_url, include_token=False)
+            with urllib.request.urlopen(req, timeout=12) as resp:  # noqa: S310 — validated https://huggingface.co API URL
+                page_items = json.loads(resp.read().decode("utf-8"))
+                if isinstance(page_items, list):
+                    entries.extend(item for item in page_items if isinstance(item, dict))
+                headers_obj = getattr(resp, "headers", None)
+                link_hdr = (
+                    (headers_obj.get("Link") or headers_obj.get("link"))
+                    if headers_obj is not None
+                    else None
+                )
+                next_url = _extract_next_hf_link(link_hdr)
     except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return (
+                f"Repository `{clean_repo}` is private or gated (HTTP {exc.code}); "
+                "`estimate_hf_gguf_fit` only inspects public Hugging Face repositories."
+            )
         return f"Hugging Face API returned HTTP {exc.code} for `{clean_repo}`."
     except urllib.error.URLError as exc:
         return f"Failed to reach Hugging Face API for `{clean_repo}`: {exc.reason}"
@@ -402,10 +469,10 @@ def estimate_hf_gguf_fit(
 
     if best is not None:
         hf_uri = f"hf://{clean_repo}:{best['primary']}"
-        lines.append("\n#### Quick Start (`layerstream-plugin v0.6.3`)")
+        lines.append("\n#### Quick Start (`layerstream`)")
         lines.append("```bash")
         lines.append("pip install layerstream layerstream-cuda13")
-        lines.append(f"layerstream serve --model {hf_uri} --vram-budget-mb auto")
+        lines.append(f"layerstream serve {hf_uri} --vram-budget-mb auto")
         lines.append("```")
         lines.append("```python")
         lines.append("from layerstream import AutoModel")
@@ -419,7 +486,7 @@ def estimate_hf_gguf_fit(
 def recommend_edge_model(vram_gb: float = 8.0, use_case: str = "coding") -> str:
     """Recommend the best GGUF model, quant, and draft speculator for an edge GPU.
 
-    Backed by bare-metal Jetson Orin Nano Round 12 (`v0.6.3`) measurements.
+    Backed by bare-metal Jetson Orin Nano Round 12 (`0.6.2`, `acf86059d73b`) measurements.
 
     Args:
         vram_gb: Total GPU VRAM or unified memory in GiB (e.g. 4, 8, 12, 16, 24).
@@ -434,7 +501,7 @@ def recommend_edge_model(vram_gb: float = 8.0, use_case: str = "coding") -> str:
         draft = None
         why = (
             "64-expert sparse MoE (`2.5 GiB`) with TinyLFU hot-expert cache (`100%` hit rate). "
-            "Measured on 8 GB Orin Nano (R12 `v0.6.3`): **`15.03-15.08 tok/s`** at **`1.04-1.33 J/tok`**, "
+            "Measured on 8 GB Orin Nano (R12 `0.6.2`): **`15.03-15.08 tok/s`** at **`1.04-1.33 J/tok`**, "
             "`3.1-3.5 GiB` Peak RSS, `0 MiB` swap."
         )
     elif vram_gb <= 10.0 and uc in {"coding", "chat"}:
@@ -442,15 +509,16 @@ def recommend_edge_model(vram_gb: float = 8.0, use_case: str = "coding") -> str:
         draft = "Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf"
         why = (
             "8.37 GiB dense 14B (`Q4_K_M`) streamed over NVMe with `0.5B` speculative draft. "
-            "Measured on 8 GB Orin Nano (R12 `v0.6.3`, `b5400`): **`4.873 tok/s`** `code_edit` (`3.49 J/tok`), "
-            "**`1.702 tok/s`** `open_ended`, **`0.987 tok/s`** `prompt_heavy`, `0 MiB` swap."
+            "Measured on 8 GB Orin Nano (R12 `0.6.2`, `b5400`): **`4.873 tok/s`** `code_edit` "
+            "(`3.49 J/tok`, `+267.0 MiB` swap delta), **`1.702 tok/s`** `open_ended` (`-0.5 MiB` swap), "
+            "**`0.987 tok/s`** `prompt_heavy` (`0.0 MiB` swap; `--vram-budget-mb auto` stays `<= 0.0 MiB` swap across all workloads)."
         )
     elif vram_gb <= 10.0 and uc == "reasoning":
         rec_model = "unsloth/Qwen3-30B-A3B-GGUF:Qwen3-30B-A3B-Q4_K_M.gguf"
-        draft = "Qwen/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf"
+        draft = "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q4_K_M.gguf"
         why = (
             "17.3 GiB 128-expert MoE (`Q4_K_M`) with parallel sparse expert streaming + 2 GiB Edge expert cache. "
-            "Measured on 8 GB Orin Nano (R12 `v0.6.3`): **`1.662 tok/s`** `open_ended` (`9.09 J/tok`), "
+            "Measured on 8 GB Orin Nano (R12 `0.6.2`): **`1.662 tok/s`** `open_ended` (`9.09 J/tok`), "
             "**`0.864 tok/s`** `code_edit`, `0 MiB` swap."
         )
     else:
@@ -458,10 +526,10 @@ def recommend_edge_model(vram_gb: float = 8.0, use_case: str = "coding") -> str:
         draft = "Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf"
         why = (
             "18.49 GiB dense 32B (`Q4_K_M`) — runs even on 8 GB Orin Nano at **`1.588 tok/s`** `code_edit` "
-            "(R12 `v0.6.3`) and scales linearly with higher VRAM residency on 12-24 GB GPUs."
+            "(R12 `0.6.2`) and scales linearly with higher VRAM residency on 12-24 GB GPUs."
         )
 
-    cmd = f"layerstream serve --model hf://{rec_model} --vram-budget-mb auto"
+    cmd = f"layerstream serve hf://{rec_model} --vram-budget-mb auto"
     if draft:
         cmd += f" --draft-model hf://{draft}"
 

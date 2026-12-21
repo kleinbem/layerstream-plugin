@@ -22,6 +22,7 @@ pub(crate) struct BenchRecord {
     pub ttft_speedup_x: Option<f64>,
     pub peak_rss_mib: Option<f64>,
     pub swap_delta_mib: Option<f64>,
+    pub dirty_swap_override: Option<bool>,
     pub joules_per_tok: Option<f64>,
     pub using_gpu: Option<bool>,
     pub backend_name: Option<String>,
@@ -220,6 +221,7 @@ fn parse_bench_object(obj: &str) -> BenchRecord {
         ttft_speedup_x: json_f64_field(obj, "ttft_speedup_x"),
         peak_rss_mib: json_f64_field(obj, "peak_rss_mib"),
         swap_delta_mib: json_f64_field(obj, "swap_delta_mib"),
+        dirty_swap_override: json_bool_field(obj, "dirty_swap_override"),
         joules_per_tok: json_f64_field(obj, "joules_per_tok"),
         using_gpu: json_bool_field(obj, "using_gpu"),
         backend_name: json_str_field(obj, "backend_name"),
@@ -375,12 +377,20 @@ fn check_pair(
     let mut warns = Vec::new();
     let mut fails = Vec::new();
 
-    let c_swap = cand.swap_delta_mib.unwrap_or(0.0);
-    if c_swap > cfg.max_swap_mib {
-        fails.push(format!(
-            "FAIL [{model} {workload}] swap delta +{c_swap:.1} MiB exceeds {:.1} MiB",
-            cfg.max_swap_mib
-        ));
+    match cand.swap_delta_mib {
+        Some(c_swap) if c_swap > cfg.max_swap_mib => {
+            fails.push(format!(
+                "FAIL [{model} {workload}] swap delta +{c_swap:.1} MiB exceeds {:.1} MiB",
+                cfg.max_swap_mib
+            ));
+        }
+        None if cand.dirty_swap_override == Some(true) => {
+            warns.push(format!(
+                "WARN [{model} {workload}] swap delta unavailable (waived via --allow-dirty-swap); threshold {:.1} MiB could not be verified",
+                cfg.max_swap_mib
+            ));
+        }
+        _ => {}
     }
 
     if cand.using_gpu == Some(true)
@@ -593,6 +603,16 @@ pub fn cmd_check_regressions(args: &[String]) -> Result<(), String> {
     let candidate = candidate
         .ok_or("usage: cargo xtask check-regressions --baseline <dir> --candidate <dir>")?;
     run_check_regressions(&baseline, &candidate, logs_dir.as_deref(), &cfg)
+}
+
+fn apply_round_overrides(cases: &mut [(String, PathBuf, Vec<String>)], allow_dirty_swap: bool) {
+    if allow_dirty_swap {
+        for (_, _, extra) in cases {
+            if !extra.iter().any(|a| a == "--allow-dirty-swap") {
+                extra.push("--allow-dirty-swap".to_string());
+            }
+        }
+    }
 }
 
 fn run_case(
@@ -915,6 +935,8 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    apply_round_overrides(&mut cases, allow_dirty_swap);
+
     for (name, model, extra) in &cases {
         if !model.is_file() {
             println!("SKIP {name}: missing model {}", model.display());
@@ -1006,6 +1028,20 @@ mod tests {
         assert_eq!(fails.len(), 1);
         assert!(fails[0].contains("swap delta"));
 
+        // Waived runs with unavailable swap delta emit an explicit warning instead of silently passing as 0.0.
+        let mut waived = recs[0].clone();
+        waived.swap_delta_mib = None;
+        waived.dirty_swap_override = Some(true);
+        let (_w_row, w_warns, w_fails) = check_pair(
+            &key,
+            Some(&recs[0]),
+            &waived,
+            &RegressionThresholds::default(),
+        );
+        assert!(w_fails.is_empty());
+        assert_eq!(w_warns.len(), 1);
+        assert!(w_warns[0].contains("swap delta unavailable"));
+
         // Common swap and CPU-fallback checks also apply to multi-turn records.
         let mt_key = (
             "Qwen14B.gguf".into(),
@@ -1027,5 +1063,36 @@ mod tests {
         );
         assert!(has_nvme_timeout("kernel: nvme0: I/O tag 12 timeout"));
         assert!(!has_nvme_timeout("normal log line"));
+    }
+
+    #[test]
+    fn apply_round_overrides_forwards_allow_dirty_swap() {
+        let mut cases = vec![(
+            "r12_olmoe".to_string(),
+            PathBuf::from("OLMoE.gguf"),
+            vec!["--mode".to_string(), "r12_olmoe".to_string()],
+        )];
+        apply_round_overrides(&mut cases, false);
+        assert!(!cases[0].2.iter().any(|a| a == "--allow-dirty-swap"));
+
+        apply_round_overrides(&mut cases, true);
+        assert_eq!(
+            cases[0]
+                .2
+                .iter()
+                .filter(|a| *a == "--allow-dirty-swap")
+                .count(),
+            1
+        );
+        // Idempotent when called again.
+        apply_round_overrides(&mut cases, true);
+        assert_eq!(
+            cases[0]
+                .2
+                .iter()
+                .filter(|a| *a == "--allow-dirty-swap")
+                .count(),
+            1
+        );
     }
 }

@@ -60,19 +60,23 @@ Summary:",
     },
 ];
 
-fn read_proc_kb(path: &str, key: &str) -> u64 {
-    let Ok(content) = fs::read_to_string(path) else {
-        return 0;
-    };
+fn parse_proc_kb(content: &str, key: &str) -> Option<u64> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix(key)
             && let Some(val) = rest.split_whitespace().next()
             && let Ok(kb) = val.parse::<u64>()
         {
-            return kb;
+            return Some(kb);
         }
     }
-    0
+    None
+}
+
+fn read_proc_kb(path: &str, key: &str) -> u64 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_proc_kb(&content, key))
+        .unwrap_or(0)
 }
 
 fn page_cache_mib() -> f64 {
@@ -83,10 +87,11 @@ fn mem_avail_mib() -> f64 {
     read_proc_kb("/proc/meminfo", "MemAvailable:") as f64 / 1024.0
 }
 
-fn swap_used_mib() -> f64 {
-    let total = read_proc_kb("/proc/meminfo", "SwapTotal:");
-    let free = read_proc_kb("/proc/meminfo", "SwapFree:");
-    total.saturating_sub(free) as f64 / 1024.0
+fn swap_used_mib() -> Option<f64> {
+    let content = fs::read_to_string("/proc/meminfo").ok()?;
+    let total = parse_proc_kb(&content, "SwapTotal:")?;
+    let free = parse_proc_kb(&content, "SwapFree:")?;
+    Some(total.saturating_sub(free) as f64 / 1024.0)
 }
 
 fn peak_rss_mib() -> f64 {
@@ -232,8 +237,8 @@ struct RepMetrics {
     avg_watts: Option<f64>,
     mem_avail_before: f64,
     mem_avail_after: f64,
-    swap_before: f64,
-    swap_after: f64,
+    swap_before: Option<f64>,
+    swap_after: Option<f64>,
     page_cache_delta: f64,
     output_preview: String,
 }
@@ -375,20 +380,44 @@ fn main() -> Result<()> {
 
     const MAX_CLEAN_SWAP_MIB: f64 = 64.0;
     let swap_used_start = swap_used_mib();
-    let dirty_swap_override = swap_used_start > MAX_CLEAN_SWAP_MIB;
-    if dirty_swap_override {
-        if allow_dirty_swap {
-            eprintln!(
-                "WARNING: pre-flight SwapUsed is {swap_used_start:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
-                 continuing due to --allow-dirty-swap (results tagged dirty_swap_override=true)"
-            );
-        } else {
-            bail!(
-                "pre-flight check failed: SwapUsed is {swap_used_start:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
-                 residual zram/swap skews MoE benchmarks by 10-15%. Reboot or reclaim swap, or pass --allow-dirty-swap to override."
-            );
+    let dirty_swap_override: Option<bool> = match swap_used_start {
+        Some(used) if used > MAX_CLEAN_SWAP_MIB => {
+            if allow_dirty_swap {
+                eprintln!(
+                    "WARNING: pre-flight SwapUsed is {used:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
+                     continuing due to --allow-dirty-swap (results tagged dirty_swap_override=true)"
+                );
+                Some(true)
+            } else {
+                bail!(
+                    "pre-flight check failed: SwapUsed is {used:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
+                     residual zram/swap skews MoE benchmarks by 10-15%. Reboot or reclaim swap, or pass --allow-dirty-swap to override."
+                );
+            }
         }
-    }
+        Some(_) => Some(false),
+        None => {
+            #[cfg(target_os = "linux")]
+            if !allow_dirty_swap {
+                bail!(
+                    "pre-flight check failed: unable to read SwapTotal/SwapFree from /proc/meminfo; \
+                     pass --allow-dirty-swap to run without swap telemetry."
+                );
+            }
+            if allow_dirty_swap {
+                eprintln!(
+                    "WARNING: SwapTotal/SwapFree unavailable; continuing due to --allow-dirty-swap \
+                     (results tagged dirty_swap_override=true, swap fields null)"
+                );
+                Some(true)
+            } else {
+                eprintln!(
+                    "WARNING: SwapTotal/SwapFree unavailable; swap fields will be recorded as null"
+                );
+                None
+            }
+        }
+    };
 
     let model_path = model_path.context("--model <path.gguf> is required")?;
     let git_rev = current_git_rev();
@@ -675,8 +704,8 @@ fn main() -> Result<()> {
             "mem_avail_loaded_mib": round1(mem_avail_loaded),
             "mem_avail_before_mib": round1(last.mem_avail_before),
             "mem_avail_after_mib": round1(last.mem_avail_after),
-            "swap_used_before_mib": round1(last.swap_before),
-            "swap_delta_mib": round1(last.swap_after - last.swap_before),
+            "swap_used_before_mib": last.swap_before.map(round1),
+            "swap_delta_mib": last.swap_before.zip(last.swap_after).map(|(b, a)| round1(a - b)),
             "dirty_swap_override": dirty_swap_override,
             "idle_watts": idle_watts.map(round2),
             "avg_watts": med_watts.map(round2),
@@ -727,6 +756,7 @@ fn main() -> Result<()> {
         };
         opts1.sample.temperature = temperature;
         opts1.sample.seed = seed;
+        let mt_swap_before = swap_used_mib();
         let t1 = Instant::now();
         let mut ttft1: Option<f64> = None;
         let s1 = engine.generate_stream(&base_prompt, &opts1, draft.as_mut(), |_, piece| {
@@ -752,6 +782,7 @@ fn main() -> Result<()> {
             true
         })?;
         let total2 = t2.elapsed().as_secs_f64();
+        let mt_swap_after = swap_used_mib();
 
         results.push(serde_json::json!({
             "engine": "layerstream-plugin",
@@ -767,6 +798,9 @@ fn main() -> Result<()> {
             "turn2_ttft_s": round3(ttft2.unwrap_or(total2)),
             "turn2_total_s": round3(total2),
             "ttft_speedup_x": round2(ttft1.unwrap_or(total1) / ttft2.unwrap_or(total2).max(1e-6)),
+            "swap_used_before_mib": mt_swap_before.map(round1),
+            "swap_delta_mib": mt_swap_before.zip(mt_swap_after).map(|(b, a)| round1(a - b)),
+            "dirty_swap_override": dirty_swap_override,
             "turn2_output_preview": turn2_text.chars().take(160).collect::<String>(),
         }));
     }

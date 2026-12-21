@@ -83,6 +83,32 @@ if not DF.empty and "round" in DF.columns:
     )
 
 
+def _is_ok_series(df: pd.DataFrame) -> pd.Series:
+    if "status" not in df.columns:
+        return pd.Series(True, index=df.index)
+    s = df["status"]
+    return s.isna() | s.astype(str).str.strip().isin(["", "ok"])
+
+
+def _row_status(row: pd.Series) -> str:
+    raw = row.get("status")
+    if pd.notna(raw) and str(raw).strip():
+        return str(raw).strip()
+    return "ok"
+
+
+def _format_ttft(row: pd.Series) -> str:
+    if pd.notna(row.get("ttft_s")):
+        return f"{row['ttft_s']:.2f}"
+    t1 = row.get("turn1_ttft_s")
+    t2 = row.get("turn2_ttft_s")
+    if pd.notna(t1) and pd.notna(t2):
+        spd = row.get("ttft_speedup_x")
+        spd_txt = f" ({spd:.2f}x)" if pd.notna(spd) else ""
+        return f"{t1:.2f} → {t2:.2f}{spd_txt}"
+    return "—"
+
+
 def query_benchmarks(
     model_contains: str = "",
     engine: str = "all",
@@ -111,23 +137,37 @@ def query_benchmarks(
     if sub.empty:
         return "No benchmark rows matched the requested filters."
 
-    sub = sub.sort_values(by="decode_tok_per_s", ascending=False, na_position="last").head(
+    sub = sub.copy()
+    sub["_ok_rank"] = _is_ok_series(sub).astype(int)
+    sort_cols = ["_ok_rank", "decode_tok_per_s"]
+    asc = [False, False]
+    if "ttft_speedup_x" in sub.columns:
+        sort_cols.append("ttft_speedup_x")
+        asc.append(False)
+    sub = sub.sort_values(by=sort_cols, ascending=asc, na_position="last").head(
         max(1, min(int(limit), 100))
     )
     lines = [
-        f"Found **{len(sub)}** matching rows (showing top {len(sub)} by decode `tok/s`):\n",
-        "| Round | Engine | Model | Workload | Decode (`tok/s`) | TTFT (s) | Peak RSS (MiB) | Swap Δ | `J/tok` |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|",
+        f"Found **{len(sub)}** matching rows (showing top {len(sub)}):\n",
+        "| Round | Engine | Model | Mode | Status | Workload | Decode (`tok/s`) | TTFT (s) | Peak RSS (MiB) | Swap Δ | `J/tok` |",
+        "|---|---|---|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for _, r in sub.iterrows():
-        dec = f"{r['decode_tok_per_s']:.3f}" if pd.notna(r.get("decode_tok_per_s")) else "—"
-        ttft = f"{r['ttft_s']:.2f}" if pd.notna(r.get("ttft_s")) else "—"
+        status_val = _row_status(r)
+        dec = (
+            f"{r['decode_tok_per_s']:.3f}"
+            if status_val == "ok" and pd.notna(r.get("decode_tok_per_s"))
+            else "—"
+        )
+        ttft = _format_ttft(r)
         rss = f"{r['peak_rss_mib']:.0f}" if pd.notna(r.get("peak_rss_mib")) else "—"
         swp = f"{r['swap_delta_mib']:+.1f}" if pd.notna(r.get("swap_delta_mib")) else "—"
         jpt = f"{r['joules_per_tok']:.2f}" if pd.notna(r.get("joules_per_tok")) else "—"
+        mode_val = r.get("mode") if pd.notna(r.get("mode")) and str(r.get("mode")) else "—"
         lines.append(
             f"| `{r.get('round', '')}` | `{r.get('engine', '')}` | `{r.get('model', '')}` | "
-            f"`{r.get('workload', '')}` | **{dec}** | {ttft} | {rss} | {swp} | {jpt} |"
+            f"`{mode_val}` | `{status_val}` | `{r.get('workload', '')}` | "
+            f"**{dec}** | {ttft} | {rss} | {swp} | {jpt} |"
         )
     return "\n".join(lines)
 
@@ -145,12 +185,12 @@ def compare_round_progression(
         hardware_id: Hardware filter ('all', 'orin-nano-8gb-cuda', 'colab-g4-rtx-pro-6000-96gb-cuda').
 
     Returns:
-        Markdown table showing peak throughput per round from earliest to Round 12 (v0.6.3).
+        Markdown table showing peak throughput per round from earliest to Round 12 (0.6.2).
     """
     if DF.empty:
         return "Benchmark dataset is empty."
     sub = _filter_df(model_contains, "layerstream-plugin", workload, "all", hardware_id)
-    sub = sub[sub["decode_tok_per_s"].notna()]
+    sub = sub[_is_ok_series(sub) & sub["decode_tok_per_s"].notna()]
     if sub.empty:
         return (
             f"No `layerstream-plugin` rows for model `{model_contains}` and workload `{workload}`."
@@ -210,7 +250,52 @@ def _build_pareto_charts(
     hardware_id: str = DEFAULT_HARDWARE_ID,
 ) -> tuple[go.Figure, go.Figure, go.Figure]:
     sub = _filter_df(model_contains, engine, workload, round_name, hardware_id)
-    valid = sub[sub["decode_tok_per_s"].notna()] if not sub.empty else sub
+    ok_sub = sub[_is_ok_series(sub)] if not sub.empty else sub
+    valid = ok_sub[ok_sub["decode_tok_per_s"].notna()] if not ok_sub.empty else ok_sub
+
+    if (
+        valid.empty
+        and not ok_sub.empty
+        and "turn2_ttft_s" in ok_sub.columns
+        and ok_sub["turn2_ttft_s"].notna().any()
+    ):
+        mt = ok_sub[ok_sub["turn2_ttft_s"].notna()].sort_values("round_num")
+        melted = mt.melt(
+            id_vars=[c for c in ("round", "model", "mode", "ttft_speedup_x") if c in mt.columns],
+            value_vars=[c for c in ("turn1_ttft_s", "turn2_ttft_s") if c in mt.columns],
+            var_name="turn",
+            value_name="ttft_seconds",
+        )
+        fig_ttft = px.bar(
+            melted,
+            x="round",
+            y="ttft_seconds",
+            color="turn",
+            barmode="group",
+            hover_data=[c for c in ("model", "mode", "ttft_speedup_x") if c in melted.columns],
+            title="Multi-Turn KV Prefix Reuse: Turn 1 vs. Turn 2 TTFT (s)",
+            labels={"round": "Benchmark Round", "ttft_seconds": "TTFT (s)"},
+        )
+        fig_speedup = px.bar(
+            mt,
+            x="round",
+            y="ttft_speedup_x",
+            color="model",
+            hover_data=[c for c in ("mode", "turn1_ttft_s", "turn2_ttft_s") if c in mt.columns],
+            title="Multi-Turn Prefix Reuse TTFT Speedup (x)",
+            labels={"round": "Benchmark Round", "ttft_speedup_x": "TTFT Speedup (x)"},
+        )
+        fig_mt_prog = px.line(
+            mt,
+            x="round",
+            y="turn2_ttft_s",
+            color="model",
+            markers=True,
+            hover_data=[c for c in ("mode", "turn1_ttft_s", "ttft_speedup_x") if c in mt.columns],
+            title="Round-over-Round Turn-2 TTFT (s, lower is better)",
+            labels={"round": "Benchmark Round", "turn2_ttft_s": "Turn-2 TTFT (s)"},
+        )
+        return fig_ttft, fig_speedup, fig_mt_prog
 
     if valid.empty:
         empty = go.Figure()
@@ -264,7 +349,7 @@ def _build_pareto_charts(
             color="model",
             markers=True,
             hover_data=["mode", "engine_version", "peak_rss_mib", "joules_per_tok"],
-            title="Round-over-Round Peak Decode Throughput (R2 → R12 v0.6.3)",
+            title="Round-over-Round Peak Decode Throughput (R2 → R12, 0.6.2)",
             labels={"round": "Benchmark Round", "decode_tok_per_s": "Peak Decode (tok/s)"},
         )
 
@@ -286,8 +371,12 @@ def _explorer_table(
         "model",
         "workload",
         "mode",
+        "status",
         "decode_tok_per_s",
         "ttft_s",
+        "turn1_ttft_s",
+        "turn2_ttft_s",
+        "ttft_speedup_x",
         "peak_rss_mib",
         "swap_delta_mib",
         "joules_per_tok",
@@ -323,7 +412,7 @@ def build_app() -> gr.Blocks:
             f"# ⚡ LayerStream Edge LLM Benchmarks & Live HF GGUF Fit Estimator\n"
             f"Backed by **{len(_filter_df())} bare-metal runs** on an **8 GB NVIDIA Jetson Orin Nano** "
             f"([`{DATASET_REPO}`](https://huggingface.co/datasets/{DATASET_REPO})) · "
-            f"**Round 12 (`v0.6.3`) Records:** `OLMoE-1B-7B` **15.08 tok/s** (`1.04 J/tok`), "
+            f"**Round 12 (`0.6.2`, `round12_v063`) Records:** `OLMoE-1B-7B` **15.08 tok/s** (`1.04 J/tok`), "
             f"`Qwen2.5-14B` **4.87 tok/s** (`3.49 J/tok`), `Qwen3-30B-A3B` **1.66 tok/s**, "
             f"`Qwen2.5-32B` **1.59 tok/s** (`0 MiB` swap) · **Native MCP Server enabled**."
         )
@@ -453,7 +542,7 @@ def build_app() -> gr.Blocks:
 
                 gr.DataFrame(
                     value=_explorer_table("", "all", "all", "round12_v063"),
-                    label="Round 12 (v0.6.3) Snapshot",
+                    label="Round 12 (0.6.2, round12_v063) Snapshot",
                 )
                 gr.Markdown(
                     """### Connect Your AI Agent via MCP

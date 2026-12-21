@@ -412,7 +412,7 @@
     "moe_layers": 0,
     "n_batch": 512,
     "n_layers": 94,
-    "notes": "Python wheel AutoModel (sweep2). Colab VM with 176 GB RAM: GGUF reads mostly hit the page cache, so streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
+    "notes": "Python wheel AutoModel (sweep2). Both repetitions retained (warmup=false, reps=2): moe_active_streaming=false disables the MoE expert cache, and this control ran after earlier sweep2 235B sweeps had already warmed the 176 GB Colab VM page cache (load_time_s=54.4s vs. 1793.0s cold, 0.27-0.29 tok/s). Streamed-layer rates are RAM-bound, not disk-bound. Prompt ~3k tokens, temperature 0.",
     "prefill_tok_per_s": 80.8,
     "prompt_tokens": 3037,
     "reps": 2,
@@ -425,7 +425,7 @@
     "ttft_s": 37.59,
     "vram_budget_auto": true,
     "vram_budget_mb": null,
-    "warmup": null,
+    "warmup": false,
     "workload": "long_prompt_3k"
   }
 ]

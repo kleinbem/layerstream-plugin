@@ -22,7 +22,7 @@
 |---|---|---|---|---|
 | [`ggml-org/llama.cpp#32893`](https://github.com/ggml-org/llama.cpp/pull/32893) | PR (ours) | Core / `no_alloc` | Allocates KV/compute buffers when `no_alloc=true` models have externally bound weights. | Follow review, drop `clear_model_no_alloc()` once merged. |
 | [`ggml-org/llama.cpp#32951`](https://github.com/ggml-org/llama.cpp/pull/32951) | PR (ours) | Public C API | Exposes `llama_model_n_tensors`, `llama_model_get_tensor`, `llama_model_n_head_kv_layer`, `llama_model_n_embd_head_{k,v}_layer`. | Follow review; once merged with `#32893`, drop `#include "llama-model.h"`. |
-| [`ggml-org/llama.cpp#32076`](https://github.com/ggml-org/llama.cpp/pull/32076) | PR | MoE / Sync | `llama_moe_cache: run everything without syncs` (`GGML_OP_CUSTOM` GPU↔host signalling). Directly overlaps with out-of-core MoE streaming and Vulkan/Windows sync cost. | Benchmark on `orin-nano` (CUDA) and `nixos-nvme` (Intel Vulkan); share numbers. |
+| [`ggml-org/llama.cpp#32076`](https://github.com/ggml-org/llama.cpp/pull/32076) | PR (closed) | MoE / Sync | `llama_moe_cache: run everything without syncs` (`GGML_OP_CUSTOM` GPU↔host signalling). Closed upstream (2026-12-17) after equivalent sync-free primitives landed. | Evaluate merged upstream MoE cache sync primitives on `orin-nano` / Intel Vulkan. |
 | [`ggml-org/llama.cpp#30685`](https://github.com/ggml-org/llama.cpp/pull/30685) | PR (merged) | `ggml` / Async | `ggml: allow input async copies` (`set_tensor_async` + single sync). Foundation for overlapping H2D transfers. | Merged (2026-11-25); evaluate `ggml_backend_tensor_set_async` for H2D overlap. |
 | [`ggml-org/llama.cpp#32516`](https://github.com/ggml-org/llama.cpp/pull/32516) | PR | Vulkan / Intel | Fixes i915/Mesa cancelling Vulkan submissions after 20s (`CONFIG_DRM_I915_REQUEST_TIMEOUT`). Affects long prefills on Intel iGPUs (`nixos-nvme`). | Test on Intel RPL-U Vulkan and report results if helpful. |
 | [`ggml-org/llama.cpp#28044`](https://github.com/ggml-org/llama.cpp/pull/28044) | PR | CUDA / OOM | Returns `GGML_STATUS_ALLOC_FAILED` on CUDA pool allocation failure instead of aborting the process. | Watch; improves worker resilience under tight VRAM budgets. |
@@ -30,8 +30,8 @@
 | [`ggml-org/llama.cpp#27330`](https://github.com/ggml-org/llama.cpp/issues/27330) | Issue | CUDA Graphs | CUDA graphs hang on `sm_120` (RTX 5090 Laptop); keeps `GGML_CUDA_GRAPHS=OFF` in `build.rs` until fixed. | Re-evaluate `GGML_CUDA_GRAPHS` once resolved. |
 | [`ggml-org/llama.cpp#31970`](https://github.com/ggml-org/llama.cpp/pull/31970) | PR | `ggml` / Sched | Syncs splits when no inputs are copied (defensive hybrid CPU/GPU split correctness). | Watch. |
 | [`ggml-org/llama.cpp#32822`](https://github.com/ggml-org/llama.cpp/pull/32822) | PR | GGUF | Rejects GGUF tensor data size exceeding file size (fixes `#32821`); mirrors our `gguf_index.rs` bounds check. | Watch. |
-| [`ggml-org/llama.cpp#30888`](https://github.com/ggml-org/llama.cpp/issues/30888) | Issue (closed) | Vulkan / Windows | `DEVICE_LOCAL\|HOST_VISIBLE` exhausting WDDM shared budget (`ErrorOutOfDeviceMemory`). | Closed upstream; watch `#31052` for remaining Windows Intel Vulkan cases. |
-| [`ggml-org/llama.cpp#31052`](https://github.com/ggml-org/llama.cpp/issues/31052) | Issue | Vulkan / Intel | Intel Iris Xe Windows Vulkan `ErrorOutOfDeviceMemory` despite available memory. | Watch for Windows Intel Vulkan users. |
+| [`ggml-org/llama.cpp#30888`](https://github.com/ggml-org/llama.cpp/issues/30888) | Issue (closed) | Vulkan / Windows | `DEVICE_LOCAL\|HOST_VISIBLE` exhausting WDDM shared budget (`ErrorOutOfDeviceMemory`). | Closed upstream. |
+| [`ggml-org/llama.cpp#31052`](https://github.com/ggml-org/llama.cpp/issues/31052) | Issue (closed) | Vulkan / Intel | Intel Iris Xe Windows Vulkan `ErrorOutOfDeviceMemory` despite available memory. | Closed stale upstream (2026-12-08); keep watching Intel iGPU Vulkan reports. |
 
 ## Maintenance Workflow
 
