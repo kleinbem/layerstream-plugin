@@ -1,0 +1,336 @@
+//! Server configuration, model residency state, request cancellation guards, and time/seed helpers.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, bail};
+use layerstream_core::{DraftModelProposer, EngineConfig, KvCacheType, Residency, StreamEngine};
+use parking_lot::{Mutex as StdMutex, RwLock};
+use serde::Deserialize;
+
+use crate::registry::{ModelEntry, ModelRegistry};
+
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_random_seed() -> u32 {
+    let n = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = (unix_now_nanos() as u64)
+        ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    // SplitMix64 finalizer for well-distributed per-request seeds.
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as u32) ^ ((x >> 32) as u32)
+}
+
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn unix_now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StopSpec {
+    Single(String),
+    Many(Vec<String>),
+}
+
+impl StopSpec {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public server config struct mirrors CLI flags"
+)]
+pub struct ServerConfig {
+    pub registry: ModelRegistry,
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_threads: u32,
+    pub resident_layers: Option<u32>,
+    pub vram_budget_bytes: u64,
+    pub vram_budget_auto: bool,
+    pub kv_cache_type: KvCacheType,
+    pub use_gpu: bool,
+    pub prefer_direct_io: bool,
+    pub cpu_embeddings: bool,
+    pub cpu_head: bool,
+    pub stream_head: bool,
+    pub moe_active_streaming: bool,
+    pub io_threads: Option<usize>,
+    pub expert_cache_bytes: Option<usize>,
+    pub idle_timeout: Duration,
+    pub enable_ngram_speculation: bool,
+    pub max_draft_tokens: usize,
+    pub max_queued_requests: usize,
+}
+
+pub struct LoadedPair {
+    pub target: StreamEngine,
+    pub draft: Option<DraftModelProposer>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ServerConfig>,
+    pub registry: Arc<RwLock<ModelRegistry>>,
+    pub loading_status: Arc<RwLock<Option<String>>>,
+    pub loading_error: Arc<RwLock<Option<String>>>,
+    pub residency: Arc<Residency<LoadedPair>>,
+    pub shutdown: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig) -> Self {
+        let registry = Arc::new(RwLock::new(config.registry.clone()));
+        let residency = Arc::new(Residency::new(
+            config.idle_timeout,
+            config.max_queued_requests.max(1),
+        ));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            config: Arc::new(config),
+            registry,
+            loading_status: Arc::new(RwLock::new(None)),
+            loading_error: Arc::new(RwLock::new(None)),
+            residency,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_tx,
+            active_cancel: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        if let Some(flag) = self.active_cancel.lock().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn model_count(&self) -> usize {
+        self.registry.read().len()
+    }
+
+    pub fn registry_snapshot(&self) -> ModelRegistry {
+        self.registry.read().clone()
+    }
+
+    pub fn set_registry(&self, new_registry: ModelRegistry) {
+        *self.registry.write() = new_registry;
+    }
+
+    pub fn set_loading_status(&self, status: Option<String>) {
+        *self.loading_status.write() = status;
+    }
+
+    pub fn set_loading_error(&self, err: Option<String>) {
+        *self.loading_error.write() = err;
+    }
+
+    /// Atomically publishes a background pull failure before clearing `loading_status`,
+    /// avoiding a transient window where neither status nor error is visible.
+    pub fn set_loading_failed(&self, err: String) {
+        self.set_loading_error(Some(err));
+        self.set_loading_status(None);
+    }
+
+    pub fn loading_status(&self) -> Option<String> {
+        self.loading_status.read().clone()
+    }
+
+    pub fn loading_error(&self) -> Option<String> {
+        self.loading_error.read().clone()
+    }
+
+    pub(crate) fn register_active_cancel(&self, flag: Arc<AtomicBool>) -> ActiveCancelGuard {
+        let mut guard = self.active_cancel.lock();
+        if self.shutdown.load(Ordering::SeqCst) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        *guard = Some(flag.clone());
+        drop(guard);
+        ActiveCancelGuard {
+            slot: self.active_cancel.clone(),
+            flag,
+        }
+    }
+
+    pub fn spawn_reaper(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.config.idle_timeout.is_zero() {
+            return None;
+        }
+        let residency = self.residency.clone();
+        let shutdown = self.shutdown.clone();
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if residency.evict_idle(Instant::now()) {
+                    tracing::info!(
+                        "evicted idle layerstream model (0 MB model/KV weights; driver context only)"
+                    );
+                }
+            }
+        }))
+    }
+
+    pub(crate) fn load_pair(&self, entry: &ModelEntry) -> Result<LoadedPair> {
+        let mut cfg = EngineConfig::streaming(&entry.path);
+        cfg.n_ctx = self.config.n_ctx;
+        cfg.n_batch = self.config.n_batch;
+        cfg.n_threads = self.config.n_threads;
+        cfg.resident_layers = self.config.resident_layers;
+        cfg.vram_budget_auto = self.config.vram_budget_auto;
+        let draft_reserve = entry.draft_path.as_ref().map_or(0, |draft_path| {
+            let draft_bytes = layerstream_core::GgufIndex::open(draft_path)
+                .map(|idx| idx.meta.total_file_bytes)
+                .unwrap_or_else(|_| std::fs::metadata(draft_path).map(|m| m.len()).unwrap_or(0));
+            // Account for draft weights + compute buffer (~64 MiB) + draft KV cache scaled by ctx & kv type.
+            let kv_scale_num: u64 = match self.config.kv_cache_type {
+                KvCacheType::F16 => 4,
+                KvCacheType::Q8_0 => 2,
+                KvCacheType::Q4_0 => 1,
+            };
+            // ~16 KiB/token at Q4_0 -> ~32 KiB/tok at Q8_0 -> ~64 KiB/tok at F16 (conservative for 0.5B-1.5B).
+            let draft_kv_bytes = (self.config.n_ctx as u64)
+                .saturating_mul(16 * 1024)
+                .saturating_mul(kv_scale_num);
+            draft_bytes
+                .saturating_add(64 * 1024 * 1024)
+                .saturating_add(draft_kv_bytes)
+        });
+        if let Some(draft_path) = &entry.draft_path
+            && let Some((free_b, _)) = StreamEngine::probe_gpu_memory(self.config.use_gpu)
+            && draft_reserve * 10 > free_b * 3
+        {
+            tracing::warn!(
+                draft = %draft_path.display(),
+                draft_mib = draft_reserve / (1024 * 1024),
+                free_vram_mib = free_b / (1024 * 1024),
+                "draft model uses >30% of available GPU memory; consider a smaller ~0.5B draft GGUF so more target layers stay resident"
+            );
+        }
+        cfg.vram_budget_bytes = if self.config.vram_budget_auto {
+            // In auto mode, pass draft_reserve so C++ subtracts it from the probed safe budget.
+            draft_reserve
+        } else if self.config.vram_budget_bytes > 0 {
+            self.config.vram_budget_bytes.saturating_sub(draft_reserve)
+        } else {
+            0
+        };
+        cfg.kv_cache_type = self.config.kv_cache_type;
+        cfg.use_gpu = self.config.use_gpu;
+        cfg.prefer_direct_io = self.config.prefer_direct_io;
+        cfg.cpu_embeddings = self.config.cpu_embeddings;
+        cfg.cpu_head = self.config.cpu_head;
+        cfg.stream_head = self.config.stream_head;
+        cfg.moe_active_streaming = self.config.moe_active_streaming;
+        cfg.io_threads = self.config.io_threads;
+        cfg.expert_cache_bytes = self.config.expert_cache_bytes;
+
+        let target = StreamEngine::open(&cfg)?;
+        let draft = match &entry.draft_path {
+            Some(draft_path) => {
+                let mut dcfg = EngineConfig::reference(draft_path);
+                dcfg.n_ctx = self.config.n_ctx;
+                dcfg.n_batch = self.config.n_batch;
+                dcfg.n_threads = self.config.n_threads;
+                dcfg.kv_cache_type = self.config.kv_cache_type;
+                dcfg.use_gpu = self.config.use_gpu;
+                let proposer = DraftModelProposer::open(dcfg, self.config.max_draft_tokens)?;
+                if let Err(reason) = target.check_draft_compatible(proposer.engine()) {
+                    bail!(
+                        "incompatible --draft-model {} for {}: {reason}",
+                        draft_path.display(),
+                        entry.id
+                    );
+                }
+                Some(proposer)
+            }
+            None => None,
+        };
+
+        let stats = target.stats();
+        tracing::info!(
+            model = %entry.id,
+            n_layers = stats.n_layers,
+            resident_layers = stats.resident_layers,
+            streamed_layers = stats.streamed_layers,
+            resident_mb = stats.resident_bytes / (1024 * 1024),
+            cpu_resident_mb = stats.cpu_resident_bytes / (1024 * 1024),
+            slot_mb = stats.slot_bytes / (1024 * 1024),
+            expert_slot_mb = stats.expert_slot_bytes / (1024 * 1024),
+            head_streamed = stats.head_streamed,
+            moe_layers = stats.moe_layers,
+            moe_active_streaming = stats.moe_active_streaming,
+            uma_zero_copy = stats.is_uma_zero_copy,
+            unified_memory = stats.is_unified_memory,
+            gpu = stats.using_gpu,
+            can_speculate = stats.can_speculate,
+            "loaded layerstream model"
+        );
+        Ok(LoadedPair { target, draft })
+    }
+}
+
+pub(crate) struct ActiveCancelGuard {
+    slot: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock();
+        if guard.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flag)) {
+            *guard = None;
+        }
+    }
+}
+
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn residency_key(entry: &ModelEntry) -> String {
+    match entry.draft_path.as_deref() {
+        Some(draft) => format!(
+            "{}\0{}\0{}",
+            entry.id,
+            entry.path.display(),
+            draft.display()
+        ),
+        None => format!("{}\0{}\0", entry.id, entry.path.display()),
+    }
+}
