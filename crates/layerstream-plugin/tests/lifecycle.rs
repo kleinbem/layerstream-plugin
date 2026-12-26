@@ -315,3 +315,25 @@ async fn hf_model_download_does_not_block_host_connect() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn print_package_manifest_exits_zero_with_json_object() -> Result<()> {
+    let out = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"))
+        .arg("--print-package-manifest")
+        .output()
+        .await
+        .context("spawn layerstream-plugin --print-package-manifest")?;
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {} (stderr: {})",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("parse --print-package-manifest stdout")?;
+    assert!(
+        parsed.is_object(),
+        "expected JSON object from --print-package-manifest, got {parsed}"
+    );
+    Ok(())
+}

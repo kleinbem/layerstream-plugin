@@ -57,7 +57,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             napi_triple: linux-arm64-gnu
             features: ""
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             napi_triple: darwin-arm64
             features: "metal"

@@ -7,7 +7,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
 description = "Native Node.js and TypeScript bindings for layerstream-core (out-of-core GGUF layer-streaming LLM engine)"
-repository = "https://github.com/kleinbem/layerstream-plugin"
+repository = "https://github.com/Mesh-LLM/layerstream-plugin"
 
 [lints.clippy]
 unwrap_used = "warn"

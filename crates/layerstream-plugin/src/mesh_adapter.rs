@@ -126,6 +126,18 @@ impl BackendHandle {
     }
 }
 
+/// Serialize the static packaged `PluginManifest` JSON for `mesh-llm` command-plugin probing
+/// (`--print-package-manifest`) and `plugin-manifest.json` release packaging.
+pub fn package_manifest_json() -> Result<String> {
+    let manifest = mesh_llm_plugin::plugin_manifest()
+        .item(capability("endpoint:inference"))
+        .item(capability("endpoint:inference/openai_compatible"))
+        .item(capability("backend:layerstream"))
+        .item(capability("backend:ssd-layer-streaming"))
+        .build();
+    mesh_llm_plugin::package_manifest_json(&manifest)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "adapter entrypoint forwards explicit CLI/runtime flags"
@@ -482,5 +494,13 @@ mod tests {
             manifest.endpoints[0].protocol.as_deref(),
             Some("openai_compatible")
         );
+    }
+
+    #[test]
+    fn package_manifest_json_serializes_valid_object() {
+        let raw = package_manifest_json().expect("serialize package manifest");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("valid package manifest json");
+        assert!(parsed.is_object(), "expected JSON object, got {parsed}");
     }
 }

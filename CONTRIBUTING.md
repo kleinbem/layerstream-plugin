@@ -77,18 +77,17 @@ LAYERSTREAM_TEST_GGUF=/path/to/model.gguf LAYERSTREAM_TEST_GPU=1 \
 
 Pull requests run [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
 [`.github/workflows/python-wheels.yml`](.github/workflows/python-wheels.yml),
-[`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml),
-and [`.github/workflows/fleet-lint.yaml`](.github/workflows/fleet-lint.yaml):
+and [`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml):
 
 | Job | What it checks |
 | --- | --- |
-| `check` | Version & `llama.cpp` pin sync, 2,000 LoC cap, `rustfmt`, opt-in patch check, `clippy -D warnings`, workspace tests, `cargo doc -D warnings`, Vulkan dynamic-backends release smoke archive |
+| `check` | Version & `llama.cpp` pin sync, 2,000 LoC cap, `rustfmt`, opt-in patch check, `clippy -D warnings`, workspace tests, `cargo doc -D warnings`, Vulkan dynamic-backends release smoke archive (`--print-package-manifest` / `plugin-manifest.json`) |
 | `plugin-protocol` | Mesh-LLM v3 IPC protocol & lifecycle tests on macOS (Unix socket) and Windows (named pipe) |
 | `asan-ubsan` / `tsan` | C++20 `stream_engine.cpp` parity tests under ASan+UBSan and TSan |
-| `audit` | `cargo-audit` across all 3 `Cargo.lock` files + `cargo-deny` (`deny.toml`) |
+| `audit` | `cargo-audit` across all 3 `Cargo.lock` files, `cargo-deny` (`deny.toml`), `osv-scanner`, and `zizmor --offline` workflow audit |
 | `binary-size` | Stripped release binary (`<= 14,000 KB`) and `--version` cold-start (`<= 250 ms`) budgets |
 | `coverage` / `coverage-cpp` / `coverage-rust-core` | Per-crate Rust and per-file C++ coverage gates |
-| `nix-check` | `nix fmt -- --ci` and evaluation of all 7 devShell derivations |
+| `nix-check` | `nix fmt -- --ci`, evaluation of all 7 devShell derivations, and `actionlint` |
 | `Python Wheels` / `Node Bindings` | `ruff`, `pyright`, `biome`, `tsc`, native wheel/addon builds, ELF audit, unit tests |
 
 ## Project Conventions

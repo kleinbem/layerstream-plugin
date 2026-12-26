@@ -2,7 +2,7 @@
 
 Pure-Rust Hugging Face GGUF model discovery, hardware-aware quant recommendation, and resumable multi-shard downloader.
 
-Extracted from [`layerstream-plugin`](https://github.com/kleinbem/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies.
+Extracted from [`layerstream-plugin`](https://github.com/Mesh-LLM/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies.
 
 ## Features
 

@@ -5,12 +5,12 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kleinbem/layerstream-plugin.git",
+    "url": "git+https://github.com/Mesh-LLM/layerstream-plugin.git",
     "directory": "bindings/node"
   },
-  "homepage": "https://github.com/kleinbem/layerstream-plugin",
+  "homepage": "https://github.com/Mesh-LLM/layerstream-plugin",
   "bugs": {
-    "url": "https://github.com/kleinbem/layerstream-plugin/issues"
+    "url": "https://github.com/Mesh-LLM/layerstream-plugin/issues"
   },
   "keywords": [
     "llm",

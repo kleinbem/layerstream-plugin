@@ -40,7 +40,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             features: "--features vulkan,dynamic-backends"
             archive: tar.gz
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             features: "--features metal"
             archive: tar.gz
@@ -146,6 +146,7 @@ jobs:
           root="${stable}/layerstream"
           mkdir -p "$root"
           cp target/release/layerstream-plugin "$root/layerstream"
+          ./target/release/layerstream-plugin --print-package-manifest > "$root/plugin-manifest.json"
           for lib in target/release/libggml*.so* target/release/libllama*.so* target/release/libggml*.dylib target/release/libllama*.dylib; do
             [ -e "$lib" ] && cp "$lib" "$root/"
           done
@@ -169,7 +170,9 @@ jobs:
           sha256sum "${versioned}.tar.gz" > "${versioned}.tar.gz.sha256"
           mkdir -p smoke-extract
           tar xzf "${stable}.tar.gz" -C smoke-extract
+          test -f smoke-extract/layerstream/plugin-manifest.json
           ./smoke-extract/layerstream/layerstream --help
+          ./smoke-extract/layerstream/layerstream --print-package-manifest > /dev/null
 
       - name: Package and smoke-test Windows plugin archive
         if: matrix.archive == 'zip'
@@ -181,6 +184,8 @@ jobs:
           $root = "$stable\layerstream"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           Copy-Item target\release\layerstream-plugin.exe "$root\layerstream.exe"
+          .\target\release\layerstream-plugin.exe --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem target\release\*.dll -ErrorAction SilentlyContinue | Copy-Item -Destination "$root"
           Copy-Item plugin.toml "$root\plugin.toml"
           Copy-Item README.md "$root\README.md"
@@ -192,7 +197,11 @@ jobs:
           "$hash  $stable.zip" | Out-File -Encoding ascii "$stable.zip.sha256"
           "$hash  $versioned.zip" | Out-File -Encoding ascii "$versioned.zip.sha256"
           Expand-Archive -Path "$stable.zip" -DestinationPath "smoke-extract" -Force
+          if (-not (Test-Path "smoke-extract\layerstream\plugin-manifest.json")) { throw "missing plugin-manifest.json" }
           .\smoke-extract\layerstream\layerstream.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\smoke-extract\layerstream\layerstream.exe --print-package-manifest | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -226,7 +235,7 @@ jobs:
             manylinux: "2_34"
             vulkan_sdk: "/opt/vk"
             args: "--auditwheel skip --locked --release --out dist --features vulkan,dynamic-backends"
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             container: ""
             manylinux: ""
@@ -483,7 +492,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             napi_triple: linux-arm64-gnu
             features: ""
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             napi_triple: darwin-arm64
             features: "metal"

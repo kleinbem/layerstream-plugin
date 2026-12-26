@@ -2,7 +2,7 @@
 
 Pure-Rust JSON Schema & RFC 8259 JSON-object to `llama.cpp` GBNF grammar compiler.
 
-Extracted from [`layerstream-plugin`](https://github.com/kleinbem/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies — only `serde_json` and `thiserror`.
+Extracted from [`layerstream-plugin`](https://github.com/Mesh-LLM/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies — only `serde_json` and `thiserror`.
 
 ## Supported JSON Schema features
 

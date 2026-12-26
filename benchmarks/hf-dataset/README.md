@@ -29,7 +29,7 @@ configs:
 
 # Out-of-Core NVMe Layer Streaming on an 8 GB Jetson Orin Nano: 5-Engine Hardware Benchmark Dataset
 
-**Source code & `v0.6.3` release:** [github.com/kleinbem/layerstream-plugin](https://github.com/kleinbem/layerstream-plugin) ([`v0.6.3` releases](https://github.com/kleinbem/layerstream-plugin/releases/tag/v0.6.3) · [engineering details](https://github.com/kleinbem/layerstream-plugin/blob/main/docs/DETAILS.md)) · **Interactive Gradio + MCP Explorer:** [kleinbem/layerstream-benchmarks Space](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) · **Collection:** [LayerStream Edge LLM Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46)
+**Source code & `v0.6.3` release:** [github.com/Mesh-LLM/layerstream-plugin](https://github.com/Mesh-LLM/layerstream-plugin) ([`v0.6.3` releases](https://github.com/Mesh-LLM/layerstream-plugin/releases/tag/v0.6.3) · [engineering details](https://github.com/Mesh-LLM/layerstream-plugin/blob/main/docs/DETAILS.md)) · **Interactive Gradio + MCP Explorer:** [kleinbem/layerstream-benchmarks Space](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) · **Collection:** [LayerStream Edge LLM Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46)
 
 Reproducible benchmark dataset (**211 normalized runs, 88 columns** in Parquet + JSON + JSONL, plus reproduction scripts in `scripts/`). **185 bare-metal runs** compare **five** inference approaches on an **8 GB NVIDIA Jetson Orin Nano** running oversized dense and sparse MoE models (**7B MoE, 14B at 8.37 GiB, 30B-A3B MoE at 17.3 GiB, and 32B at 18.49 GiB — 2.53× total system RAM**):
 
@@ -139,7 +139,7 @@ Every Orin row was measured directly on bare metal with `VmHWM` peak RSS, `/proc
 
 ## 5. Large Discrete GPU: RTX PRO 6000 Blackwell 96 GB (Colab G4)
 
-26 rows (`hardware_id = colab-g4-rtx-pro-6000-96gb-cuda`, round `g4_rtx_pro_6000_v064`, workload `long_prompt_3k`), used to tune the discrete-GPU profile in [PR #142](https://github.com/kleinbem/layerstream-plugin/pull/142). Each row has the same ~3k-token prompt at temperature 0. The wheel rows come from `layerstream` `v0.6.4`. The branch rows come from a source build of #142 (Nix `.#cuda`, host driver 580.82.07).
+26 rows (`hardware_id = colab-g4-rtx-pro-6000-96gb-cuda`, round `g4_rtx_pro_6000_v064`, workload `long_prompt_3k`), used to tune the discrete-GPU profile in [PR #142](https://github.com/Mesh-LLM/layerstream-plugin/pull/142). Each row has the same ~3k-token prompt at temperature 0. The wheel rows come from `layerstream` `v0.6.4`. The branch rows come from a source build of #142 (Nix `.#cuda`, host driver 580.82.07).
 
 **Caveat:** the Colab VM has 176 GB RAM, so GGUF reads for streamed layers mostly hit the page cache. Decode and prefill rates here are not disk-bound and don't compare with the Orin NVMe rows. The Space shows these rows when the Hardware filter is set to `colab-g4-rtx-pro-6000-96gb-cuda` or `all`.
 
