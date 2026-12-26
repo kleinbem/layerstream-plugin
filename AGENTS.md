@@ -1,6 +1,6 @@
 # layerstream-plugin
 
-Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE server, Mesh-LLM v3 plugin, C ABI (`layerstream-ffi`), and native Python 3.15+ / Node.js 26+ SDKs.
+Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE server, Mesh-LLM v3 plugin, C ABI (`layerstream-ffi`), and native Python 3.12+ / Node.js 22+ SDKs.
 
 ## Layout
 
@@ -10,16 +10,16 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 | `crates/layerstream-ffi/` | C ABI shared/static library (`cdylib` + `staticlib`) and C11/C++ header (`crates/layerstream-ffi/include/layerstream.h`) for Go, C/C++, Swift, C#, and Zig. |
 | `crates/layerstream-server/` | Axum OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/unload`, `/v1/chat/completions`, `/v1/completions`) and constant-time Bearer/worker auth. |
 | `crates/layerstream-plugin/` | Standalone CLI (`serve`, `plugin`, `check`, `pull`, `inspect`, `recommend`, `tune`, `--print-package-manifest`) and `WorkerCoordinator` process-isolated GPU worker for 0 MB idle VRAM. |
-| `bindings/python/` | `layerstream` PyPI package (`PyO3` `abi3-py315`, `maturin`, bundled Vulkan + all CPU SIMD variants on Linux `manylinux_2_34`, Metal on macOS 15+). |
-| `bindings/python-cuda13/` | `layerstream-cuda13` companion PyPI wheel (`libggml-cuda.so` for CUDA 13.5+, `sm_80+`, `manylinux_2_34` `x86_64` & `aarch64`). |
-| `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=26`, `ES2024`) SDK and TypeScript definitions. |
+| `bindings/python/` | `layerstream` PyPI package (`PyO3` `abi3-py312`, `maturin`, bundled Vulkan + all CPU SIMD variants on Linux `manylinux_2_34` / Windows x64, Metal on macOS 15+). |
+| `bindings/python-cuda13/` | `layerstream-cuda13` companion PyPI wheel & standalone tarball (`libggml-cuda.so` for CUDA 13.5+, `sm_80+`, `manylinux_2_34` `x86_64` & `aarch64`). |
+| `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=22`, `ES2024`, Vulkan on Linux/Windows, Metal on macOS 15+) SDK and TypeScript definitions. |
 | `xtask/` | Zero-dependency pure-Rust task runner (`cargo xtask ...`). |
 | `docs/` | Architecture map (`docs/architecture.md`), hardware benchmarks (`docs/DETAILS.md`), and upstream `llama.cpp` tracking (`docs/UPSTREAM_LLAMA_CPP.md`). |
 | `flake.nix` | Nix devShells (`default`, `python`, `node`, `cuda`) pinning `llama-cpp-src`. |
 
 ## Conventions & Floors
 
-- **Newest-only stack:** Rust Edition 2024 (`rust-version = "1.99"`), C++23, Python `>=3.15` (`abi3-py315`, `pathlib`, `pyright strict`, Ruff), Linux `manylinux_2_34` (`glibc >= 2.34`), CUDA `13.5+` toolkit (runs on `driver >= 580` through CUDA minor-version compatibility, `sm_80+`), macOS `15.0+` Apple Silicon only, Node.js `>=26` (pure ESM).
+- **Modern stack floors:** Rust Edition 2024 (`rust-version = "1.99"`), C++23, Python `>=3.12` (`abi3-py312`, `pathlib`, `pyright strict`, Ruff), Linux `manylinux_2_34` (`glibc >= 2.34`), CUDA `13.5+` toolkit (runs on `driver >= 580` through CUDA minor-version compatibility, `sm_80+`), macOS `15.0+` Apple Silicon only, Node.js `>=22` (pure ESM).
 - **Zero-patch `llama.cpp`:** Never fork or patch `llama.cpp` directly. Keep all integration inside `crates/layerstream-core/cpp/` (isolating internal `llama-model.h` access in `llama_compat.hpp`), track upstream PRs/issues in `docs/UPSTREAM_LLAMA_CPP.md`, and keep `flake.nix`, `flake.lock`, and `.github/workflows/*.yml` pinned to the same `llama.cpp` `master` commit SHA (`cargo xtask check-versions`).
 - **Rust safety & lints:** Enforced via `[workspace.lints.clippy]` (`unwrap_used`, `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`, `allow_attributes`, `allow_attributes_without_reason`, `wildcard_imports`, `redundant_clone`, `dbg_macro`, `todo`) with `-D warnings` — no `.unwrap()` in production code and every `unsafe` block/impl requires a `// SAFETY:` comment.
 - **7 synced version manifests:** `Cargo.toml`, `plugin.toml`, `bindings/python/Cargo.toml`, `bindings/python/pyproject.toml`, `bindings/python-cuda13/pyproject.toml`, `bindings/node/Cargo.toml`, and `bindings/node/package.json` must match (`cargo xtask check-versions` / `cargo xtask bump X.Y.Z`).

@@ -1,12 +1,14 @@
-"""In-process OpenAI-compatible sync (`OpenAI`) & async (`AsyncOpenAI`) clients (Python 3.15+)."""
+"""In-process OpenAI-compatible sync (`OpenAI`) & async (`AsyncOpenAI`) clients (Python 3.12+)."""
 
+from __future__ import annotations
+
+import asyncio
 import threading
+import time
+import uuid
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Unpack, overload
-lazy import asyncio
-lazy import time
-lazy import uuid
 
 from ._layerstream import build_chat_completion_dict
 from ._openai_types import (

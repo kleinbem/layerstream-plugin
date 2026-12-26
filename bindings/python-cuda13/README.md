@@ -9,3 +9,5 @@ pip install "layerstream[cuda]"
 ```
 
 When installed alongside `layerstream`, `layerstream` automatically preloads `nvidia-cuda-runtime` and `nvidia-cublas` (`nvidia.cu13`) from your Python environment, registers `CUDA0` ahead of the bundled Vulkan fallback, and activates `cudaHostAlloc` + `cudaMemcpyAsync` overlapped NVMe-to-VRAM layer streaming.
+
+For standalone CLI / `mesh-llm` plugin users on Linux NVIDIA (`x86_64` or Jetson Orin / DGX Spark `aarch64`), GitHub Releases also ship a companion `layerstream-cuda13-<target>.tar.gz` archive containing `libggml-cuda.so` — extract it alongside the `layerstream` binary (or set `LAYERSTREAM_BACKEND_DIR` to the extracted directory).

@@ -644,16 +644,27 @@ fn main() {
         "ggml-blas",
         "ggml-base",
     ];
-    for name in ordered_names {
+    let has_static_archive = |name: &str| {
         let unix_archive = format!("lib{name}.a");
         let win_archive = format!("{name}.lib");
-        if libs.iter().any(|p| {
+        libs.iter().any(|p| {
             matches!(
                 p.file_name().and_then(|f| f.to_str()),
                 Some(f) if f == unix_archive || f == win_archive
             )
-        }) {
+        })
+    };
+    for name in ordered_names {
+        if has_static_archive(name) {
             println!("cargo:rustc-link-lib=static={name}");
+            // Static ggml-vulkan embeds runtime shader compilation via shaderc.
+            if name == "ggml-vulkan" && use_vulkan {
+                if has_static_archive("ggml-vulkan-shaderc-combined") {
+                    println!("cargo:rustc-link-lib=static=ggml-vulkan-shaderc-combined");
+                } else if has_static_archive("shaderc_combined") {
+                    println!("cargo:rustc-link-lib=static=shaderc_combined");
+                }
+            }
         }
     }
 

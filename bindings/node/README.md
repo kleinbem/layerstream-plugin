@@ -2,7 +2,7 @@
 
 Native Node-API (`napi-rs`) & TypeScript SDK for [`layerstream-core`](https://github.com/Mesh-LLM/layerstream-plugin/tree/main/crates/layerstream-core): an out-of-core GGUF layer-streaming inference engine backed by unpatched `llama.cpp`, `O_DIRECT` / `F_NOCACHE` async ping-pong GPU streaming, auto-sized hybrid residency, sparse MoE TinyLFU expert caching, and speculative decoding.
 
-Zero runtime npm dependencies, dual ESM + CommonJS exports, full `AbortSignal` mid-prefill/mid-decode cancellation, `Symbol.asyncDispose` (`await using`), and `isolatedWorker: true` for true 0 MB GPU / CUDA / Vulkan / Metal driver context handoff.
+Zero runtime npm dependencies, Node.js `>= 22` LTS support, dual ESM + CommonJS exports, prebuilt GPU addons (Vulkan on Linux `x64`/`arm64` & Windows `x64`, Metal on macOS `arm64`), full `AbortSignal` mid-prefill/mid-decode cancellation, `Symbol.asyncDispose` (`await using` on Node `>= 24`), and `isolatedWorker: true` for true 0 MB GPU / CUDA / Vulkan / Metal driver context handoff.
 
 ## Quickstart
 

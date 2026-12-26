@@ -23,21 +23,25 @@ if (mem) {
 }
 
 const t0 = performance.now();
-await using model = await AutoModel.fromPretrained(modelSpec, {
+const model = await AutoModel.fromPretrained(modelSpec, {
   draftModel,
   isolatedWorker: true,
 });
-const loadSec = ((performance.now() - t0) / 1000).toFixed(2);
-const stats = await model.stats();
-console.log(
-  `Loaded in ${loadSec}s | ${stats.residentLayers}/${stats.nLayers} resident, ${stats.streamedLayers} streamed, gpu=${stats.usingGpu}\n`,
-);
+try {
+  const loadSec = ((performance.now() - t0) / 1000).toFixed(2);
+  const stats = await model.stats();
+  console.log(
+    `Loaded in ${loadSec}s | ${stats.residentLayers}/${stats.nLayers} resident, ${stats.streamedLayers} streamed, gpu=${stats.usingGpu}\n`,
+  );
 
-for await (const chunk of await model.chat([{ role: "user", content: prompt }], {
-  stream: true,
-  maxTokens: 128,
-  temperature: 0,
-})) {
-  process.stdout.write(chunk);
+  for await (const chunk of await model.chat([{ role: "user", content: prompt }], {
+    stream: true,
+    maxTokens: 128,
+    temperature: 0,
+  })) {
+    process.stdout.write(chunk);
+  }
+  process.stdout.write("\n");
+} finally {
+  await model.close();
 }
-process.stdout.write("\n");
