@@ -87,7 +87,7 @@ and [`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml)
 | `audit` | `cargo-audit` across all 3 `Cargo.lock` files, `cargo-deny` (`deny.toml`), `osv-scanner`, and `zizmor --offline` workflow audit |
 | `binary-size` | Stripped release binary (`<= 14,000 KB`) and `--version` cold-start (`<= 250 ms`) budgets |
 | `coverage` / `coverage-cpp` / `coverage-rust-core` | Per-crate Rust and per-file C++ coverage gates |
-| `nix-check` | `nix fmt -- --ci`, evaluation of all 7 devShell derivations, and `actionlint` |
+| `nix-check` | `nix fmt -- --ci`, evaluation of all 7 devShell derivations, `actionlint`, and full-history `gitleaks` secret scan |
 | `Python Wheels` / `Node Bindings` | `ruff`, `pyright`, `biome`, `tsc`, native wheel/addon builds, ELF audit, unit tests |
 
 ## Project Conventions
