@@ -273,7 +273,7 @@ namespace ls_internal {
 void ensure_llama_initialized() {
     std::call_once(g_llama_init_once, []() {
         // Workaround: CUDA graphs hang sm_120 channels under sustained load and churn on sparse MoE
-        // pointer updates (tracking: kleinbem/layerstream-plugin#5, upstream: ggml-org/llama.cpp#27330).
+        // pointer updates (upstream: ggml-org/llama.cpp#27330).
 #ifdef _WIN32
         _putenv_s("GGML_CUDA_DISABLE_GRAPHS", "1");
 #else
