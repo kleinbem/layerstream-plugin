@@ -217,6 +217,18 @@ def main() -> None:
     if not args.results_dir.is_dir():
         raise SystemExit(f"Results directory does not exist: {args.results_dir}")
 
+    pa: Any = None
+    pq: Any = None
+    try:
+        import pyarrow as _pa
+        import pyarrow.parquet as _pq
+
+        pa = _pa
+        pq = _pq
+    except ImportError as exc:
+        if args.require_parquet:
+            raise SystemExit("pyarrow is required when --require-parquet is set") from exc
+
     records = collect_records(args.results_dir)
     if args.strict_clean_host:
         dirty = find_dirty_swap_records(records)
@@ -241,16 +253,11 @@ def main() -> None:
     print(f"Wrote JSONL -> {jsonl_path}")
 
     parquet_path = data_dir / "train-00000-of-00001.parquet"
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
+    if pa is not None and pq is not None:
         table = pa.Table.from_pylist(records)
         pq.write_table(table, parquet_path)
         print(f"Wrote Parquet -> {parquet_path}")
-    except ImportError as exc:
-        if args.require_parquet:
-            raise SystemExit("pyarrow is required when --require-parquet is set") from exc
+    else:
         parquet_path.unlink(missing_ok=True)
         print("pyarrow not installed; skipped Parquet export (JSON/JSONL written).")
 

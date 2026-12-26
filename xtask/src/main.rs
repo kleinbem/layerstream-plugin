@@ -300,10 +300,16 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
 fn cmd_check_loc(root: &Path) -> Result<(), String> {
     let git_out = Command::new("git")
         .current_dir(root)
-        .args(["ls-files", "*.rs", "*.cpp", "*.hpp", "*.py", "*.js", "*.ts"])
+        .args([
+            "ls-files", "-z", "*.rs", "*.cpp", "*.hpp", "*.py", "*.js", "*.ts",
+        ])
         .output();
-    let stdout = match git_out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+    let files: Vec<String> = match git_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
         _ => {
             let jj_out = Command::new("jj")
                 .current_dir(root)
@@ -322,18 +328,24 @@ fn cmd_check_loc(root: &Path) -> Result<(), String> {
             if !jj_out.status.success() {
                 return Err("git ls-files and jj file list returned non-zero status".to_string());
             }
-            String::from_utf8_lossy(&jj_out.stdout).into_owned()
+            String::from_utf8_lossy(&jj_out.stdout)
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
         }
     };
     let mut bad = Vec::new();
-    for rel in stdout.lines().filter(|l| !l.is_empty()) {
+    for rel in &files {
         let path = root.join(rel);
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("failed to read {rel}: {e}")),
         };
         let lines = count_lines(&bytes);
         if lines > 2000 {
-            bad.push((lines, rel.to_string()));
+            bad.push((lines, rel.clone()));
         }
     }
     if !bad.is_empty() {

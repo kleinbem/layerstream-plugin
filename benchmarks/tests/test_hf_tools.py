@@ -611,6 +611,42 @@ def test_export_hf_dataset_rejects_missing_results_dir_without_overwriting(tmp_p
     assert json_path.read_text(encoding="utf-8") == sentinel
 
 
+def test_export_hf_dataset_require_parquet_fails_before_writing_json(tmp_path: Path) -> None:
+    out_dir = tmp_path / "hf-dataset"
+    data_dir = out_dir / "data"
+    data_dir.mkdir(parents=True)
+    sentinel = '[{"keep": true}]\n'
+    json_path = data_dir / "benchmarks.json"
+    json_path.write_text(sentinel, encoding="utf-8")
+
+    # Block pyarrow import in the child process to verify fail-before-write semantics.
+    blocker_dir = tmp_path / "block_pyarrow"
+    blocker_dir.mkdir()
+    (blocker_dir / "pyarrow.py").write_text(
+        'raise ImportError("blocked for test")\n', encoding="utf-8"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(blocker_dir)
+
+    proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "export_hf_dataset.py"),
+            "--results-dir",
+            str(BENCHMARKS_DIR / "results"),
+            "--out-dir",
+            str(out_dir),
+            "--require-parquet",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert json_path.read_text(encoding="utf-8") == sentinel
+
+
 def test_hf_estimator_bounds_deeply_nested_gguf_arrays() -> None:
     est = _load_module("layerstream_hf_estimator_depth_test", BENCHMARKS_DIR / "hf_estimator.py")
     # Build a valid GGUF header with a scalar KV followed by 1,200 nested 1-element arrays.

@@ -189,8 +189,8 @@ print(
 ### Bare-Metal Reproduction
 
 ```bash
-# Reproduce full clean-host Round 12 suite into a fresh output directory (includes physical zram guard)
-cargo xtask bench-round --bin target/release/examples/bench --models-dir /mnt/models --out-dir benchmarks/results/round12_repro --round r12
+# Reproduce full clean-host Round 12 suite into a fresh output directory outside benchmarks/results (includes physical zram guard)
+cargo xtask bench-round --bench target/release/examples/bench --models-dir /mnt/models --out-dir /tmp/round12_repro --round r12
 cargo run --release -p layerstream-core --example bench --features cuda -- \
   --model Qwen2.5-14B-Instruct-Q4_K_M.gguf \
   --draft-model qwen2.5-0.5b-instruct-q4_k_m.gguf \
