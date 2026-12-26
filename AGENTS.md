@@ -6,14 +6,15 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 
 | Path | What lives here |
 |---|---|
-| `crates/layerstream-core/` | Rust core (`O_DIRECT` + `io_uring` I/O, GGUF parser, HF cache, GBNF grammar, residency, Rust sampler) + zero-patch C++20 `llama.cpp` shim (`cpp/`, with all `llama-model.h` access isolated in `llama_compat.hpp`). |
-| `crates/layerstream-ffi/` | C ABI shared/static library (`cdylib` + `staticlib`) and C11/C++ header (`include/layerstream.h`) for Go, C/C++, Swift, C#, and Zig. |
+| `crates/layerstream-core/` | Rust core (`O_DIRECT` + `io_uring` I/O, GGUF parser, HF cache, GBNF grammar, residency, Rust sampler) + zero-patch C++20 `llama.cpp` shim (`crates/layerstream-core/cpp/`, with all `llama-model.h` access isolated in `crates/layerstream-core/cpp/llama_compat.hpp`). |
+| `crates/layerstream-ffi/` | C ABI shared/static library (`cdylib` + `staticlib`) and C11/C++ header (`crates/layerstream-ffi/include/layerstream.h`) for Go, C/C++, Swift, C#, and Zig. |
 | `crates/layerstream-server/` | Axum OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/unload`, `/v1/chat/completions`, `/v1/completions`) and constant-time Bearer/worker auth. |
 | `crates/layerstream-plugin/` | Standalone CLI (`serve`, `plugin`, `check`, `pull`, `inspect`, `recommend`, `tune`, `--print-package-manifest`) and `WorkerCoordinator` process-isolated GPU worker for 0 MB idle VRAM. |
 | `bindings/python/` | `layerstream` PyPI package (`PyO3` `abi3-py315`, `maturin`, bundled Vulkan + all CPU SIMD variants on Linux `manylinux_2_34`, Metal on macOS 15+). |
 | `bindings/python-cuda13/` | `layerstream-cuda13` companion PyPI wheel (`libggml-cuda.so` for CUDA 13.5+, `sm_80+`, `manylinux_2_34` `x86_64` & `aarch64`). |
 | `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=26`, `ES2024`) SDK and TypeScript definitions. |
 | `xtask/` | Zero-dependency pure-Rust task runner (`cargo xtask ...`). |
+| `docs/` | Architecture map (`docs/architecture.md`), hardware benchmarks (`docs/DETAILS.md`), and upstream `llama.cpp` tracking (`docs/UPSTREAM_LLAMA_CPP.md`). |
 | `flake.nix` | Nix devShells (`default`, `python`, `node`, `cuda`) pinning `llama-cpp-src`. |
 
 ## Conventions & Floors
