@@ -1,0 +1,335 @@
+//! OpenAI-compatible HTTP routes (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`)
+//! with SSE streaming, tool-call & thinking extraction, client-disconnect cancellation, and
+//! lazy 0-VRAM idle residency.
+
+mod auth;
+mod chat;
+mod completions;
+mod sse;
+mod state;
+
+pub use auth::{
+    WORKER_TOKEN_HEADER, api_error, build_router_with_api_key, build_router_with_token,
+    with_api_key_auth,
+};
+pub use state::{AppState, LoadedPair, ServerConfig};
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+use crate::registry::{ModelEntry, ModelRegistry};
+
+use chat::chat_completions;
+use completions::text_completions;
+use state::unix_now;
+
+pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/unload", post(unload_model))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(text_completions))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn unload_model(State(state): State<AppState>) -> impl IntoResponse {
+    let unloaded = state.residency.evict_now().await;
+    if unloaded {
+        tracing::info!("unloaded layerstream model via /v1/unload");
+    }
+    Json(json!({
+        "unloaded": unloaded,
+        "loaded": state.residency.is_loaded(),
+        "worker_isolated": false,
+    }))
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(err) = state.loading_error() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "status": "error",
+                "error": err,
+                "models": state.model_count(),
+                "loaded": state.residency.is_loaded(),
+            })),
+        )
+            .into_response();
+    }
+    if let Some(status) = state.loading_status() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "loading",
+                "detail": status,
+                "models": state.model_count(),
+                "loaded": false,
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "status": "ok",
+        "models": state.model_count(),
+        "loaded": state.residency.is_loaded(),
+    }))
+    .into_response()
+}
+
+pub fn models_list_json(registry: &ModelRegistry) -> Value {
+    let now = unix_now();
+    let data: Vec<Value> = registry
+        .list()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "object": "model",
+                "created": now,
+                "owned_by": "layerstream",
+                "workload_class": "causal_generation",
+                "availability": "loadable",
+                "meta": {
+                    "architecture": entry.meta.architecture,
+                    "n_layers": entry.meta.n_layers,
+                    "context_length": entry.meta.context_length,
+                    "file_bytes": entry.meta.total_file_bytes,
+                }
+            })
+        })
+        .collect();
+
+    json!({
+        "object": "list",
+        "data": data,
+    })
+}
+
+async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
+    let payload = models_list_json(&state.registry.read());
+    Json(payload)
+}
+
+pub(crate) fn resolve_model(
+    state: &AppState,
+    requested: Option<&str>,
+) -> std::result::Result<ModelEntry, Box<Response>> {
+    if let Some(err) = state.loading_error() {
+        return Err(Box::new(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("background model download failed: {err}"),
+        )));
+    }
+    if let Some(status) = state.loading_status() {
+        return Err(Box::new(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("model is still downloading: {status}"),
+        )));
+    }
+    let registry = state.registry.read();
+    if let Some(id) = requested {
+        if let Some(entry) = registry.get(id) {
+            return Ok(entry.clone());
+        }
+        return Err(Box::new(api_error(
+            StatusCode::NOT_FOUND,
+            format!("model '{id}' not found in layerstream registry"),
+        )));
+    }
+    registry.first().cloned().ok_or_else(|| {
+        Box::new(api_error(
+            StatusCode::NOT_FOUND,
+            "no models configured in layerstream",
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use axum::response::sse::Event;
+    use layerstream_core::KvCacheType;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    use crate::parse::IncomingChatMessage;
+    use crate::registry::ModelRegistry;
+
+    use super::sse::send_sse_event;
+    use super::{AppState, ServerConfig, resolve_model};
+
+    #[test]
+    fn chat_message_accepts_text_parts_and_rejects_multimodal_parts() {
+        let ok_msg = IncomingChatMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "world"}
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        let converted = ok_msg.to_chat_message().unwrap();
+        assert_eq!(converted.content, "hello\nworld");
+
+        let bad_msg = IncomingChatMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "describe this"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        let err = bad_msg.to_chat_message().unwrap_err();
+        assert!(err.contains("image_url"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn app_state_shutdown_cancels_active_and_late_requests_and_reaper_skips_zero_timeout() {
+        let cfg = ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 2048,
+            n_batch: 256,
+            n_threads: 1,
+            resident_layers: None,
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::F16,
+            use_gpu: false,
+            prefer_direct_io: false,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: false,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        };
+        let state = AppState::new(cfg);
+
+        assert!(state.spawn_reaper().is_none());
+        assert_eq!(state.model_count(), 0);
+        assert!(state.registry_snapshot().is_empty());
+
+        let active_flag = Arc::new(AtomicBool::new(false));
+        let _guard = state.register_active_cancel(active_flag.clone());
+        assert!(!active_flag.load(Ordering::SeqCst));
+
+        state.request_shutdown();
+        assert!(active_flag.load(Ordering::SeqCst));
+
+        // Registering a cancel flag after shutdown immediately marks it cancelled.
+        let late_flag = Arc::new(AtomicBool::new(false));
+        let _late_guard = state.register_active_cancel(late_flag.clone());
+        assert!(late_flag.load(Ordering::SeqCst));
+
+        // Loading status / error transitions and resolve_model error paths.
+        state.set_loading_status(Some("downloading".to_string()));
+        assert!(resolve_model(&state, None).is_err());
+        state.set_loading_failed("network error".to_string());
+        assert!(state.loading_status().is_none());
+        assert!(resolve_model(&state, None).is_err());
+        state.set_loading_error(None);
+        assert!(resolve_model(&state, Some("missing")).is_err());
+        assert!(resolve_model(&state, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_sse_event_unblocks_on_shutdown_when_channel_full() {
+        let state = AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 2048,
+            n_batch: 256,
+            n_threads: 1,
+            resident_layers: None,
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::F16,
+            use_gpu: false,
+            prefer_direct_io: false,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: false,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        });
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Ok(Event::default().data("fill"))).await.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut shutdown_rx = state.subscribe_shutdown();
+
+        // Closed receiver returns false immediately.
+        let (tx_closed, rx_closed) = mpsc::channel(1);
+        drop(rx_closed);
+        let cancel_closed = cancel.clone();
+        let mut shutdown_rx_closed = shutdown_rx.clone();
+        let sent_closed = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx_closed,
+                Event::default().data("closed"),
+                &cancel_closed,
+                &mut shutdown_rx_closed,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent_closed);
+
+        // Pre-cancelled flag returns false before blocking.
+        let (tx_precancel, _rx_precancel) = mpsc::channel(1);
+        let cancel_pre = Arc::new(AtomicBool::new(true));
+        let mut shutdown_rx_pre = shutdown_rx.clone();
+        let sent_pre = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx_precancel,
+                Event::default().data("precancel"),
+                &cancel_pre,
+                &mut shutdown_rx_pre,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent_pre);
+
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state_bg.request_shutdown();
+        });
+        let sent = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx,
+                Event::default().data("blocked"),
+                &cancel,
+                &mut shutdown_rx,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent);
+        drop(rx);
+    }
+}
