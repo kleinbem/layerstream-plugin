@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     llama-cpp-src = {
-      url = "github:ggml-org/llama.cpp/309dc3403ad7ce504ef0dec3d3cae079d08e0616";
+      url = "github:ggml-org/llama.cpp/525dba5653262812d0a607e9ef1d81a9c74a2fee";
       flake = false;
     };
   };
@@ -110,7 +110,6 @@
                     pytest-cov
                     pytest-timeout
                     hypothesis
-                    pip
                     setuptools
                   ]
                 ))
@@ -118,7 +117,6 @@
                 ruff
                 pyright
                 uv
-                pip-audit
               ]);
 
             LLAMA_CPP_DIR = "${llama-cpp-src}";

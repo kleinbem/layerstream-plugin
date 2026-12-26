@@ -35,5 +35,5 @@
 
 ## Maintenance Workflow
 
-- `.github/workflows/maintain.yml` opens weekly fast-forward PRs tracking `ggml-org/llama.cpp` `master`.
-- When bumping the pin in `flake.nix`, verify that the newly pinned commit contains an upstream fix before removing its workaround in `llama_compat.hpp` (retain `clear_model_no_alloc()` until `#32893` is in the pinned commit).
+- `.github/workflows/maintain.yml` runs a weekly read-only upstream drift check tracking `ggml-org/llama.cpp` `master`, `Mesh-LLM/mesh-llm` (`mesh-llm-plugin`), and `nixpkgs` in `flake.lock`.
+- When bumping the pin in `flake.nix`, sync `flake.lock` and all `.github/workflows/*.yml` checkouts (`cargo xtask check-versions`), verify opt-in patches under `patches/llama.cpp/` still apply cleanly, and confirm that the newly pinned commit contains an upstream fix before removing its workaround in `llama_compat.hpp` (retain `clear_model_no_alloc()` until `#32893` is in the pinned commit).

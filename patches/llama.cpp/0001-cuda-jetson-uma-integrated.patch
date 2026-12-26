@@ -15,7 +15,7 @@ no-link: no active upstream re-enablement PR exists yet; kept as opt-in overlay.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -403,7 +403,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -433,7 +433,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
          info.default_tensor_split[id] = total_vram;
          total_vram += device_vram;
