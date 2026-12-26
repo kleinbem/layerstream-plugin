@@ -131,6 +131,8 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
           Remove-Item -Force vulkan-sdk.exe
           $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
@@ -313,6 +315,8 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
           Remove-Item -Force vulkan-sdk.exe
           $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
@@ -599,6 +603,8 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
           Remove-Item -Force vulkan-sdk.exe
           $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName

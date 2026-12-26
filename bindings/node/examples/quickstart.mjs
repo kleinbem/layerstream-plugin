@@ -43,5 +43,5 @@ try {
   }
   process.stdout.write("\n");
 } finally {
-  await model.close();
+  await model.unload();
 }

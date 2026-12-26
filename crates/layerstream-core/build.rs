@@ -675,6 +675,13 @@ fn main() {
         println!("cargo:rustc-link-lib=pthread");
         println!("cargo:rustc-link-lib=dl");
         if use_vulkan {
+            println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+            if let Ok(vulkan_sdk) = env::var("VULKAN_SDK") {
+                let lib_dir = PathBuf::from(&vulkan_sdk).join("lib");
+                if lib_dir.is_dir() {
+                    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                }
+            }
             println!("cargo:rustc-link-lib=vulkan");
         }
         if use_cuda {
@@ -694,6 +701,13 @@ fn main() {
     } else if target_os == "windows" {
         println!("cargo:rustc-link-lib=advapi32");
         if use_vulkan {
+            println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+            if let Ok(vulkan_sdk) = env::var("VULKAN_SDK") {
+                let lib_dir = PathBuf::from(&vulkan_sdk).join("Lib");
+                if lib_dir.is_dir() {
+                    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                }
+            }
             println!("cargo:rustc-link-lib=vulkan-1");
         }
         if use_cuda {

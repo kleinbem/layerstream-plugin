@@ -4,6 +4,8 @@ Native Node-API (`napi-rs`) & TypeScript SDK for [`layerstream-core`](https://gi
 
 Zero runtime npm dependencies, Node.js `>= 22` LTS support, dual ESM + CommonJS exports, prebuilt GPU addons (Vulkan on Linux `x64`/`arm64` & Windows `x64`, Metal on macOS `arm64`), full `AbortSignal` mid-prefill/mid-decode cancellation, `Symbol.asyncDispose` (`await using` on Node `>= 24`), and `isolatedWorker: true` for true 0 MB GPU / CUDA / Vulkan / Metal driver context handoff.
 
+> **Vulkan loader note:** Prebuilt Linux and Windows addons link against the system Vulkan loader (`libvulkan.so.1` from `libvulkan1` on Linux, `vulkan-1.dll` from your GPU driver/Vulkan runtime on Windows). On headless CPU-only Linux hosts without a Vulkan loader installed, install `libvulkan1` or build a CPU-only addon from source (`node scripts/build-native.mjs --release --locked`).
+
 ## Quickstart
 
 ```ts
