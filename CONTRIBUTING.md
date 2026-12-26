@@ -12,17 +12,33 @@ open an issue to align on scope first.
   CUDA `13.5+` (`sm_80+`), or Apple Silicon macOS `15.0+` (Metal).
 - Optional SDK toolchains: Python `>= 3.15` (`maturin`, `ruff`, `pyright`,
   `pytest`, `uv`) and Node.js `>= 26` (`biome`, TypeScript).
-- Recommended: `nix develop` (plus `.#python`, `.#node`, and `.#cuda`) provides
-  pinned toolchains and sets `LLAMA_CPP_DIR` automatically.
+- Nix (`nix develop`, plus `.#python`, `.#node`, and `.#cuda`) provides pinned
+  toolchains, sets `LLAMA_CPP_DIR` automatically, and is required for the
+  `cargo xtask` shortcuts below (`preflight`, `test-rust`, `test-python-fast`,
+  and `gpu-smoke`). On macOS, Windows, or non-Nix Linux, run the portable
+  `cargo` commands directly with `LLAMA_CPP_DIR` pointed at the pinned
+  `ggml-org/llama.cpp` checkout.
 
 ## Local Checks Before Opening a PR
 
-Run the workspace preflight, Rust tests, and rustdoc check:
+Portable checks (Linux, macOS, Windows — no Nix required once `LLAMA_CPP_DIR`
+is set):
+
+```bash
+cargo xtask check-versions
+cargo xtask check-loc
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
+```
+
+With Nix on Linux, you can run the all-in-one shortcuts (note: `test-rust` and
+`gpu-smoke` use Linux `chrt`/`ionice` for idle scheduling):
 
 ```bash
 cargo xtask preflight
 cargo xtask test-rust
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
 ```
 
 `cargo xtask preflight` verifies:
@@ -40,7 +56,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
 If you touch Python bindings or CUDA wheel packaging:
 
 ```bash
-cargo xtask test-python-fast
+cargo xtask test-python-fast  # requires Nix; or: (cd bindings/python && pytest -v tests/test_cuda13_plugin.py)
 ```
 
 If you have a local GGUF model and want to verify end-to-end streaming parity
@@ -48,7 +64,13 @@ If you have a local GGUF model and want to verify end-to-end streaming parity
 
 ```bash
 LAYERSTREAM_TEST_GGUF=/path/to/model.gguf cargo test --locked --workspace -- --nocapture
-cargo xtask gpu-smoke vulkan   # or: cargo xtask gpu-smoke cuda
+
+# GPU parity smoke test (Linux + Nix shortcut; set both GGUF path and GPU flag):
+LAYERSTREAM_TEST_GGUF=/path/to/model.gguf LAYERSTREAM_TEST_GPU=1 cargo xtask gpu-smoke vulkan  # or: cuda
+
+# Portable GPU parity command (Vulkan on Linux/Windows, or --features metal on macOS):
+LAYERSTREAM_TEST_GGUF=/path/to/model.gguf LAYERSTREAM_TEST_GPU=1 \
+  cargo test --locked -p layerstream-core --features vulkan --test parity_test -- --test-threads 1
 ```
 
 ## CI / GitHub Actions
