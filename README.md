@@ -55,7 +55,7 @@ Measured bare-metal on an 8 GB NVIDIA Jetson Orin Nano with **INA3221 hardware p
 Install from GitHub releases (or point `command` to your built binary):
 
 ```bash
-mesh-llm plugins install kleinbem/layerstream-plugin
+mesh-llm plugins install Mesh-LLM/layerstream-plugin
 ```
 
 ### Recommended: Host-managed `[[models]]` (`model_assets.v1`, shared Hugging Face cache)

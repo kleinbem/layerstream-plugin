@@ -89,6 +89,7 @@ jobs:
           root="${stage}/layerstream"
           mkdir -p "$root"
           cp target/release/layerstream-plugin "$root/layerstream"
+          ./target/release/layerstream-plugin --print-package-manifest > "$root/plugin-manifest.json"
           for lib in target/release/libggml*.so* target/release/libllama*.so*; do
             [ -e "$lib" ] && cp "$lib" "$root/"
           done
@@ -97,7 +98,9 @@ jobs:
           tar czf "${stage}.tar.gz" -C "$stage" layerstream
           mkdir -p smoke-extract
           tar xzf "${stage}.tar.gz" -C smoke-extract
+          test -f smoke-extract/layerstream/plugin-manifest.json
           ./smoke-extract/layerstream/layerstream --help
+          ./smoke-extract/layerstream/layerstream --print-package-manifest > /dev/null
 
   plugin-protocol:
     strategy:
@@ -221,6 +224,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # gitleaks scans full commit history
           persist-credentials: false
 
       - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
@@ -239,6 +243,10 @@ jobs:
             nix eval ".#${attr}" --raw
             echo ""
           done
+          nix shell --inputs-from . nixpkgs#actionlint nixpkgs#gitleaks -c bash -euo pipefail -c '
+            actionlint
+            gitleaks git --no-banner --redact
+          '
 
   audit:
     runs-on: ubuntu-latest
@@ -247,10 +255,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install cargo-audit and cargo-deny
+      - name: Install cargo-audit, cargo-deny, zizmor, and osv-scanner
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit,cargo-deny,zizmor,osv-scanner
 
       - name: Audit root and binding Cargo.lock files (RUSTSEC)
         run: |
@@ -260,6 +268,12 @@ jobs:
 
       - name: Check licenses, bans, advisories, and sources (cargo-deny)
         run: cargo deny --locked check
+
+      - name: Scan lockfiles with osv-scanner
+        run: osv-scanner scan --config osv-scanner.toml --lockfile Cargo.lock --lockfile bindings/python/Cargo.lock --lockfile bindings/node/Cargo.lock
+
+      - name: Audit GitHub Actions workflows with zizmor
+        run: zizmor --offline .github/workflows/
 
   binary-size:
     runs-on: ubuntu-latest

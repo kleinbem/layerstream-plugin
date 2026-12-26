@@ -2,7 +2,7 @@
 
 Pure-Rust GGUF v2/v3 header parser, 4K-aligned coalesced span planner, and `O_DIRECT` / `F_NOCACHE` / `FILE_FLAG_NO_BUFFERING` pread reader.
 
-Extracted from [`layerstream-plugin`](https://github.com/kleinbem/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies.
+Extracted from [`layerstream-plugin`](https://github.com/Mesh-LLM/layerstream-plugin) with zero C++ or `llama.cpp` build dependencies.
 
 ## Features
 

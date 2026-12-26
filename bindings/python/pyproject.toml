@@ -52,9 +52,9 @@ dev = [
 layerstream = "layerstream.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/kleinbem/layerstream-plugin"
-Repository = "https://github.com/kleinbem/layerstream-plugin"
-Issues = "https://github.com/kleinbem/layerstream-plugin/issues"
+Homepage = "https://github.com/Mesh-LLM/layerstream-plugin"
+Repository = "https://github.com/Mesh-LLM/layerstream-plugin"
+Issues = "https://github.com/Mesh-LLM/layerstream-plugin/issues"
 
 [tool.maturin]
 python-source = "python"

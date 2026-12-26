@@ -20,6 +20,10 @@ use crate::config::{EngineArgs, run_preflight_checks};
     about = "Out-of-core GGUF layer-streaming inference engine and Mesh-LLM plugin"
 )]
 struct Cli {
+    /// Print the packaged `PluginManifest` JSON to stdout and exit (`mesh-llm` command-plugin schema probe).
+    #[arg(long, default_value_t = false)]
+    print_package_manifest: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 
@@ -347,6 +351,11 @@ fn main() -> Result<()> {
     validate_cli(&matches)?;
     let cli = Cli::from_arg_matches(&matches)?;
 
+    if cli.print_package_manifest {
+        println!("{}", mesh_adapter::package_manifest_json()?);
+        return Ok(());
+    }
+
     if let Some(Command::Pull { spec, cache_dir }) = cli.command {
         let _ = run_pull_command(&spec, cache_dir)?;
         return Ok(());
@@ -558,6 +567,9 @@ mod tests {
 
         parse_and_validate(&["layerstream-plugin", "check", "--no-gpu"])
             .expect("valid subcommand passes");
+        let manifest_cli = parse_and_validate(&["layerstream-plugin", "--print-package-manifest"])
+            .expect("print-package-manifest parses");
+        assert!(manifest_cli.print_package_manifest);
         assert!(parse_and_validate(&["layerstream-plugin", "--no-gpu", "check"]).is_err());
         assert!(
             parse_and_validate(&["layerstream-plugin", "--model", "foo.gguf", "serve"]).is_err()

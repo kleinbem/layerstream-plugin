@@ -446,8 +446,8 @@ log "models (background download)"
 MODELS_PID=$!
 
 log "layerstream v$LS_VER + CUDA 13 backend"
-curl -fsSL "https://github.com/kleinbem/layerstream-plugin/releases/download/v${LS_VER}/layerstream-${LS_VER}-x86_64-unknown-linux-gnu.tar.gz" | tar xz
-curl -fsSL -o ls-cuda.whl "https://github.com/kleinbem/layerstream-plugin/releases/download/v${LS_VER}/layerstream_cuda13-${LS_VER}-py3-none-manylinux_2_34_x86_64.whl"
+curl -fsSL "https://github.com/Mesh-LLM/layerstream-plugin/releases/download/v${LS_VER}/layerstream-${LS_VER}-x86_64-unknown-linux-gnu.tar.gz" | tar xz
+curl -fsSL -o ls-cuda.whl "https://github.com/Mesh-LLM/layerstream-plugin/releases/download/v${LS_VER}/layerstream_cuda13-${LS_VER}-py3-none-manylinux_2_34_x86_64.whl"
 unzip -q -j -o ls-cuda.whl 'layerstream_cuda13/_backends/libggml-cuda.so' -d layerstream
 rm -f layerstream/libggml-vulkan.so
 LS_BIN="$W/layerstream/layerstream"
