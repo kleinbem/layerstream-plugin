@@ -89,7 +89,7 @@ def main() -> int:
             "-DGGML_BACKEND_DL=ON",
             "-DGGML_CUDA=ON",
             # Workaround: CUDA graphs hang sm_120 channels under sustained load and churn on sparse MoE
-            # pointer updates (tracking: kleinbem/layerstream-plugin#5, upstream: ggml-org/llama.cpp#27330).
+            # pointer updates (upstream: ggml-org/llama.cpp#27330).
             "-DGGML_CUDA_GRAPHS=OFF",
             "-DGGML_CUDA_COMPRESSION_MODE=size",
             "-DGGML_CUDA_NCCL=OFF",

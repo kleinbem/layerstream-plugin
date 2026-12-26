@@ -61,8 +61,7 @@ inline uint64_t estimate_kv_cache_bytes(
 
 // Workaround: `llama_model_params.no_alloc = true` skips weight allocation, and `llama_context`
 // inherits `model.no_alloc()` (`params.no_alloc`) to skip KV/compute allocation unless cleared
-// before `llama_init_from_model` (tracking: kleinbem/layerstream-plugin#8,
-// upstream: ggml-org/llama.cpp#32893).
+// before `llama_init_from_model` (upstream: ggml-org/llama.cpp#32893).
 inline void clear_model_no_alloc(llama_model * model) {
     struct LsModelNoAllocReset : llama_model {
         static void clear(llama_model * m) {
