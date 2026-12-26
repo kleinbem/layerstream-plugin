@@ -171,6 +171,12 @@ def read_ina3221_watts() -> float | None:
                 return float(p_path.read_text(encoding="utf-8").strip()) / 1_000_000.0
             except OSError, ValueError:
                 pass
+        try:
+            mv = float((hw / "in1_input").read_text(encoding="utf-8").strip())
+            ma = float((hw / "curr1_input").read_text(encoding="utf-8").strip())
+            return (mv * ma) / 1_000_000.0
+        except OSError, ValueError:
+            continue
     return None
 
 

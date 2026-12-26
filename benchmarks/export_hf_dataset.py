@@ -214,6 +214,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if not args.results_dir.is_dir():
+        raise SystemExit(f"Results directory does not exist: {args.results_dir}")
+
     records = collect_records(args.results_dir)
     if args.strict_clean_host:
         dirty = find_dirty_swap_records(records)

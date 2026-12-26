@@ -195,7 +195,9 @@ def _parse_gguf_header(buf: bytes) -> dict[str, Any]:
 
     scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
-    def skip_val(vtype: int) -> Any:
+    max_array_depth = 16
+
+    def skip_val(vtype: int, depth: int = 0) -> Any:
         nonlocal pos
         if vtype == 8:
             return read_str()
@@ -210,6 +212,8 @@ def _parse_gguf_header(buf: bytes) -> dict[str, Any]:
             pos += sz
             return True
         if vtype == 9:
+            if depth >= max_array_depth:
+                return None
             elem_type = read_u32()
             count = read_u64()
             if elem_type is None or count is None:
@@ -224,7 +228,7 @@ def _parse_gguf_header(buf: bytes) -> dict[str, Any]:
             if pos + count * min_elem_bytes > len(buf):
                 return None
             for _ in range(count):
-                if skip_val(elem_type) is None:
+                if skip_val(elem_type, depth + 1) is None:
                     return None
             return True
         return None

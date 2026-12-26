@@ -237,9 +237,13 @@ def main() -> None:
         timings = parse_llama_timings(stderr)
         avg_w = (sum(mon.watts) / len(mon.watts)) if mon.watts else None
         toks = timings["completion_tokens"] or 0
-        eval_s = timings["eval_s"] or wall_s
-        prompt_s = timings["prompt_eval_s"] or 0.0
-        infer_s = prompt_s + eval_s
+        eval_s = timings["eval_s"]
+        prompt_s = timings["prompt_eval_s"]
+        infer_s = (
+            (prompt_s or 0.0) + eval_s
+            if eval_s is not None
+            else (prompt_s if prompt_s is not None else None)
+        )
         # Compute gross energy over `wall_s` — the exact interval during which `mon.watts` was sampled.
         j_per_tok = (
             round((avg_w * wall_s) / max(toks, 1), 2) if (avg_w is not None and toks > 0) else None
@@ -258,16 +262,17 @@ def main() -> None:
                 "load_time_s": round(timings["load_time_s"], 3)
                 if timings["load_time_s"] is not None
                 else None,
-                "ttft_s": round(prompt_s, 3) if timings["prompt_eval_s"] is not None else None,
-                "decode_time_s": round(eval_s, 3),
-                "total_time_s": round(wall_s, 3),
+                "ttft_s": round(prompt_s, 3) if prompt_s is not None else None,
+                "decode_time_s": round(eval_s, 3) if eval_s is not None else None,
+                "total_time_s": round(infer_s, 3) if infer_s is not None else None,
+                "wall_time_s": round(wall_s, 3),
                 "prompt_tokens": timings["prompt_tokens"],
                 "completion_tokens": timings["completion_tokens"],
                 "decode_tok_per_s": round(timings["decode_tok_per_s"], 3)
                 if timings["decode_tok_per_s"] is not None
                 else None,
                 "total_tok_per_s": round(toks / max(infer_s, 1e-6), 3)
-                if timings["completion_tokens"] is not None
+                if (timings["completion_tokens"] is not None and infer_s is not None)
                 else None,
                 "peak_rss_mib": round(mon.peak_rss_mib, 1),
                 "mem_avail_before_mib": round(before["mem_avail_mib"], 1),
