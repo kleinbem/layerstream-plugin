@@ -1,0 +1,540 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config protobuf-compiler libvulkan-dev glslc spirv-headers mesa-vulkan-drivers
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify workspace, plugin, SDK versions and llama.cpp pin sync
+        run: cargo xtask check-versions
+
+      - name: Enforce max 2,000 LoC per source file
+        run: |
+          bad=$(git ls-files '*.rs' '*.cpp' '*.hpp' '*.py' '*.js' '*.ts' | xargs wc -l | awk '$1 > 2000 && $2 != "total"')
+          if [ -n "$bad" ]; then
+            echo "::error::Source files exceeding 2,000 LoC limit:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Verify opt-in llama.cpp patches apply cleanly
+        run: |
+          shopt -s nullglob
+          patches=(patches/llama.cpp/*.patch)
+          if [ "${#patches[@]}" -gt 0 ]; then
+            git -C third_party/llama.cpp apply --check "${patches[@]/#/$PWD/}"
+            echo "Verified ${#patches[@]} opt-in llama.cpp patch(es) apply cleanly."
+          fi
+
+      - name: Clippy
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Workspace unit, protocol, and lifecycle tests
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+        run: cargo test --locked --workspace -- --test-threads 1
+
+      - name: Rustdoc check
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --locked
+
+      - name: Build Vulkan dynamic-backends release archive and smoke-test binary
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+        run: |
+          cargo build --locked --release -p layerstream-plugin --features vulkan,dynamic-backends
+          stage="layerstream-x86_64-unknown-linux-gnu"
+          root="${stage}/layerstream"
+          mkdir -p "$root"
+          cp target/release/layerstream-plugin "$root/layerstream"
+          ./target/release/layerstream-plugin --print-package-manifest > "$root/plugin-manifest.json"
+          for lib in target/release/libggml*.so* target/release/libllama*.so*; do
+            [ -e "$lib" ] && cp "$lib" "$root/"
+          done
+          cp plugin.toml README.md LICENSE "$root/"
+          cp -r licenses "$root/licenses"
+          tar czf "${stage}.tar.gz" -C "$stage" layerstream
+          mkdir -p smoke-extract
+          tar xzf "${stage}.tar.gz" -C smoke-extract
+          test -f smoke-extract/layerstream/plugin-manifest.json
+          ./smoke-extract/layerstream/layerstream --help
+          ./smoke-extract/layerstream/layerstream --print-package-manifest > /dev/null
+
+  plugin-protocol:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja protobuf
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Plugin protocol and lifecycle tests (Unix socket on macOS, named pipe on Windows)
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: cargo test --locked -p layerstream-plugin --test protocol --test lifecycle -- --test-threads 1
+
+  asan-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Run stream_engine.cpp parity tests under ASan + UBSan
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+          CFLAGS: "-fsanitize=address,undefined -fno-omit-frame-pointer"
+          CXXFLAGS: "-fsanitize=address,undefined -fno-omit-frame-pointer"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: g++
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--no-as-needed -C link-arg=-lasan -C link-arg=-lubsan"
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ASAN_SO="$(g++ -print-file-name=libasan.so)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env LD_PRELOAD=${ASAN_SO}" \
+            cargo test --locked --target x86_64-unknown-linux-gnu -p layerstream-core --test parity_test -- --test-threads 1
+
+  tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Run stream_engine.cpp parity tests under TSan
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+          CFLAGS: "-fsanitize=thread -fno-omit-frame-pointer"
+          CXXFLAGS: "-fsanitize=thread -fno-omit-frame-pointer"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: g++
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--no-as-needed -C link-arg=-ltsan"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:suppressions=/tmp/tsan.supp"
+        run: |
+          cat > /tmp/tsan.supp <<'EOF'
+          # Rust's prebuilt stdlib (libtest mpmc channel) is not compiled with
+          # -Zsanitizer=thread, so TSan sees its memcpy without its atomics.
+          # Match source paths because Rust v0 symbol names are mangled.
+          race:library/std/src/sync/mpmc
+          race:library/core/src/profiling.rs
+          EOF
+          TSAN_SO="$(g++ -print-file-name=libtsan.so)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="setarch x86_64 -R env LD_PRELOAD=${TSAN_SO}" \
+            cargo test --locked --target x86_64-unknown-linux-gnu -p layerstream-core --test parity_test -- --test-threads 1
+
+  nix-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks scans full commit history
+          persist-credentials: false
+
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+
+      - name: Check flake formatting and evaluate devShells
+        run: |
+          nix fmt -- --ci
+          for attr in \
+            devShells.x86_64-linux.default.drvPath \
+            devShells.x86_64-linux.python.drvPath \
+            devShells.x86_64-linux.node.drvPath \
+            devShells.x86_64-linux.cuda.drvPath \
+            devShells.aarch64-linux.default.drvPath \
+            devShells.aarch64-linux.cuda.drvPath \
+            devShells.aarch64-darwin.default.drvPath; do
+            nix eval ".#${attr}" --raw
+            echo ""
+          done
+          nix shell --inputs-from . nixpkgs#actionlint nixpkgs#gitleaks -c bash -euo pipefail -c '
+            actionlint
+            gitleaks git --no-banner --redact
+          '
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit, cargo-deny, zizmor, and osv-scanner
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-audit,cargo-deny,zizmor,osv-scanner
+
+      - name: Audit root and binding Cargo.lock files (RUSTSEC)
+        run: |
+          cargo audit --file Cargo.lock
+          cargo audit --file bindings/python/Cargo.lock
+          cargo audit --file bindings/node/Cargo.lock
+
+      - name: Check licenses, bans, advisories, and sources (cargo-deny)
+        run: cargo deny --locked check
+
+      - name: Scan lockfiles with osv-scanner
+        run: osv-scanner scan --config osv-scanner.toml --lockfile Cargo.lock --lockfile bindings/python/Cargo.lock --lockfile bindings/node/Cargo.lock
+
+      - name: Audit GitHub Actions workflows with zizmor
+        run: zizmor --offline .github/workflows/
+
+  binary-size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binary and check size & cold-start budget
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+        run: |
+          cargo build --locked --release -p layerstream-plugin --bin layerstream-plugin
+          BIN="target/release/layerstream-plugin"
+          BYTES=$(stat -c%s "$BIN")
+          KB=$((BYTES / 1024))
+          START_MS=$(python3 - <<'PY'
+          import subprocess, time
+          samples = []
+          for _ in range(5):
+              t0 = time.perf_counter()
+              subprocess.run(["target/release/layerstream-plugin", "--version"], check=True, stdout=subprocess.DEVNULL)
+              samples.append((time.perf_counter() - t0) * 1000.0)
+          samples.sort()
+          print(f"{samples[len(samples)//2]:.1f}")
+          PY
+          )
+          {
+            echo "### Release Binary Size & Cold-Start Budget"
+            echo "| Metric | Measured | Budget |"
+            echo "|---|---|---|"
+            echo "| \`layerstream-plugin\` (x86_64-linux-gnu, stripped) | **${KB} KB** | <= 14,000 KB |"
+            echo "| \`--version\` cold-start (median of 5) | **${START_MS} ms** | <= 250 ms |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "layerstream-plugin release size: ${KB} KB, cold-start: ${START_MS} ms"
+          if [ "$KB" -gt 14000 ]; then
+            echo "::error::Release binary ${KB} KB exceeds 14,000 KB budget"
+            exit 1
+          fi
+          if awk "BEGIN { exit !($START_MS > 250.0) }"; then
+            echo "::error::Cold-start ${START_MS} ms exceeds 250 ms budget"
+            exit 1
+          fi
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Pure-Rust crate coverage (json-schema-gbnf, gguf-direct-io, hf-gguf; per-crate gates)
+        run: |
+          set -o pipefail
+          {
+            echo "### Rust Bundle A Coverage (pure-Rust crates)"
+            echo '```'
+            cargo llvm-cov --locked -p json-schema-gbnf -p gguf-direct-io -p hf-gguf --summary-only --show-missing-lines --fail-under-lines 91.2 -- --test-threads 1 | tee /tmp/cov_a.txt /dev/stderr
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import re, sys
+          gates = {
+              "gguf-direct-io": 91.8,
+              "hf-gguf": 88.5,
+              "json-schema-gbnf": 93.3,
+          }
+          totals = {k: [0, 0] for k in gates}
+          pat = re.compile(r"^([a-z0-9_-]+)/src/\S+\s+\d+\s+\d+\s+[\d.]+%\s+\d+\s+\d+\s+[\d.]+%\s+(\d+)\s+(\d+)\s+")
+          for line in open("/tmp/cov_a.txt"):
+              m = pat.match(line.strip())
+              if m and m.group(1) in totals:
+                  lines_total, lines_missed = int(m.group(2)), int(m.group(3))
+                  totals[m.group(1)][0] += lines_total - lines_missed
+                  totals[m.group(1)][1] += lines_total
+          failures = []
+          for crate, gate in gates.items():
+              hit, total = totals[crate]
+              pct = 100.0 * hit / total if total else 0.0
+              print(f"Per-crate gate {crate:20s}: {hit:4d}/{total:4d} ({pct:5.2f}%) >= {gate:.1f}%")
+              if pct < gate:
+                  failures.append(f"{crate} {pct:.2f}% < {gate:.1f}%")
+          if failures:
+              sys.exit("Per-crate coverage gate failed: " + ", ".join(failures))
+          PY
+
+  coverage-cpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: C++ gcov coverage (crates/layerstream-core/cpp/, per-file + total >= 67.9%)
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+          LAYERSTREAM_CPP_COVERAGE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --target x86_64-unknown-linux-gnu -p layerstream-core -- --test-threads 1
+          python3 - <<'PY' | tee /dev/stderr >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, subprocess, sys
+          root = pathlib.Path("target")
+          gcdas = sorted(root.rglob("*backend_loader.gcda")) + sorted(root.rglob("*stream_engine.gcda"))
+          assert gcdas, f"no .gcda files generated; all gcda: {list(root.rglob('*.gcda'))}"
+          by_file = {}
+          for g in gcdas:
+              data = json.loads(subprocess.check_output(["gcov", "--json-format", "--stdout", g.name], cwd=g.parent, text=True))
+              for f in data["files"]:
+                  if not f["file"].startswith("cpp/"):
+                      continue
+                  rec = by_file.setdefault(f["file"], {})
+                  for l in f["lines"]:
+                      n = l["line_number"]
+                      rec[n] = max(rec.get(n, 0), l["count"])
+          file_gates = {
+              "cpp/backend_loader.cpp": 58.9,
+              "cpp/llama_compat.hpp": 100.0,
+              "cpp/stream_engine.cpp": 68.8,
+              "cpp/stream_engine_state.hpp": 66.7,
+          }
+          print("### C++ Coverage (`crates/layerstream-core/cpp/`, per-file + total >= 67.9%)")
+          print("```")
+          th = ta = 0
+          failures = []
+          for k, m in sorted(by_file.items()):
+              h = sum(c > 0 for c in m.values())
+              a = len(m)
+              th += h
+              ta += a
+              fpct = 100.0 * h / a if a else 0.0
+              gate = file_gates.get(k)
+              suffix = f" (gate >= {gate:.1f}%)" if gate is not None else ""
+              print(f"{k:32s} {h:4d}/{a:4d} ({fpct:5.2f}%){suffix}")
+              if gate is not None and fpct < gate:
+                  failures.append(f"{k} {fpct:.2f}% < {gate:.1f}%")
+          pct = 100.0 * th / ta if ta else 0.0
+          print(f"TOTAL                            {th:4d}/{ta:4d} ({pct:5.2f}%) (gate >= 67.9%)")
+          print("```")
+          if pct < 67.9:
+              failures.append(f"TOTAL {pct:.2f}% < 67.9%")
+          if failures:
+              sys.exit("C++ coverage gate failed: " + ", ".join(failures))
+          PY
+
+  coverage-rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned llama.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ggml-org/llama.cpp
+          ref: 525dba5653262812d0a607e9ef1d81a9c74a2fee
+          path: third_party/llama.cpp
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Rust Bundle B coverage (layerstream-core, server, ffi, plugin; per-crate gates)
+        env:
+          LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
+        run: |
+          set -o pipefail
+          {
+            echo "### Rust Bundle B Coverage (core, server, ffi, plugin)"
+            echo '```'
+            cargo llvm-cov --locked -p layerstream-core -p layerstream-server -p layerstream-plugin --no-report -- --test-threads 1
+            # Build/run only c_abi for layerstream-ffi; its empty --lib test binary produces mismatched 0-count CFG records.
+            cargo llvm-cov --locked -p layerstream-ffi --test c_abi --no-report -- --test-threads 1
+            rm -f target/llvm-cov-target/debug/liblayerstream_ffi*.so target/llvm-cov-target/debug/deps/liblayerstream_ffi*.so
+            cargo llvm-cov report -p layerstream-core -p layerstream-server -p layerstream-ffi -p layerstream-plugin --summary-only --show-missing-lines --fail-under-lines 86.7 | tee /tmp/cov_b.txt /dev/stderr
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import re, sys
+          gates = {
+              "layerstream-core": 86.1,
+              "layerstream-ffi": 90.4,
+              "layerstream-plugin": 86.8,
+              "layerstream-server": 87.9,
+          }
+          totals = {k: [0, 0] for k in gates}
+          pat = re.compile(r"^([a-z0-9_-]+)/src/\S+\s+\d+\s+\d+\s+[\d.]+%\s+\d+\s+\d+\s+[\d.]+%\s+(\d+)\s+(\d+)\s+")
+          for line in open("/tmp/cov_b.txt"):
+              m = pat.match(line.strip())
+              if m and m.group(1) in totals:
+                  lines_total, lines_missed = int(m.group(2)), int(m.group(3))
+                  totals[m.group(1)][0] += lines_total - lines_missed
+                  totals[m.group(1)][1] += lines_total
+          failures = []
+          for crate, gate in gates.items():
+              hit, total = totals[crate]
+              pct = 100.0 * hit / total if total else 0.0
+              print(f"Per-crate gate {crate:20s}: {hit:4d}/{total:4d} ({pct:5.2f}%) >= {gate:.1f}%")
+              if pct < gate:
+                  failures.append(f"{crate} {pct:.2f}% < {gate:.1f}%")
+          if failures:
+              sys.exit("Per-crate coverage gate failed: " + ", ".join(failures))
+          PY
