@@ -76,7 +76,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 io-uring = "0.7"
 libc = "0.2"
-mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "f54b4dea0259f213c1b473907c9df5a52b3054f5" }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "799817eec034c533b6ee3d5604cb60bbe5e7f527" }
 parking_lot = "0.13"
 quick_cache = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

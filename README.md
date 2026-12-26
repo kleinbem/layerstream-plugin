@@ -192,6 +192,8 @@ cargo build --release -p layerstream-plugin --features cuda,dynamic-backends
 
 ## Documentation & Reproducibility
 
+* [CONTRIBUTING.md](CONTRIBUTING.md) — Prerequisites, local verification commands (`cargo xtask preflight` / `test-rust`), CI gates, and zero-patch `llama.cpp` conventions.
+* [SECURITY.md](SECURITY.md) — Private vulnerability reporting policy and security scope.
 * [docs/DETAILS.md](docs/DETAILS.md) — Zero-patch architecture, full `orin-nano` 4-engine benchmark tables, tuning ablations, honest limitations, Jetson platform findings, and future opportunities (including `mesh-llm` and Next-Concept Modeling).
 * [Interactive Benchmark Explorer & Hardware Estimator (HF Space)](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) ([source](benchmarks/hf-space/)) — 4-engine charts, Round 2 → Round 8 tuning story, browser hardware estimator, and searchable 130-run table.
 * [Hugging Face Benchmark Dataset](https://huggingface.co/datasets/kleinbem/layerstream-orin-nano-benchmarks) ([HF Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46) · [local bundle](benchmarks/hf-dataset/)) — Published **130-run** normalized dataset (`train-00000-of-00001.parquet`, `benchmarks.json`, `benchmarks.jsonl`, `scripts/`, and Dataset Card).

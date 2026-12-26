@@ -19,9 +19,3 @@ jobs:
           persist-credentials: false
       - uses: kleinbem/actions/nix-setup@3c9d160f86dea7e660d3c3464b5e8cb68c492adc # v1.12.0
       - uses: kleinbem/actions/lint@3c9d160f86dea7e660d3c3464b5e8cb68c492adc # v1.12.0
-        with:
-          # ruff: fleet-lint runs it --isolated, which ignores this repo's
-          # target-version py315 and flags PEP 649 forward references. The
-          # repo's own ruff config runs in cargo xtask preflight.
-          # tracking: kleinbem/actions#41
-          skip: ruff
