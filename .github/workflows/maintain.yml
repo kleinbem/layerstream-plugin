@@ -1,0 +1,81 @@
+name: Maintenance
+
+on:
+  schedule:
+    # Weekly on Sunday at 03:00 UTC
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  upstream-drift:
+    name: Check upstream dependency drift
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check llama.cpp, mesh-llm-plugin, and nixpkgs drift
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          llama_cur=$(sed -n 's|.*github:ggml-org/llama.cpp/\([0-9a-f]\{40\}\).*|\1|p' flake.nix | head -n1)
+          if [ -z "$llama_cur" ]; then
+            echo "::error::Could not parse current llama.cpp SHA from flake.nix"
+            exit 1
+          fi
+          llama_latest=$(gh api repos/ggml-org/llama.cpp/commits/master --jq '.sha')
+          if [ "$llama_cur" = "$llama_latest" ]; then
+            llama_delta="up to date"
+          else
+            llama_cmp=$(gh api "repos/ggml-org/llama.cpp/compare/${llama_cur}...${llama_latest}" --jq '"\(.status) (+\(.ahead_by) commits)"')
+            llama_delta="$llama_cmp"
+          fi
+
+          mesh_cur=$(sed -n 's/.*mesh-llm-plugin.*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml | head -n1)
+          if [ -z "$mesh_cur" ]; then
+            echo "::error::Could not parse current mesh-llm-plugin rev from Cargo.toml"
+            exit 1
+          fi
+          mesh_latest=$(gh api repos/Mesh-LLM/mesh-llm/commits/main --jq '.sha')
+          if [ "$mesh_cur" = "$mesh_latest" ]; then
+            mesh_delta="up to date"
+          else
+            mesh_resp=$(gh api "repos/Mesh-LLM/mesh-llm/compare/${mesh_cur}...${mesh_latest}")
+            mesh_ahead=$(printf '%s' "$mesh_resp" | jq -r '.ahead_by')
+            mesh_total_files=$(printf '%s' "$mesh_resp" | jq '.files | length')
+            mesh_plugin_files=$(printf '%s' "$mesh_resp" | jq '[.files[] | select((.filename | startswith("mesh/crates/mesh-llm-plugin/")) or ((.previous_filename // "") | startswith("mesh/crates/mesh-llm-plugin/"))) | .filename] | length')
+            suffix=""
+            if [ "$mesh_total_files" -ge 300 ]; then
+              suffix=" (compare capped at 300 files)"
+            fi
+            mesh_delta="+${mesh_ahead} commits, ${mesh_plugin_files} plugin file(s) changed${suffix}"
+          fi
+
+          nix_cur=$(jq -r '.nodes.nixpkgs.locked.rev' flake.lock)
+          nix_latest=$(gh api repos/NixOS/nixpkgs/commits/nixos-unstable --jq '.sha')
+          if [ "$nix_cur" = "$nix_latest" ]; then
+            nix_delta="up to date"
+          else
+            nix_date=$(jq -r '.nodes.nixpkgs.locked.lastModified | todateiso8601' flake.lock)
+            nix_delta="locked at ${nix_date}"
+          fi
+
+          {
+            echo "### Upstream Dependency Drift Report"
+            echo "| Dependency | Pinned | Latest | Status |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`ggml-org/llama.cpp\` | \`${llama_cur:0:9}\` | \`${llama_latest:0:9}\` | ${llama_delta} |"
+            echo "| \`Mesh-LLM/mesh-llm\` (\`mesh-llm-plugin\`) | \`${mesh_cur:0:9}\` | \`${mesh_latest:0:9}\` | ${mesh_delta} |"
+            echo "| \`NixOS/nixpkgs\` (\`nixos-unstable\`) | \`${nix_cur:0:9}\` | \`${nix_latest:0:9}\` | ${nix_delta} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "llama.cpp: ${llama_cur:0:9} -> ${llama_latest:0:9} (${llama_delta})"
+          echo "mesh-llm:  ${mesh_cur:0:9} -> ${mesh_latest:0:9} (${mesh_delta})"
+          echo "nixpkgs:   ${nix_cur:0:9} -> ${nix_latest:0:9} (${nix_delta})"
