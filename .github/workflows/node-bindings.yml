@@ -30,7 +30,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26"
+          node-version: "22"
 
       - uses: biomejs/setup-biome@77af1e9ce0cc32955e83b0c3e30c28ae3b81cab7 # v2.8.0
 
@@ -51,16 +51,20 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            napi_triple: linux-x64-gnu
-            features: ""
+            node_triple: linux-x64-gnu
+            features: "vulkan"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            napi_triple: linux-arm64-gnu
-            features: ""
+            node_triple: linux-arm64-gnu
+            features: "vulkan"
           - os: macos-15
             target: aarch64-apple-darwin
-            napi_triple: darwin-arm64
+            node_triple: darwin-arm64
             features: "metal"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            node_triple: win32-x64-msvc
+            features: "vulkan"
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -80,11 +84,29 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config
+          sudo apt-get install -y cmake ninja-build pkg-config libvulkan-dev glslc spirv-headers mesa-vulkan-drivers
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install cmake ninja
+
+      - name: Install Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
+          Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
+          Remove-Item -Force vulkan-sdk.exe
+          $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$vk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "CARGO_TARGET_DIR=D:\t" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Activate MSVC x64 developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -93,13 +115,15 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26"
+          node-version: "22"
 
       - name: Rust format & clippy check (bindings/node)
         working-directory: bindings/node
         env:
           LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
           MACOSX_DEPLOYMENT_TARGET: "15.0"
+          CMAKE_PREFIX_PATH: ${{ env.VULKAN_SDK }}
+          CMAKE_GENERATOR: ${{ runner.os == 'Windows' && 'Ninja' || '' }}
         run: |
           cargo fmt -- --check
           cargo clippy --locked --all-targets -- -D warnings
@@ -109,19 +133,21 @@ jobs:
         env:
           LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
           MACOSX_DEPLOYMENT_TARGET: "15.0"
+          CMAKE_PREFIX_PATH: ${{ env.VULKAN_SDK }}
+          CMAKE_GENERATOR: ${{ runner.os == 'Windows' && 'Ninja' || '' }}
         run: |
-          extra_args=()
-          if [ -n "${{ matrix.features }}" ]; then
-            extra_args+=(--features "${{ matrix.features }}")
-          fi
-          node scripts/build-native.mjs --release --locked --triple "${{ matrix.napi_triple }}" "${extra_args[@]}"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - "layerstream.${{ matrix.napi_triple }}.node"
-            codesign --verify --strict "layerstream.${{ matrix.napi_triple }}.node"
-          fi
+          node scripts/build-native.mjs --release --locked --triple "${{ matrix.node_triple }}" --features "${{ matrix.features }}"
+
+      - name: Ad-hoc sign macOS native addon
+        if: runner.os == 'macOS'
+        working-directory: bindings/node
+        run: |
+          codesign --force --sign - "layerstream.${{ matrix.node_triple }}.node"
+          codesign --verify --strict "layerstream.${{ matrix.node_triple }}.node"
 
       - name: Run Node.js & ESM integration test suite with V8 coverage
         working-directory: bindings/node
+        shell: bash
         run: |
           npm run test:coverage
           node --input-type=module -e 'import { AutoModel, OpenAI, version } from "./index.js"; if (!version || typeof AutoModel.fromPretrained !== "function" || typeof OpenAI !== "function") process.exit(1);'
@@ -130,7 +156,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: layerstream-node-${{ matrix.napi_triple }}
+          name: layerstream-node-${{ matrix.node_triple }}
           path: |
-            bindings/node/layerstream.${{ matrix.napi_triple }}.node
+            bindings/node/layerstream.${{ matrix.node_triple }}.node
             bindings/node/dist/*.tgz

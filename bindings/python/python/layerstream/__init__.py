@@ -1,5 +1,8 @@
-"""Native Python 3.15+ SDK for `layerstream-core` and `layerstream-server`."""
+"""Native Python 3.12+ SDK for `layerstream-core` and `layerstream-server`."""
 
+from __future__ import annotations
+
+import asyncio
 import atexit
 import contextlib
 import ctypes
@@ -11,7 +14,6 @@ from os import PathLike
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol, Unpack, cast, overload, override
-lazy import asyncio
 
 _DLL_DIR_HANDLES: list[Any] = []
 

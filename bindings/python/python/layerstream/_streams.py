@@ -1,11 +1,13 @@
-"""Sync + async context-managed token and OpenAI completion streams (Python 3.15+)."""
+"""Sync + async context-managed token and OpenAI completion streams (Python 3.12+)."""
 
+from __future__ import annotations
+
+import asyncio
 import typing
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, override
-lazy import asyncio
 
 from ._layerstream import StreamTagParser, normalize_finish_reason
 from ._openai_types import (

@@ -56,7 +56,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
@@ -146,6 +146,8 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
           Remove-Item -Force vulkan-sdk.exe
           $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
@@ -186,11 +188,11 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Verify PyPI wheel ELF symbols, metadata, CLI, and pytest + hypothesis suite
+      - name: Verify PyPI wheel ELF symbols, metadata, CLI, and pytest + hypothesis suite (Python 3.12 + 3.15)
         working-directory: bindings/python
         shell: bash
         run: |
@@ -212,6 +214,11 @@ jobs:
           uv pip install --system --reinstall dist/*.whl
           layerstream --version
           python -m pytest -v --cov=layerstream --cov-report=term-missing --cov-fail-under=100
+          # Also verify the same abi3-py312 wheel installs and imports cleanly on Python 3.15.
+          uv venv --python 3.15 .venv-py315
+          uv pip install --python .venv-py315 dist/*.whl pytest pytest-asyncio pytest-timeout
+          uv run --no-project --python .venv-py315 layerstream --version
+          uv run --no-project --python .venv-py315 python -m pytest -q tests/test_cuda13_plugin.py tests/test_coverage_unit.py
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

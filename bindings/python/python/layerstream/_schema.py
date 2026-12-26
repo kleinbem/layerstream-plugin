@@ -1,15 +1,17 @@
-"""Dataclass / Pydantic JSON Schema extraction and structured output parsing (Python 3.15+)."""
+"""Dataclass / Pydantic JSON Schema extraction and structured output parsing (Python 3.12+)."""
 
+from __future__ import annotations
+
+import dataclasses
+import enum
 import functools
+import importlib
+import json
 import sys
 import types
 import typing
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, get_args, get_origin
-lazy import dataclasses
-lazy import enum
-lazy import importlib
-lazy import json
 
 from ._layerstream import (
     compile_response_format as _native_compile_response_format,
@@ -58,7 +60,7 @@ def _annotation_to_json_schema(
 
     origin = get_origin(tp)
     args = get_args(tp)
-    if origin is types.UnionType:
+    if origin in (types.UnionType, typing.Union):
         return {"anyOf": [_annotation_to_json_schema(a, field_label, _seen=_seen) for a in args]}
     if origin is Literal:
         for a in args:
@@ -105,7 +107,7 @@ def _annotation_to_json_schema(
 
 
 def _resolve_dataclass_field_types(dc_cls: type[Any]) -> dict[str, Any]:
-    """Resolve PEP 649 deferred annotations without `eval()`."""
+    """Resolve dataclass field annotations (including forward references)."""
     mod_ns = getattr(sys.modules.get(dc_cls.__module__), "__dict__", None)
     return typing.get_type_hints(dc_cls, globalns=mod_ns)
 
@@ -180,7 +182,7 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         for branch in args:
             try:
                 return _coerce_value_for_type(val, branch)
-            except TypeError, ValueError, KeyError:
+            except (TypeError, ValueError, KeyError):
                 continue
         return val
     if origin in (list, Sequence) and args:

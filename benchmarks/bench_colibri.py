@@ -76,7 +76,7 @@ def read_proc_kb(path: str, prefix: str) -> int:
         for line in Path(path).read_text(encoding="utf-8").splitlines():
             if line.startswith(prefix):
                 return int(line.split()[1])
-    except OSError, ValueError:
+    except (OSError, ValueError):
         pass
     return 0
 
@@ -112,7 +112,7 @@ def _collect_tree_pids(root_pid: int, proc_root: Path = Path("/proc")) -> set[in
                 pgrp = int(fields[2])
                 if pgrp == root_pid or ppid in pids:
                     pids.add(pid)
-        except OSError, ValueError:
+        except (OSError, ValueError):
             continue
     return pids
 
@@ -169,13 +169,13 @@ def read_ina3221_watts() -> float | None:
         if p_path.exists():
             try:
                 return float(p_path.read_text(encoding="utf-8").strip()) / 1_000_000.0
-            except OSError, ValueError:
+            except (OSError, ValueError):
                 pass
         try:
             mv = float((hw / "in1_input").read_text(encoding="utf-8").strip())
             ma = float((hw / "curr1_input").read_text(encoding="utf-8").strip())
             return (mv * ma) / 1_000_000.0
-        except OSError, ValueError:
+        except (OSError, ValueError):
             continue
     return None
 

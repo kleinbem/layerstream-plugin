@@ -10,8 +10,8 @@ open an issue to align on scope first.
 - C++23 compiler, `cmake`, `ninja`, `pkg-config`, and `protobuf` (`protoc`).
 - Optional GPU toolkits: Vulkan (`libvulkan-dev`, `glslc`, `spirv-headers`),
   CUDA `13.5+` (`sm_80+`), or Apple Silicon macOS `15.0+` (Metal).
-- Optional SDK toolchains: Python `>= 3.15` (`maturin`, `ruff`, `pyright`,
-  `pytest`, `uv`) and Node.js `>= 26` (`biome`, TypeScript).
+- Optional SDK toolchains: Python `>= 3.12` (`maturin`, `ruff`, `pyright`,
+  `pytest`, `uv`) and Node.js `>= 22` (`biome`, TypeScript).
 - Nix (`nix develop`, plus `.#python`, `.#node`, and `.#cuda`) provides pinned
   toolchains, sets `LLAMA_CPP_DIR` automatically, and is required for the
   `cargo xtask` shortcuts below (`preflight`, `test-rust`, `test-python-fast`,

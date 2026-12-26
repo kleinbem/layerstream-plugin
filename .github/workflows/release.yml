@@ -46,7 +46,7 @@ jobs:
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            features: ""
+            features: "--features vulkan,dynamic-backends"
             archive: zip
 
     runs-on: ${{ matrix.os }}
@@ -126,6 +126,24 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install cmake ninja protobuf
 
+      - name: Install Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
+          Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
+          Remove-Item -Force vulkan-sdk.exe
+          $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$vk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "CARGO_TARGET_DIR=D:\t" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Activate MSVC x64 developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
@@ -134,6 +152,8 @@ jobs:
         env:
           LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
           MACOSX_DEPLOYMENT_TARGET: "15.0"
+          CMAKE_PREFIX_PATH: ${{ env.VULKAN_SDK }}
+          CMAKE_GENERATOR: ${{ runner.os == 'Windows' && 'Ninja' || '' }}
         run: |
           cargo build --locked --release -p layerstream-plugin ${{ matrix.features }}
 
@@ -179,14 +199,15 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path plugin.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
           $stable = "layerstream-${{ matrix.target }}"
           $versioned = "layerstream-$version-${{ matrix.target }}"
           $root = "$stable\layerstream"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          Copy-Item target\release\layerstream-plugin.exe "$root\layerstream.exe"
-          .\target\release\layerstream-plugin.exe --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          Copy-Item "$targetDir\release\layerstream-plugin.exe" "$root\layerstream.exe"
+          & "$targetDir\release\layerstream-plugin.exe" --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem target\release\*.dll -ErrorAction SilentlyContinue | Copy-Item -Destination "$root"
+          Get-ChildItem "$targetDir\release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$root"
           Copy-Item plugin.toml "$root\plugin.toml"
           Copy-Item README.md "$root\README.md"
           Copy-Item LICENSE "$root\LICENSE"
@@ -294,6 +315,8 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
           Remove-Item -Force vulkan-sdk.exe
           $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
@@ -334,7 +357,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
@@ -441,7 +464,7 @@ jobs:
               export CXX="$(command -v g++)"
               export CUDAHOSTCXX="$CXX"
               export CMAKE_CUDA_HOST_COMPILER="$CXX"
-              PY_BIN=$(ls -1d /opt/python/cp315-cp315/bin/python 2>/dev/null | head -n 1)
+              PY_BIN=$(ls -1d /opt/python/cp31[2-5]-cp31[2-5]/bin/python 2>/dev/null | tail -n 1)
               PY_DIR=$(dirname "$PY_BIN")
               "$PY_BIN" -m pip install --upgrade pip "setuptools>=77" "cmake>=3.31" ninja
               export PATH="$PY_DIR:/usr/local/cuda-13.5/bin:$PATH"
@@ -455,7 +478,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - name: Verify layerstream-cuda13 metadata and record SHA-256
         working-directory: bindings/python-cuda13
@@ -469,12 +492,39 @@ jobs:
               p.with_name(p.name + ".sha256").write_text(f"{digest}  {p.name}\n", encoding="utf-8")
           '
 
+      - name: Package companion standalone CUDA 13 backend tarball for CLI / Mesh-LLM plugin
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version =/{print $2; exit}' plugin.toml)
+          stable="layerstream-cuda13-${TARGET_TRIPLE}"
+          versioned="layerstream-cuda13-${version}-${TARGET_TRIPLE}"
+          mkdir -p "cuda-dist/${stable}"
+          cp bindings/python-cuda13/python/layerstream_cuda13/_backends/libggml-cuda.so "cuda-dist/${stable}/"
+          cp bindings/python-cuda13/README.md LICENSE "cuda-dist/${stable}/"
+          tar czf "cuda-dist/${stable}.tar.gz" -C cuda-dist "${stable}"
+          cp "cuda-dist/${stable}.tar.gz" "cuda-dist/${versioned}.tar.gz"
+          (
+            cd cuda-dist
+            sha256sum "${stable}.tar.gz" > "${stable}.tar.gz.sha256"
+            sha256sum "${versioned}.tar.gz" > "${versioned}.tar.gz.sha256"
+          )
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: layerstream-python-cuda13-${{ matrix.target }}
           path: |
             bindings/python-cuda13/dist/*.whl
             bindings/python-cuda13/dist/*.whl.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layerstream-cuda13-backend-${{ matrix.target }}
+          path: |
+            cuda-dist/layerstream-cuda13-*.tar.gz
+            cuda-dist/layerstream-cuda13-*.tar.gz.sha256
 
   build-node:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.cuda_wheels_only) }}
@@ -486,16 +536,20 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            napi_triple: linux-x64-gnu
-            features: ""
+            node_triple: linux-x64-gnu
+            features: "vulkan"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            napi_triple: linux-arm64-gnu
-            features: ""
+            node_triple: linux-arm64-gnu
+            features: "vulkan"
           - os: macos-15
             target: aarch64-apple-darwin
-            napi_triple: darwin-arm64
+            node_triple: darwin-arm64
             features: "metal"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            node_triple: win32-x64-msvc
+            features: "vulkan"
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -538,11 +592,29 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config
+          sudo apt-get install -y cmake ninja-build pkg-config libvulkan-dev glslc spirv-headers mesa-vulkan-drivers
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install cmake ninja
+
+      - name: Install Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          $sig = Get-AuthenticodeSignature .\vulkan-sdk.exe
+          if ($sig.Status -ne 'Valid') { throw "Invalid Vulkan SDK installer signature: $($sig.Status)" }
+          Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install"
+          Remove-Item -Force vulkan-sdk.exe
+          $vk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$vk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "CARGO_TARGET_DIR=D:\t" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Activate MSVC x64 developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -551,40 +623,50 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           package-manager-cache: false
-          node-version: "26"
+          node-version: "22"
 
-      - name: Build native Node addon, run smoke tests, and record SHA-256
+      - name: Build native Node addon
         working-directory: bindings/node
         env:
           LLAMA_CPP_DIR: ${{ github.workspace }}/third_party/llama.cpp
           MACOSX_DEPLOYMENT_TARGET: "15.0"
+          CMAKE_PREFIX_PATH: ${{ env.VULKAN_SDK }}
+          CMAKE_GENERATOR: ${{ runner.os == 'Windows' && 'Ninja' || '' }}
         run: |
-          extra_args=()
-          if [ -n "${{ matrix.features }}" ]; then
-            extra_args+=(--features "${{ matrix.features }}")
-          fi
-          node scripts/build-native.mjs --release --locked --triple "${{ matrix.napi_triple }}" "${extra_args[@]}"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - "layerstream.${{ matrix.napi_triple }}.node"
-            codesign --verify --strict "layerstream.${{ matrix.napi_triple }}.node"
-          fi
+          node scripts/build-native.mjs --release --locked --triple "${{ matrix.node_triple }}" --features "${{ matrix.features }}"
+
+      - name: Ad-hoc sign macOS native addon
+        if: runner.os == 'macOS'
+        working-directory: bindings/node
+        run: |
+          codesign --force --sign - "layerstream.${{ matrix.node_triple }}.node"
+          codesign --verify --strict "layerstream.${{ matrix.node_triple }}.node"
+
+      - name: Run smoke tests, pack, and record SHA-256
+        working-directory: bindings/node
+        shell: bash
+        run: |
           node --test test/layerstream.test.js
           mkdir -p dist
-          cp "layerstream.${{ matrix.napi_triple }}.node" dist/
+          cp "layerstream.${{ matrix.node_triple }}.node" dist/
           version=$(node -p 'require("./package.json").version')
           npm pack --pack-destination dist
-          mv "dist/layerstream-${version}.tgz" "dist/layerstream-node-${version}-${{ matrix.napi_triple }}.tgz"
-          (
-            cd dist
-            for f in *.node *.tgz; do
-              [ -e "$f" ] || continue
-              shasum -a 256 "$f" > "${f}.sha256"
-            done
-          )
+          mv "dist/layerstream-${version}.tgz" "dist/layerstream-node-${version}-${{ matrix.node_triple }}.tgz"
+          node --input-type=module -e '
+            import crypto from "node:crypto";
+            import fs from "node:fs";
+            import path from "node:path";
+            const dir = "dist";
+            for (const name of fs.readdirSync(dir).sort()) {
+              if (!name.endsWith(".node") && !name.endsWith(".tgz")) continue;
+              const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
+              fs.writeFileSync(path.join(dir, name + ".sha256"), hash + "  " + name + "\n");
+            }
+          '
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: layerstream-node-release-${{ matrix.napi_triple }}
+          name: layerstream-node-release-${{ matrix.node_triple }}
           path: |
             bindings/node/dist/*.node
             bindings/node/dist/*.node.sha256

@@ -1,4 +1,4 @@
-"""Property-based (`hypothesis`) and native `pytest-asyncio` tests for Python 3.15+ SDK."""
+"""Property-based (`hypothesis`) and native `pytest-asyncio` tests for Python 3.12+ SDK."""
 
 import asyncio
 import enum

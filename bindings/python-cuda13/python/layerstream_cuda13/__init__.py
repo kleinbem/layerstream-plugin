@@ -28,7 +28,7 @@ def preload_nvidia_libraries() -> list[str]:
     for mod_name, pattern in candidates:
         try:
             spec = importlib.util.find_spec(mod_name)
-        except ImportError, ValueError:
+        except (ImportError, ValueError):
             spec = None
         if spec is None or not spec.submodule_search_locations:
             continue

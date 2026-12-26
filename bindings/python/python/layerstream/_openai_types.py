@@ -1,8 +1,9 @@
-"""OpenAI-compatible response dataclasses with PEP 695 generic defaults (Python 3.15+)."""
+"""OpenAI-compatible response dataclasses with PEP 695 generics (Python 3.12+)."""
+
+from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
-from typing import Any
 
 from ._types import JsonDict
 
@@ -46,7 +47,7 @@ class ChoiceDeltaToolCall(_OpenAIModel):
 
 
 @dataclass(slots=True)
-class ChatCompletionMessage[T = Any](_OpenAIModel):
+class ChatCompletionMessage[T](_OpenAIModel):
     role: str = "assistant"
     content: str | None = None
     reasoning_content: str | None = None
@@ -55,7 +56,7 @@ class ChatCompletionMessage[T = Any](_OpenAIModel):
 
 
 @dataclass(frozen=True, slots=True)
-class Choice[T = Any](_OpenAIModel):
+class Choice[T](_OpenAIModel):
     index: int
     message: ChatCompletionMessage[T]
     finish_reason: str | None = "stop"
@@ -70,7 +71,7 @@ class CompletionUsage(_OpenAIModel):
 
 
 @dataclass(frozen=True, slots=True)
-class ChatCompletion[T = Any](_OpenAIModel):
+class ChatCompletion[T](_OpenAIModel):
     id: str
     choices: list[Choice[T]]
     created: int

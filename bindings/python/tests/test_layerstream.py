@@ -930,7 +930,7 @@ def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -
             }
 
         @classmethod
-        def model_validate_json(cls, raw: str) -> MockPydanticV2Model:
+        def model_validate_json(cls, raw: str) -> "MockPydanticV2Model":
             d = json.loads(raw)
             return cls(mode=d["mode"], flag=d["flag"])
 
@@ -1614,7 +1614,7 @@ def test_cli_inspect_check_chat_and_rust_axum_server(
 @dataclass(frozen=True, slots=True)
 class _RecursiveTreeNode:
     label: str
-    children: list[_RecursiveTreeNode]
+    children: list["_RecursiveTreeNode"]
 
 
 def test_recursive_dataclass_schema_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:

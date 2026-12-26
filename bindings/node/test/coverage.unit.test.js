@@ -280,9 +280,8 @@ test("TokenStream covers abort, cancel, close idempotency, asyncDispose, and ite
   assert.equal(nsThrow.closed, true);
 
   const nsDisp = makeFakeNativeStream(["a"]);
-  {
-    await using _s = new TokenStream(nsDisp);
-  }
+  const sDisp = new TokenStream(nsDisp);
+  await sDisp[Symbol.asyncDispose]();
   assert.equal(nsDisp.closed, true);
 
   // Abort firing while awaiting nextChunk()
@@ -482,9 +481,8 @@ test("AutoModel validation, isolated/inproc error mapping, abort paths, and asyn
     /gen-mid-abort/,
   );
 
-  {
-    await using _disp = new AutoModel(makeFakeBackend(), false);
-  }
+  const dispModel = new AutoModel(makeFakeBackend(), false);
+  await dispModel[Symbol.asyncDispose]();
 });
 
 test("openai.js covers constructor forms, response formats, streams, fallback engines, and unloadAll", async () => {
@@ -670,15 +668,14 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
   await assert.rejects(() => ccsIt.throw(new Error("manual")), /manual/);
   assert.equal((await ccsIt.next()).done, true);
 
-  {
-    await using _ccsDisp = new ChatCompletionStream(
-      new TokenStream(makeFakeNativeStream(["x"])),
-      "id5",
-      100,
-      "m",
-      true,
-    );
-  }
+  const ccsDisp = new ChatCompletionStream(
+    new TokenStream(makeFakeNativeStream(["x"])),
+    "id5",
+    100,
+    "m",
+    true,
+  );
+  await ccsDisp[Symbol.asyncDispose]();
 
   // ChatCompletionStream early break (iterator return()) + close during pending innerIter.next()
   const ccsBreak = new ChatCompletionStream(
@@ -760,14 +757,8 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     break;
   }
 
-  {
-    await using _csDisp = new CompletionStream(
-      new TokenStream(makeFakeNativeStream(["a"])),
-      "c4",
-      100,
-      "m",
-    );
-  }
+  const csDisp = new CompletionStream(new TokenStream(makeFakeNativeStream(["a"])), "c4", 100, "m");
+  await csDisp[Symbol.asyncDispose]();
 
   // ModelManager: defaultId alias resolution + unloadAll error propagation
   const origFromPretrained = AutoModel.fromPretrained;
@@ -786,7 +777,8 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     await lazyClient.completions.create({ model: "second-spec", prompt: "hi" });
     await assert.rejects(() => lazyClient.unload(), /unload fail/);
 
-    await using _dispClient = new OpenAI("third-spec");
+    const dispClient = new OpenAI("third-spec");
+    await dispClient[Symbol.asyncDispose]();
 
     // unloadAll() drains in-flight model load before unloading
     let resolveInFlight;

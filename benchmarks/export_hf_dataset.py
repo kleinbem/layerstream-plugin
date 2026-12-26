@@ -46,7 +46,7 @@ def load_dir_hardware(round_dir: Path) -> tuple[str, str]:
                 hw = meta.get("hardware") or DEFAULT_HARDWARE
                 hw_id = meta.get("hardware_id") or DEFAULT_HARDWARE_ID
                 return str(hw), str(hw_id)
-        except OSError, json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             pass
     return DEFAULT_HARDWARE, DEFAULT_HARDWARE_ID
 

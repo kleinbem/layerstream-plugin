@@ -87,13 +87,13 @@ def read_ina3221_watts() -> float | None:
         if p_path.exists():
             try:
                 return float(p_path.read_text().strip()) / 1_000_000.0
-            except OSError, ValueError:
+            except (OSError, ValueError):
                 pass
         try:
             mv = float((hw / "in1_input").read_text().strip())
             ma = float((hw / "curr1_input").read_text().strip())
             return (mv * ma) / 1_000_000.0
-        except OSError, ValueError:
+        except (OSError, ValueError):
             continue
     return None
 
