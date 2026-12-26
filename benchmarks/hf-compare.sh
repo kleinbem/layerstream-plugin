@@ -27,6 +27,8 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
 fi
 
+mkdir -p "$W"
+W="$(cd "$W" && pwd -P)"
 mkdir -p "$W/models" "$W/out" "$W/bin"
 RUN_MANIFEST="$W/out/current_runs.$$.txt"
 : > "$RUN_MANIFEST"
@@ -230,9 +232,12 @@ for path in paths:
 
     ttfts = [r["ttft_s"] for r in recs if is_ok(r) and r.get("ttft_s") is not None]
     toks = [r["tok_s"] for r in recs if is_ok(r) and r.get("tok_s") is not None]
+    simulated = any(bool(r.get("simulated")) for r in recs)
     rows.append({
         "runner": runner_label,
         "workload": workload,
+        "execution_mode": "dry_run" if simulated else "live",
+        "simulated": simulated,
         "slot2_model": slot2_model,
         "native_ok": tally("native-"),
         "plugin_ok": tally("plugin-"),
@@ -246,12 +251,15 @@ for path in paths:
 with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
     json.dump(rows, f, indent=2)
 
-print("\n| Runner | Workload | Slot-2 Model | Native OK | Slot-2 / Plugin OK | Small OK | Avg TTFT (s) | Avg Decode (tok/s) | Peak VRAM (MiB) | Idle VRAM (MiB) |")
-print("|---|---|---|---|---|---|---:|---:|---:|---:|")
+if any(r["simulated"] for r in rows):
+    print("\n> **[DRY-RUN / SIMULATED]** Synthetic placeholder metrics (`DRY=1`); not hardware measurements.")
+
+print("\n| Runner | Workload | Mode | Slot-2 Model | Native OK | Slot-2 / Plugin OK | Small OK | Avg TTFT (s) | Avg Decode (tok/s) | Peak VRAM (MiB) | Idle VRAM (MiB) |")
+print("|---|---|---|---|---|---|---|---:|---:|---:|---:|")
 for r in rows:
     ttft = f"{r['avg_ttft_s']:.2f}" if r["avg_ttft_s"] is not None else "-"
     tok = f"{r['avg_tok_s']:.2f}" if r["avg_tok_s"] is not None else "-"
-    print(f"| {r['runner']} | {r['workload']} | {r['slot2_model']} | {r['native_ok']} | {r['plugin_ok']} | {r['small_ok']} | {ttft} | {tok} | {r['peak_vram_mib']} | {r['idle_vram_mib']} |")
+    print(f"| {r['runner']} | {r['workload']} | {r['execution_mode']} | {r['slot2_model']} | {r['native_ok']} | {r['plugin_ok']} | {r['small_ok']} | {ttft} | {tok} | {r['peak_vram_mib']} | {r['idle_vram_mib']} |")
 PY
 chmod +x "$W/bin/summarize.py"
 
@@ -285,7 +293,7 @@ run_workload() {
   call_model() {
     local label=$1 model=$2 max=$3 prompt=$4
     if [ "$DRY" = "1" ]; then
-      printf '{"label":"%s","model":"%s","http":200,"ok":true,"ttft_s":0.100,"total_s":0.500,"completion_tokens":%s,"tok_s":100.0,"error":null}\n' \
+      printf '{"label":"%s","model":"%s","execution_mode":"dry_run","simulated":true,"http":200,"ok":true,"ttft_s":0.100,"total_s":0.500,"completion_tokens":%s,"tok_s":100.0,"error":null}\n' \
         "$label" "$model" "$max" >> "$run_dir/results.jsonl"
       return
     fi

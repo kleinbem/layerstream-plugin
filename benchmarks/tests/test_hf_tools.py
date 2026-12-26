@@ -586,6 +586,208 @@ def test_mcp_server_benchmark_queries(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mcp.build_app() is not None
 
 
+def test_export_hf_dataset_rejects_missing_results_dir_without_overwriting(tmp_path: Path) -> None:
+    out_dir = tmp_path / "hf-dataset"
+    data_dir = out_dir / "data"
+    data_dir.mkdir(parents=True)
+    sentinel = '[{"keep": true}]\n'
+    json_path = data_dir / "benchmarks.json"
+    json_path.write_text(sentinel, encoding="utf-8")
+
+    proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "export_hf_dataset.py"),
+            "--results-dir",
+            str(tmp_path / "missing-results"),
+            "--out-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert json_path.read_text(encoding="utf-8") == sentinel
+
+
+def test_export_hf_dataset_require_parquet_fails_before_writing_json(tmp_path: Path) -> None:
+    out_dir = tmp_path / "hf-dataset"
+    data_dir = out_dir / "data"
+    data_dir.mkdir(parents=True)
+    sentinel = '[{"keep": true}]\n'
+    json_path = data_dir / "benchmarks.json"
+    json_path.write_text(sentinel, encoding="utf-8")
+
+    # Block pyarrow import in the child process to verify fail-before-write semantics.
+    blocker_dir = tmp_path / "block_pyarrow"
+    blocker_dir.mkdir()
+    (blocker_dir / "pyarrow.py").write_text(
+        'raise ImportError("blocked for test")\n', encoding="utf-8"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(blocker_dir)
+
+    proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "export_hf_dataset.py"),
+            "--results-dir",
+            str(BENCHMARKS_DIR / "results"),
+            "--out-dir",
+            str(out_dir),
+            "--require-parquet",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert json_path.read_text(encoding="utf-8") == sentinel
+
+
+def test_hf_estimator_bounds_deeply_nested_gguf_arrays() -> None:
+    est = _load_module("layerstream_hf_estimator_depth_test", BENCHMARKS_DIR / "hf_estimator.py")
+    # Build a valid GGUF header with a scalar KV followed by 1,200 nested 1-element arrays.
+    nested = bytearray()
+    for _ in range(1200):
+        nested.extend(struct.pack("<IQ", 9, 1))
+    nested.extend(struct.pack("<IQ", 4, 1))
+    nested.extend(struct.pack("<I", 42))
+    payload = _build_synthetic_gguf(
+        [
+            ("general.architecture", 8, _gguf_str("llama")),
+            ("evil.nested", 9, bytes(nested)),
+        ]
+    )
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, n: int = -1) -> bytes:
+            return payload[:n] if n >= 0 else payload
+
+    with patch.object(est.urllib.request, "urlopen", return_value=_FakeResp()):
+        meta = est._probe_remote_gguf_header("org/repo", "nested.gguf")
+    assert meta["architecture"] == "llama"
+
+
+def test_bench_colibri_ina3221_voltage_current_fallback(tmp_path: Path) -> None:
+    colibri = _load_module("layerstream_bench_colibri_test", BENCHMARKS_DIR / "bench_colibri.py")
+    hw = tmp_path / "hwmon0"
+    hw.mkdir()
+    (hw / "name").write_text("ina3221\n", encoding="utf-8")
+    (hw / "in1_input").write_text("5000\n", encoding="utf-8")
+    (hw / "curr1_input").write_text("2000\n", encoding="utf-8")
+
+    with patch.object(colibri.Path, "glob", return_value=[hw]):
+        watts = colibri.read_ina3221_watts()
+    assert watts == pytest.approx(10.0)
+
+
+def test_hf_compare_dry_run_supports_relative_workdir_and_labels_simulated(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    env.update(
+        {
+            "DRY": "1",
+            "W": "rel-work",
+            "RUNNERS": "mesh-off",
+            "WORKLOADS": "coexistence",
+            "REPS": "1",
+        }
+    )
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+    proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [bash_bin, str(BENCHMARKS_DIR / "hf-compare.sh")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[DRY-RUN / SIMULATED]" in proc.stdout
+    summary = json.loads((tmp_path / "rel-work/out/summary.json").read_text(encoding="utf-8"))
+    assert len(summary) == 1
+    assert summary[0]["simulated"] is True
+    assert summary[0]["execution_mode"] == "dry_run"
+    jsonl_lines = (
+        (tmp_path / "rel-work/out/mesh-off/coexistence/results.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert jsonl_lines
+    assert all(json.loads(line)["simulated"] is True for line in jsonl_lines)
+
+
+def test_bench_llama_cpp_keeps_null_decode_and_consistent_total_interval(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-llama"
+    fake_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${FAKE_FAIL:-0}" = "1" ]; then exit 1; fi\n'
+        "cat >&2 <<'EOF'\n"
+        "llama_perf_context_print:        load time =   2000.00 ms\n"
+        "llama_perf_context_print: prompt eval time =   1000.00 ms /    10 tokens (  100.00 ms per token,    10.00 tokens per second)\n"
+        "llama_perf_context_print:        eval time =   3000.00 ms /    15 runs   (  200.00 ms per token,     5.00 tokens per second)\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    model = tmp_path / "dummy.gguf"
+    model.write_bytes(b"GGUF")
+
+    ok_proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "bench_llama_cpp.py"),
+            "--bin",
+            str(fake_bin),
+            "--model",
+            str(model),
+            "--workload",
+            "open_ended",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ok_rec = json.loads(ok_proc.stdout)[0]
+    assert ok_rec["decode_time_s"] == pytest.approx(3.0)
+    assert ok_rec["total_time_s"] == pytest.approx(4.0)
+    assert ok_rec["total_tok_per_s"] == pytest.approx(15.0 / 4.0, rel=1e-3)
+    assert isinstance(ok_rec["wall_time_s"], float)
+
+    fail_env = os.environ.copy()
+    fail_env["FAKE_FAIL"] = "1"
+    fail_proc = subprocess.run(  # noqa: S603 — repo-local test invocation
+        [
+            sys.executable,
+            str(BENCHMARKS_DIR / "bench_llama_cpp.py"),
+            "--bin",
+            str(fake_bin),
+            "--model",
+            str(model),
+            "--workload",
+            "open_ended",
+        ],
+        env=fail_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    fail_rec = json.loads(fail_proc.stdout)[0]
+    assert fail_rec["status"] == "error_rc_1"
+    assert fail_rec["decode_time_s"] is None
+    assert fail_rec["total_time_s"] is None
+    assert fail_rec["total_tok_per_s"] is None
+    assert isinstance(fail_rec["wall_time_s"], float)
+
+
 @pytest.mark.skipif(
     not LIVE_ENABLED,
     reason="Set HF_LIVE_TESTS=1 to run live Hugging Face Hub tests ($0 extra cost)",

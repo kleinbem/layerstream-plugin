@@ -189,8 +189,8 @@ print(
 ### Bare-Metal Reproduction
 
 ```bash
-# Reproduce full clean-host Round 12 suite with pure-Rust xtask (includes physical zram guard)
-cargo xtask bench-round --bin target/release/examples/bench --models-dir /mnt/models --out-dir benchmarks/results/round12_v063 --round r12
+# Reproduce full clean-host Round 12 suite into a fresh output directory outside benchmarks/results (includes physical zram guard)
+cargo xtask bench-round --bench target/release/examples/bench --models-dir /mnt/models --out-dir /tmp/round12_repro --round r12
 cargo run --release -p layerstream-core --example bench --features cuda -- \
   --model Qwen2.5-14B-Instruct-Q4_K_M.gguf \
   --draft-model qwen2.5-0.5b-instruct-q4_k_m.gguf \
@@ -201,17 +201,22 @@ python3 benchmarks/bench_llama_cpp.py \
   --bin ./llama-completion --model Qwen2.5-14B-Instruct-Q4_K_M.gguf \
   --ngl 12 --extra-arg=-b --extra-arg 512 --extra-arg=-ub --extra-arg 512
 
-# Reproduce HF accelerate baseline
-python3 benchmarks/bench_accelerate.py \
+# Reproduce HF accelerate baseline (300s wall timeout; runner only emits JSON after the loop completes,
+# so a `timeout 300` exit status 124 records the timed-out baseline)
+timeout 300 python3 benchmarks/bench_accelerate.py \
   --model Qwen/Qwen2.5-14B-Instruct --offload-dir ./accel-offload \
-  --gpu-max-mem 3GiB --cpu-max-mem 1GiB
+  --gpu-max-mem 3GiB --cpu-max-mem 1GiB \
+  --workload open_ended --max-tokens 16
 
-# Reproduce AirLLM 4.0.0 baseline
+# Reproduce AirLLM 4.0.0 warm baseline (separate runs reusing existing shards with 8 generated tokens)
 python3 benchmarks/bench_airllm.py \
   --model Qwen/Qwen2.5-14B-Instruct --compression 4bit \
-  --layer-shards-dir ./airllm-shards
+  --layer-shards-dir ./airllm-shards --workload open_ended --max-tokens 8
+python3 benchmarks/bench_airllm.py \
+  --model Qwen/Qwen2.5-14B-Instruct --compression 4bit \
+  --layer-shards-dir ./airllm-shards --workload code_edit --max-tokens 8
 
-# Regenerate normalized JSON / JSONL / Parquet dataset
+# Regenerate normalized JSON / JSONL / Parquet dataset (requires pyarrow)
 python3 benchmarks/export_hf_dataset.py \
-  --results-dir benchmarks/results --out-dir benchmarks/hf-dataset
+  --results-dir benchmarks/results --out-dir benchmarks/hf-dataset --require-parquet
 ```
