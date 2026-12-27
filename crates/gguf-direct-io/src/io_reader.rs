@@ -406,21 +406,16 @@ impl LayerIoPool {
             return Ok(0);
         }
 
-        let spans = {
-            let cached = self.span_cache.lock().get(&layer_idx).cloned();
-            if let Some(s) = cached {
-                s
-            } else {
-                let Some(reqs) = requests else {
-                    return Ok(0);
-                };
-                let planned: Arc<[CoalescedSpan]> =
-                    Arc::from(self.index.plan_coalesced_spans(reqs)?);
-                self.span_cache
-                    .lock()
-                    .insert(layer_idx, Arc::clone(&planned));
-                planned
-            }
+        let spans = if let Some(reqs) = requests {
+            let planned: Arc<[CoalescedSpan]> = Arc::from(self.index.plan_coalesced_spans(reqs)?);
+            self.span_cache
+                .lock()
+                .insert(layer_idx, Arc::clone(&planned));
+            planned
+        } else if let Some(s) = self.span_cache.lock().get(&layer_idx).cloned() {
+            s
+        } else {
+            return Ok(0);
         };
 
         let total_aligned: usize = spans.iter().map(|s| s.aligned_len).sum();
@@ -1075,7 +1070,9 @@ impl Drop for LayerIoPool {
                 } else {
                     0.0
                 };
-                eprintln!(
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[layerstream-io-profile] read={mib:.1}MiB chunks={reads} zc_loads={zc} \
                      chunk_cap={}MiB threads={} moe_threads={} direct={} sparse_direct={} pread={pread_ms:.1}ms ({bw:.0} MiB/s) \
                      memcpy={copy_ms:.1}ms expert_cache={hits}/{} ({hit_pct:.1}% hit, {cached_mib:.1}MiB saved)",

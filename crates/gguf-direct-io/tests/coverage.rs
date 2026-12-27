@@ -116,6 +116,24 @@ fn load_layer_direct_into_zero_copy_and_fallbacks_work() {
         .unwrap();
     assert_eq!(n2, 2);
 
+    // Explicit `Some(requests)` overrides the cached plan for layer 0 instead of returning stale tensors.
+    let single_req = [("blk.0.w1", 0usize, 4096usize)];
+    let n3 = pool
+        .load_layer_direct_into(0, Some(&single_req), pin, &mut slices)
+        .unwrap();
+    assert_eq!(n3, 1);
+    let s0 = &slices[0];
+    assert_eq!(
+        &pin[s0.src_offset as usize..(s0.src_offset + s0.len) as usize],
+        &payload[12288..16384]
+    );
+    // Restore original 2-tensor plan before checking tiny_slices fallback below.
+    assert_eq!(
+        pool.load_layer_direct_into(0, Some(&reqs), pin, &mut slices)
+            .unwrap(),
+        2
+    );
+
     // Undersized pin_buf or out_slices falls back cleanly with Ok(0).
     let mut tiny_slices = [DirectSpanSlice::default(); 1];
     assert_eq!(

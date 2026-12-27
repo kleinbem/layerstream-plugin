@@ -188,6 +188,7 @@ pub struct StreamEngine {
     io_pool: Option<*mut LayerIoPool>,
     n_batch: usize,
     cached_kv_tokens: Vec<i32>,
+    kv_tokens_known: bool,
     expert_profile_path: Option<PathBuf>,
 }
 
@@ -295,6 +296,7 @@ impl StreamEngine {
             io_pool: io_pool_raw,
             n_batch: cfg.n_batch.max(1) as usize,
             cached_kv_tokens: Vec::new(),
+            kv_tokens_known: true,
             expert_profile_path: None,
         };
 
@@ -625,6 +627,7 @@ impl StreamEngine {
 
     pub fn kv_clear(&mut self) {
         self.cached_kv_tokens.clear();
+        self.kv_tokens_known = true;
         // SAFETY: `self.raw` is a live `LsEngine` handle and all passed pointers/slices remain valid for the duration of the FFI call.
         unsafe { ls_engine_kv_clear(self.raw.as_ptr()) };
     }
@@ -635,11 +638,30 @@ impl StreamEngine {
         if ok {
             if pos_min <= 0 {
                 self.cached_kv_tokens.clear();
+                self.kv_tokens_known = true;
             } else {
                 self.cached_kv_tokens.truncate(pos_min as usize);
             }
         }
         ok
+    }
+
+    pub(super) fn record_evaluated_kv(&mut self, tokens: &[i32], pos_start: i32) {
+        if pos_start < 0 {
+            self.kv_tokens_known = false;
+            return;
+        }
+        let start = pos_start as usize;
+        if start == 0 {
+            self.cached_kv_tokens.clear();
+            self.cached_kv_tokens.extend_from_slice(tokens);
+            self.kv_tokens_known = true;
+        } else if self.kv_tokens_known && start <= self.cached_kv_tokens.len() {
+            self.cached_kv_tokens.truncate(start);
+            self.cached_kv_tokens.extend_from_slice(tokens);
+        } else {
+            self.kv_tokens_known = false;
+        }
     }
 
     /// Returns the number of committed tokens currently tracked in the engine's KV prefix cache.

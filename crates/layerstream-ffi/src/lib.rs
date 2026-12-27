@@ -31,6 +31,52 @@ const VERSION_CSTR: &CStr =
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+    static ACTIVE_CALLBACK_ENGINES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CallbackReentryGuard {
+    engine_addr: usize,
+}
+
+impl CallbackReentryGuard {
+    fn enter(engine: *const LayerStreamEngine) -> Self {
+        let engine_addr = engine as usize;
+        ACTIVE_CALLBACK_ENGINES.with(|active| active.borrow_mut().push(engine_addr));
+        Self { engine_addr }
+    }
+}
+
+impl Drop for CallbackReentryGuard {
+    fn drop(&mut self) {
+        ACTIVE_CALLBACK_ENGINES.with(|active| {
+            let mut list = active.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|&a| a == self.engine_addr) {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
+fn is_engine_in_callback(engine: *const LayerStreamEngine) -> bool {
+    let addr = engine as usize;
+    ACTIVE_CALLBACK_ENGINES.with(|active| active.borrow().contains(&addr))
+}
+
+/// # Safety
+/// `engine` must be null or point to a live `LayerStreamEngine`.
+unsafe fn lock_engine_session<'a>(
+    engine: *const LayerStreamEngine,
+) -> Result<parking_lot::MutexGuard<'a, LoadedSession>> {
+    if engine.is_null() {
+        bail!("engine must not be NULL");
+    }
+    if is_engine_in_callback(engine) {
+        bail!(
+            "engine is busy: re-entrant calls on the same LayerStreamEngine from inside its token callback are not permitted"
+        );
+    }
+    // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
+    Ok(unsafe { &*engine }.session.lock())
 }
 
 fn clear_last_error() {
@@ -98,7 +144,12 @@ where
 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(ptr)) => ptr,
+        Ok(Ok(ptr)) => {
+            // Clear any nested callback error (e.g. rejected re-entrant call) when the
+            // outer FFI call succeeds, keeping `layerstream_last_error()` NULL on success.
+            clear_last_error();
+            ptr
+        }
         Ok(Err(err)) => {
             set_last_error(format!("{err:#}"));
             ptr::null_mut()
@@ -526,8 +577,16 @@ pub unsafe extern "C" fn layerstream_engine_free(engine: *mut LayerStreamEngine)
     if engine.is_null() {
         return;
     }
-    // SAFETY: Caller transfers ownership of `engine` created by `Box::into_raw`.
-    let _ = unsafe { Box::from_raw(engine) };
+    if is_engine_in_callback(engine) {
+        set_last_error(
+            "engine is busy: cannot free LayerStreamEngine from inside its own token callback",
+        );
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller transfers ownership of `engine` created by `Box::into_raw`.
+        drop(unsafe { Box::from_raw(engine) });
+    }));
 }
 
 /// # Safety
@@ -537,11 +596,8 @@ pub unsafe extern "C" fn layerstream_engine_stats_json(
     engine: *const LayerStreamEngine,
 ) -> *mut c_char {
     run_ptr(|| {
-        if engine.is_null() {
-            bail!("engine must not be NULL");
-        }
-        // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let guard = unsafe { &*engine }.session.lock();
+        // SAFETY: Caller guarantees `engine` is null or points to a live `LayerStreamEngine`.
+        let guard = unsafe { lock_engine_session(engine) }?;
         let snap = guard.stats_snapshot();
         Ok(into_c_string(serde_json::to_string(&snap)?))
     })
@@ -572,7 +628,7 @@ pub unsafe extern "C" fn layerstream_engine_generate(
         };
 
         // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let mut session = unsafe { &*engine }.session.lock();
+        let mut session = unsafe { lock_engine_session(engine) }?;
         let (opts, _, _, _) = parse_gen_options(opts_str, session.default_max_draft_tokens)?;
         let mut text = String::new();
         let LoadedSession {
@@ -625,8 +681,9 @@ pub unsafe extern "C" fn layerstream_engine_generate_stream(
         };
 
         // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let mut session = unsafe { &*engine }.session.lock();
+        let mut session = unsafe { lock_engine_session(engine) }?;
         let (opts, _, _, _) = parse_gen_options(opts_str, session.default_max_draft_tokens)?;
+        let engine_ptr: *const LayerStreamEngine = engine;
         let LoadedSession {
             ref mut engine,
             ref mut draft,
@@ -640,6 +697,7 @@ pub unsafe extern "C" fn layerstream_engine_generate_stream(
             cancel_flag,
             |_tok, piece| {
                 if let Some(callback) = cb {
+                    let _guard = CallbackReentryGuard::enter(engine_ptr);
                     callback(piece.as_ptr().cast::<c_char>(), piece.len(), user_data)
                 } else {
                     true
@@ -676,7 +734,7 @@ pub unsafe extern "C" fn layerstream_engine_chat(
         };
 
         // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let mut session = unsafe { &*engine }.session.lock();
+        let mut session = unsafe { lock_engine_session(engine) }?;
         let (opts, add_gen_prompt, tools, parse_out) =
             parse_gen_options(opts_str, session.default_max_draft_tokens)?;
         let prompt = format_chat_prompt(&session, msgs_str, add_gen_prompt, tools.as_deref())?;
@@ -748,10 +806,11 @@ pub unsafe extern "C" fn layerstream_engine_chat_stream(
         };
 
         // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let mut session = unsafe { &*engine }.session.lock();
+        let mut session = unsafe { lock_engine_session(engine) }?;
         let (opts, add_gen_prompt, tools, _) =
             parse_gen_options(opts_str, session.default_max_draft_tokens)?;
         let prompt = format_chat_prompt(&session, msgs_str, add_gen_prompt, tools.as_deref())?;
+        let engine_ptr: *const LayerStreamEngine = engine;
         let LoadedSession {
             ref mut engine,
             ref mut draft,
@@ -765,6 +824,7 @@ pub unsafe extern "C" fn layerstream_engine_chat_stream(
             cancel_flag,
             |_tok, piece| {
                 if let Some(callback) = cb {
+                    let _guard = CallbackReentryGuard::enter(engine_ptr);
                     callback(piece.as_ptr().cast::<c_char>(), piece.len(), user_data)
                 } else {
                     true
@@ -781,11 +841,8 @@ pub unsafe extern "C" fn layerstream_engine_chat_stream(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layerstream_engine_kv_clear(engine: *mut LayerStreamEngine) -> c_int {
     run_int(|| {
-        if engine.is_null() {
-            bail!("engine must not be NULL");
-        }
-        // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        unsafe { &*engine }.session.lock().engine.kv_clear();
+        // SAFETY: Caller guarantees `engine` is null or points to a live `LayerStreamEngine`.
+        unsafe { lock_engine_session(engine) }?.engine.kv_clear();
         Ok(0)
     })
 }
@@ -798,14 +855,13 @@ pub unsafe extern "C" fn layerstream_engine_kv_trim(
     pos_min: i32,
 ) -> c_int {
     run_int(|| {
-        if engine.is_null() {
-            bail!("engine must not be NULL");
-        }
         if pos_min < 0 {
             bail!("pos_min must be non-negative");
         }
-        // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let trimmed = unsafe { &*engine }.session.lock().engine.kv_trim(pos_min);
+        // SAFETY: Caller guarantees `engine` is null or points to a live `LayerStreamEngine`.
+        let trimmed = unsafe { lock_engine_session(engine) }?
+            .engine
+            .kv_trim(pos_min);
         Ok(c_int::from(trimmed))
     })
 }
@@ -818,15 +874,10 @@ pub unsafe extern "C" fn layerstream_engine_save_state(
     path: *const c_char,
 ) -> i64 {
     run_i64(|| {
-        if engine.is_null() {
-            bail!("engine must not be NULL");
-        }
         // SAFETY: Caller guarantees `path` is null or a valid NUL-terminated C string.
         let path_str = unsafe { read_required_str(path, "path") }?;
-        // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let n = unsafe { &*engine }
-            .session
-            .lock()
+        // SAFETY: Caller guarantees `engine` is null or points to a live `LayerStreamEngine`.
+        let n = unsafe { lock_engine_session(engine) }?
             .engine
             .save_state(path_str)?;
         i64::try_from(n).context("saved state size exceeds i64::MAX")
@@ -841,15 +892,10 @@ pub unsafe extern "C" fn layerstream_engine_load_state(
     path: *const c_char,
 ) -> i64 {
     run_i64(|| {
-        if engine.is_null() {
-            bail!("engine must not be NULL");
-        }
         // SAFETY: Caller guarantees `path` is null or a valid NUL-terminated C string.
         let path_str = unsafe { read_required_str(path, "path") }?;
-        // SAFETY: Caller guarantees `engine` points to a live `LayerStreamEngine`.
-        let n = unsafe { &*engine }
-            .session
-            .lock()
+        // SAFETY: Caller guarantees `engine` is null or points to a live `LayerStreamEngine`.
+        let n = unsafe { lock_engine_session(engine) }?
             .engine
             .load_state(path_str)?;
         i64::try_from(n).context("loaded state size exceeds i64::MAX")

@@ -107,7 +107,22 @@ where
             }
         }
     };
-    evict_state.residency.evict_now().await;
+    if evict_state
+        .residency
+        .evict_now_with_timeout(drain_timeout)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_ms = drain_timeout.as_millis() as u64,
+            "residency eviction timed out during shutdown while a model load was still in flight"
+        );
+        res?;
+        anyhow::bail!(
+            "shutdown residency eviction timed out after {}ms",
+            drain_timeout.as_millis()
+        );
+    }
     res?;
     Ok(())
 }

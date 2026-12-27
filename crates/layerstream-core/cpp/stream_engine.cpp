@@ -439,17 +439,35 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         : (64ULL * 1024 * 1024);
     const uint64_t reserve = slot_reserve + kv_bytes + compute_scratch + driver_and_io_reserve;
 
+    uint64_t stream_head_alloc_bytes = 0;
+    if (stream_head_candidate.has_value()) {
+        stream_head_alloc_bytes = align_up(
+            std::max<size_t>(
+                ggml_backend_buft_get_alloc_size(target_buft, stream_head_candidate->tensor),
+                static_cast<size_t>(stream_head_candidate->nbytes)
+            ),
+            4096
+        );
+    }
+    // When full residency (R = n_layers) is chosen, there are no streamed dense layers
+    // to share a slot with `stream_head_candidate`. On unified memory / CPU (`!allow_cpu_offload`),
+    // the head falls back to permanent resident memory, so include it in full-residency checks.
+    const uint64_t full_res_head_bytes =
+        (stream_head_candidate.has_value() && !allow_cpu_offload) ? stream_head_alloc_bytes : 0;
+    uint64_t active_budget_cap = 0;
+
     if (cfg->resident_layers >= 0) {
         R = std::min<uint32_t>(static_cast<uint32_t>(cfg->resident_layers), eng->n_layers);
         if (probed_safe_cap_valid && R > 0) {
             // Clamp explicit resident_layers if it would exceed safe GPU memory capacity.
             uint64_t max_allowed = probed_safe_cap;
+            active_budget_cap = max_allowed;
             uint64_t total_all_layers = 0;
             for (uint32_t il = 0; il < eng->n_layers; ++il) {
                 total_all_layers += eng->layer_plans[il].total_bytes;
             }
             const bool fits_full = (R == eng->n_layers) &&
-                (base_resident_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= max_allowed);
+                (base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= max_allowed);
             if (!fits_full) {
                 uint32_t clamped_r = 0;
                 uint64_t used = base_resident_bytes + reserve;
@@ -471,6 +489,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             }
         }
     } else if (effective_budget > 0) {
+        active_budget_cap = effective_budget;
         if (kv_bytes * 2 > effective_budget && cfg->kv_cache_type == 0) {
             constexpr uint64_t kMiB = 1024ULL * 1024ULL;
             std::fprintf(
@@ -489,7 +508,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         for (uint32_t il = 0; il < eng->n_layers; ++il) {
             total_all_layers += eng->layer_plans[il].total_bytes;
         }
-        if (base_resident_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= effective_budget) {
+        if (base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= effective_budget) {
             R = eng->n_layers;
         } else {
             while (R < eng->n_layers && used + eng->layer_plans[R].total_bytes <= effective_budget) {
@@ -498,36 +517,35 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             }
         }
     }
-    eng->resident_layers = R;
-    eng->streamed_layers = eng->n_layers - R;
-
-    // Count streamed dense vs streamed MoE layers for R..n_layers.
     uint64_t streamed_dense_max = 0;
     uint64_t streamed_moe_max = 0;
-    for (uint32_t l = R; l < eng->n_layers; ++l) {
-        if (eng->layer_plans[l].is_moe_sparse) {
-            eng->streamed_moe_layers += 1;
-            streamed_moe_max = std::max(streamed_moe_max, eng->layer_plans[l].total_bytes);
-        } else {
-            eng->streamed_dense_layers += 1;
-            streamed_dense_max = std::max(streamed_dense_max, eng->layer_plans[l].total_bytes);
+    auto recount_streamed = [&]() {
+        eng->resident_layers = R;
+        eng->streamed_layers = eng->n_layers - R;
+        eng->streamed_dense_layers = 0;
+        eng->streamed_moe_layers = 0;
+        streamed_dense_max = 0;
+        streamed_moe_max = 0;
+        for (uint32_t l = R; l < eng->n_layers; ++l) {
+            if (eng->layer_plans[l].is_moe_sparse) {
+                eng->streamed_moe_layers += 1;
+                streamed_moe_max = std::max(streamed_moe_max, eng->layer_plans[l].total_bytes);
+            } else {
+                eng->streamed_dense_layers += 1;
+                streamed_dense_max = std::max(streamed_dense_max, eng->layer_plans[l].total_bytes);
+            }
         }
-    }
-    eng->moe_active_streaming = (eng->streamed_moe_layers > 0);
-    eng->stream_end_layer = eng->n_layers;
+        eng->moe_active_streaming = (eng->streamed_moe_layers > 0);
+        eng->stream_end_layer = eng->n_layers;
+    };
+    recount_streamed();
 
     // Resolve `--stream-head` candidate: stream through ping-pong GPU slots when it fits
     // within `streamed_dense_max` (0 extra VRAM!), otherwise fall back cleanly to CPU RAM
-    // (on GPU) or normal resident buffer (on CPU).
+    // (on GPU) or normal resident buffer (on CPU / unified memory).
     if (stream_head_candidate.has_value()) {
         TensorBinding head_tb = std::move(*stream_head_candidate);
-        const size_t head_alloc = align_up(
-            std::max<size_t>(
-                ggml_backend_buft_get_alloc_size(target_buft, head_tb.tensor),
-                static_cast<size_t>(head_tb.nbytes)
-            ),
-            4096
-        );
+        const size_t head_alloc = static_cast<size_t>(stream_head_alloc_bytes);
         if (eng->streamed_dense_layers > 0 && head_alloc <= streamed_dense_max) {
             LayerPlan head_plan;
             head_plan.layer_idx = static_cast<int32_t>(eng->n_layers);
@@ -542,6 +560,24 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         } else if (allow_cpu_offload) {
             cpu_non_layer_tensors.push_back(std::move(head_tb));
         } else {
+            // Head falls back to permanent resident memory: demote resident layers if needed
+            // so adding `stream_head_alloc_bytes` never exceeds `active_budget_cap`.
+            if (active_budget_cap > 0 && R > 0) {
+                uint64_t res_layers_bytes = 0;
+                for (uint32_t il = 0; il < R; ++il) {
+                    res_layers_bytes += eng->layer_plans[il].total_bytes;
+                }
+                const uint64_t fixed_overhead = (R == eng->n_layers)
+                    ? (kv_bytes + compute_scratch + driver_and_io_reserve)
+                    : reserve;
+                if (base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + fixed_overhead > active_budget_cap) {
+                    while (R > 0 && base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + reserve > active_budget_cap) {
+                        --R;
+                        res_layers_bytes -= eng->layer_plans[R].total_bytes;
+                    }
+                    recount_streamed();
+                }
+            }
             gpu_non_layer_tensors.push_back(std::move(head_tb));
         }
     }

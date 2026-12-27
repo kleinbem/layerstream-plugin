@@ -69,7 +69,7 @@ fn hub_tilde_cache_expansion_auth_header_and_invalid_json_paths() {
     let _ = default_cache_dir();
     assert!(format!("{tilde_err:#}").contains("definitely-missing-layerstream-tilde-test.gguf"));
 
-    // 2. Same-origin Bearer auth header + invalid tree JSON error.
+    // 2. Plain HTTP endpoint must NOT leak ambient Bearer token + invalid tree JSON error.
     let req_text = {
         let env = HfEnvGuard::lock();
         let (endpoint, handle) = spawn_one_shot_http("200 OK", "not valid json");
@@ -81,16 +81,51 @@ fn hub_tilde_cache_expansion_auth_header_and_invalid_json_paths() {
         req_text
     };
     assert!(
-        req_text.contains("Authorization: Bearer hf_test_secret_token")
-            || req_text.contains("authorization: Bearer hf_test_secret_token"),
-        "expected Bearer header in request: {req_text}"
+        !req_text.to_ascii_lowercase().contains("authorization:"),
+        "plain HTTP endpoint must not receive ambient Bearer token: {req_text}"
     );
 
-    // 3. HfSpec::parse + local missing file rejection.
+    // 3. HfSpec::parse (including slash revisions like refs/pr/1) + local missing file rejection.
     let parsed = HfSpec::parse("hf://Org/Repo:model.gguf@rev1").unwrap();
     assert_eq!(parsed.repo_id, "Org/Repo");
     assert_eq!(parsed.filename, "model.gguf");
     assert_eq!(parsed.revision, "rev1");
+
+    let pr_parsed = HfSpec::parse("hf://Org/Repo:model.gguf@refs/pr/1").unwrap();
+    assert_eq!(pr_parsed.repo_id, "Org/Repo");
+    assert_eq!(pr_parsed.filename, "model.gguf");
+    assert_eq!(pr_parsed.revision, "refs/pr/1");
+    assert!(
+        pr_parsed
+            .download_url()
+            .ends_with("/Org/Repo/resolve/refs%2Fpr%2F1/model.gguf")
+    );
+    let resolve_encoded = HfSpec::parse("hf://Org/Repo/resolve/refs%2Fpr%2F1/model.gguf").unwrap();
+    assert_eq!(resolve_encoded, pr_parsed);
+    assert_eq!(resolve_encoded.download_url(), pr_parsed.download_url());
+    let (repo_id, slash_rev) =
+        hf_gguf::parse_repo_and_revision("Org/Repo@feature/foo", None).unwrap();
+    assert_eq!(repo_id, "Org/Repo");
+    assert_eq!(slash_rev, "feature/foo");
+
+    // Malformed percent-encoded or traversal revisions must be rejected cleanly.
+    for bad in [
+        "hf://Org/Repo/resolve/refs%2/model.gguf",
+        "hf://Org/Repo/resolve/refs%ZZ/model.gguf",
+        "hf://Org/Repo/resolve/refs%FF/model.gguf",
+        "hf://Org/Repo/resolve/refs%\u{00e9}/model.gguf",
+        "hf://Org/Repo:model.gguf@refs//pr/1",
+        "hf://Org/Repo:model.gguf@/refs/pr/1",
+        "hf://Org/Repo:model.gguf@refs/pr/1/",
+        "hf://Org/Repo:model.gguf@refs/./1",
+        "hf://Org/Repo:model.gguf@refs/../1",
+        "hf://Org/Repo:model.gguf@refs:pr",
+    ] {
+        assert!(
+            HfSpec::parse(bad).is_err(),
+            "expected invalid revision spec to fail: {bad}"
+        );
+    }
 
     let missing = resolve_pretrained_model(
         "/definitely/missing/local-model.gguf",

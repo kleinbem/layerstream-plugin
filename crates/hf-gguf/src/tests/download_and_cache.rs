@@ -860,7 +860,22 @@ fn covers_env_cache_dirs_hub_cache_hit_tokens_reentry_and_resume_edge_cases() {
     );
     let p_cr = ensure_hf_downloaded("hf://o/r:badcr.gguf", &empty_cache).unwrap();
     assert_eq!(fs::read(&p_cr).unwrap(), body);
-    assert!(saw_auth.load(std::sync::atomic::Ordering::SeqCst));
+    // CWE-319: plain HTTP endpoints must never receive ambient HF bearer tokens.
+    assert!(!saw_auth.load(std::sync::atomic::Ordering::SeqCst));
+    let https_origin = url_origin("https://huggingface.co/org/repo/resolve/main/a.gguf");
+    assert!(should_send_auth(
+        "https://huggingface.co/org/repo/resolve/main/a.gguf",
+        &https_origin
+    ));
+    assert!(!should_send_auth(
+        "https://cdn-lfs.hf.co/blob",
+        &https_origin
+    ));
+    let http_origin = url_origin(&format!("http://{addr}/o/r/resolve/main/badcr.gguf"));
+    assert!(!should_send_auth(
+        &format!("http://{addr}/o/r/resolve/main/badcr.gguf"),
+        &http_origin
+    ));
 
     // Weak ETag partial without SHA-256 is discarded and restarted via relative redirect.
     let spec_rel = HfSpec::parse("hf://o/r:rel_redir.gguf").unwrap();

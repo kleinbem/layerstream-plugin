@@ -118,7 +118,7 @@ impl HfSpec {
             return Err(HfError::InvalidSpec(format!("not an hf:// URI: {uri}")));
         };
         let (body, revision) = match rest.rsplit_once('@') {
-            Some((b, rev)) if !rev.is_empty() && !rev.contains('/') => (b, rev.to_string()),
+            Some((b, rev)) if !rev.is_empty() => (b, rev.to_string()),
             _ => (rest, "main".to_string()),
         };
 
@@ -140,7 +140,7 @@ impl HfSpec {
             let clean_file = if let Some(after_resolve) = tail.strip_prefix("resolve/") {
                 if let Some((rev_part, f)) = after_resolve.split_once('/') {
                     if !rev_part.is_empty() && revision == "main" {
-                        revision = rev_part.to_string();
+                        revision = decode_url_path_component(rev_part)?;
                     }
                     f
                 } else {
@@ -179,6 +179,8 @@ impl HfSpec {
             )));
         }
 
+        validate_revision(&revision)?;
+
         Ok(Self {
             repo_id: repo_id.to_string(),
             filename: filename.to_string(),
@@ -195,7 +197,7 @@ impl HfSpec {
             "{}/{}/resolve/{}/{}",
             endpoint.trim_end_matches('/'),
             self.repo_id,
-            self.revision,
+            encode_url_path_component(&self.revision),
             self.filename
         )
     }
@@ -720,11 +722,87 @@ pub(crate) fn ring_tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
+pub(crate) fn validate_revision(rev: &str) -> Result<()> {
+    if rev.is_empty()
+        || rev.starts_with('/')
+        || rev.ends_with('/')
+        || rev.contains("..")
+        || rev.contains('\\')
+        || rev.contains(':')
+        || rev.contains('?')
+        || rev.contains('#')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+        || rev.split('/').any(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(HfError::InvalidSpec(format!(
+            "invalid Hugging Face revision '{rev}'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_url_path_component(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                )));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                ))
+            })?;
+            let val = u8::from_str_radix(hex, 16).map_err(|_| {
+                HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                ))
+            })?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        HfError::InvalidSpec(format!(
+            "invalid UTF-8 in percent-encoded Hugging Face revision '{s}'"
+        ))
+    })
+}
+
+pub(crate) fn encode_url_path_component(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) fn url_origin(url: &str) -> Option<String> {
     let parsed = url.parse::<ureq::http::Uri>().ok()?;
     let scheme = parsed.scheme_str()?;
     let authority = parsed.authority()?.as_str();
     Some(format!("{scheme}://{authority}"))
+}
+
+pub(crate) fn should_send_auth(url: &str, initial_origin: &Option<String>) -> bool {
+    let Some(origin) = url_origin(url) else {
+        return false;
+    };
+    origin.len() >= 8
+        && origin[..8].eq_ignore_ascii_case("https://")
+        && initial_origin.as_deref() == Some(origin.as_str())
 }
 
 pub(crate) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
@@ -1024,9 +1102,9 @@ fn download_with_resume(
                 "User-Agent",
                 concat!("layerstream-plugin/", env!("CARGO_PKG_VERSION")),
             );
-            // Send Authorization only to the original Hub origin (never to redirected CDNs).
+            // Send Authorization only over HTTPS to the original Hub origin (never over plain HTTP or to redirected CDNs).
             if let Some(tok) = token
-                && url_origin(&current_url) == initial_origin
+                && should_send_auth(&current_url, &initial_origin)
             {
                 req = req.header("Authorization", &format!("Bearer {tok}"));
             }

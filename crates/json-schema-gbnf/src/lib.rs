@@ -34,6 +34,41 @@ const MAX_STRING_BOUND: u64 = 4096;
 const MAX_ARRAY_BOUND: u64 = 64;
 const MAX_COMPILE_DEPTH: usize = 64;
 const MAX_GRAMMAR_RULES: usize = 4096;
+const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
+const MAX_INTERSECT_OPS: usize = 2048;
+
+#[derive(Default)]
+struct IntersectState {
+    depth: usize,
+    ops: usize,
+}
+
+impl IntersectState {
+    fn charge(&mut self, hint: &str) -> Result<()> {
+        self.ops += 1;
+        if self.ops > MAX_INTERSECT_OPS {
+            bail!(
+                "JSON Schema intersection at '{hint}' exceeds complexity budget ({MAX_INTERSECT_OPS})"
+            );
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, hint: &str) -> Result<()> {
+        self.charge(hint)?;
+        if self.depth >= MAX_INTERSECT_DEPTH {
+            bail!(
+                "JSON Schema intersection depth at '{hint}' exceeds maximum ({MAX_INTERSECT_DEPTH})"
+            );
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
 
 const BASE_PRIMITIVE_RULES: &str = r#"ws ::= ([ \t\n\r])*
 json-hex4-bmp ::= [0-9a-ce-fA-CE-F] [0-9a-fA-F]{3} | [dD] [0-7] [0-9a-fA-F]{2}
@@ -336,48 +371,52 @@ impl<'a> SchemaCompiler<'a> {
     }
 
     fn deref_shallow(&self, val: &Value) -> Result<Value> {
-        let mut seen = BTreeSet::new();
-        self.deref_shallow_with_seen(val, &mut seen)
+        let mut state = IntersectState::default();
+        let empty = BTreeSet::new();
+        let (v, _) = self.deref_shallow_with_ancestry(val, &empty, &mut state)?;
+        Ok(v)
     }
 
-    fn deref_shallow_with_seen(&self, val: &Value, seen: &mut BTreeSet<String>) -> Result<Value> {
+    fn deref_shallow_with_ancestry(
+        &self,
+        val: &Value,
+        ancestry: &BTreeSet<String>,
+        state: &mut IntersectState,
+    ) -> Result<(Value, BTreeSet<String>)> {
         let mut cur = val.clone();
-        let mut pushed = Vec::new();
-        let out = (|| -> Result<Value> {
-            while let Value::Object(obj) = &cur {
-                let Some(ref_val) = obj.get("$ref") else {
-                    break;
-                };
-                let Some(ref_str) = ref_val.as_str() else {
-                    bail!("JSON Schema '$ref' must be a string");
-                };
-                if !seen.insert(ref_str.to_string()) {
-                    bail!("unguarded recursive JSON Schema $ref cycle at '{ref_str}'");
-                }
-                pushed.push(ref_str.to_string());
-                let target = self.resolve_ref(ref_str)?;
-                let mut sib = obj.clone();
-                sib.remove("$ref");
-                cur = if has_validation_keys(&sib) {
-                    match self.intersect_schemas_with_seen(
-                        &target,
-                        &Value::Object(sib),
-                        "ref",
-                        seen,
-                    )? {
-                        Some(m) => m,
-                        None => return Ok(Value::Bool(false)),
-                    }
-                } else {
-                    target
-                };
+        let mut seen = ancestry.clone();
+        while let Value::Object(obj) = &cur {
+            let Some(ref_val) = obj.get("$ref") else {
+                break;
+            };
+            let Some(ref_str) = ref_val.as_str() else {
+                bail!("JSON Schema '$ref' must be a string");
+            };
+            if !seen.insert(ref_str.to_string()) {
+                bail!("unguarded recursive JSON Schema $ref cycle at '{ref_str}'");
             }
-            Ok(cur)
-        })();
-        for r in pushed {
-            seen.remove(&r);
+            let target = self.resolve_ref(ref_str)?;
+            let mut sib = obj.clone();
+            sib.remove("$ref");
+            cur = if has_validation_keys(&sib) {
+                // Independent sibling keywords do not inherit the `$ref` target's ancestry,
+                // while still sharing the intersection depth/ops budget.
+                match self.intersect_schemas_with_state(
+                    &target,
+                    &Value::Object(sib),
+                    "ref",
+                    &seen,
+                    ancestry,
+                    state,
+                )? {
+                    Some(m) => m,
+                    None => return Ok((Value::Bool(false), seen)),
+                }
+            } else {
+                target
+            };
         }
-        out
+        Ok((cur, seen))
     }
 
     /// Compiles `node`, returning `Ok(None)` when the schema branch is unsatisfiable (`false`).
@@ -437,8 +476,19 @@ impl<'a> SchemaCompiler<'a> {
                 bail!("unguarded recursive JSON Schema $ref cycle at '{ref_str}'");
             }
             let target = self.resolve_ref(ref_str)?;
+            let parent_refs = self.active_refs.clone();
             self.active_refs.insert(ref_str.to_string());
-            let merged_opt = self.intersect_schemas(&target, &Value::Object(sib), hint)?;
+            let mut state = IntersectState::default();
+            // `target` inherits `self.active_refs` (including `ref_str`), while independent
+            // sibling constraints inherit only enclosing `parent_refs`.
+            let merged_opt = self.intersect_schemas_with_state(
+                &target,
+                &Value::Object(sib),
+                hint,
+                &self.active_refs,
+                &parent_refs,
+                &mut state,
+            )?;
             let res = match merged_opt {
                 Some(merged) => self.compile_value(&merged, hint),
                 None => Ok(None),
@@ -461,8 +511,16 @@ impl<'a> SchemaCompiler<'a> {
             } else {
                 Value::Bool(true)
             };
+            let mut state = IntersectState::default();
             for item in all_of {
-                match self.intersect_schemas(&acc, item, hint)? {
+                match self.intersect_schemas_with_state(
+                    &acc,
+                    item,
+                    hint,
+                    &self.active_refs,
+                    &self.active_refs,
+                    &mut state,
+                )? {
                     Some(next) => acc = next,
                     None => return Ok(None),
                 }
@@ -706,356 +764,477 @@ impl<'a> SchemaCompiler<'a> {
     }
 
     fn intersect_schemas(&self, a: &Value, b: &Value, hint: &str) -> Result<Option<Value>> {
-        let mut seen = BTreeSet::new();
-        self.intersect_schemas_with_seen(a, b, hint, &mut seen)
+        let mut state = IntersectState::default();
+        let empty = BTreeSet::new();
+        self.intersect_schemas_with_state(a, b, hint, &empty, &empty, &mut state)
     }
 
-    fn intersect_schemas_with_seen(
+    fn intersect_schemas_with_state(
         &self,
         a: &Value,
         b: &Value,
         hint: &str,
-        seen: &mut BTreeSet<String>,
+        seen_a: &BTreeSet<String>,
+        seen_b: &BTreeSet<String>,
+        state: &mut IntersectState,
     ) -> Result<Option<Value>> {
-        let da = self.deref_shallow_with_seen(a, seen)?;
-        let db = self.deref_shallow_with_seen(b, seen)?;
-        let (oa, ob) = match (&da, &db) {
-            (Value::Bool(false), _) | (_, Value::Bool(false)) => return Ok(None),
-            (Value::Bool(true), other) => return Ok(Some(other.clone())),
-            (other, Value::Bool(true)) => return Ok(Some(other.clone())),
-            (Value::Object(oa), Value::Object(ob)) => (oa, ob),
-            _ => bail!("invalid JSON Schema node during intersection at '{hint}'"),
-        };
-        validate_supported_keywords(oa, hint)?;
-        validate_supported_keywords(ob, hint)?;
-
-        // Flatten `allOf` on either side first.
-        if let Some(arr) = oa.get("allOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'allOf' at '{hint}' must not be empty");
-            }
-            let mut base = oa.clone();
-            base.remove("allOf");
-            let mut cur = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
+        state.enter(hint)?;
+        let res = (|| -> Result<Option<Value>> {
+            let (da, next_seen_a) = self.deref_shallow_with_ancestry(a, seen_a, state)?;
+            let (db, next_seen_b) = self.deref_shallow_with_ancestry(b, seen_b, state)?;
+            let (oa, ob) = match (&da, &db) {
+                (Value::Bool(false), _) | (_, Value::Bool(false)) => return Ok(None),
+                (Value::Bool(true), other) => return Ok(Some(other.clone())),
+                (other, Value::Bool(true)) => return Ok(Some(other.clone())),
+                (Value::Object(oa), Value::Object(ob)) => (oa, ob),
+                _ => bail!("invalid JSON Schema node during intersection at '{hint}'"),
             };
-            for item in arr {
-                let Some(next) = self.intersect_schemas(&cur, item, hint)? else {
-                    return Ok(None);
+            validate_supported_keywords(oa, hint)?;
+            validate_supported_keywords(ob, hint)?;
+
+            // Flatten `allOf` on either side first.
+            if let Some(arr) = oa.get("allOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'allOf' at '{hint}' must not be empty");
+                }
+                let mut base = oa.clone();
+                base.remove("allOf");
+                let mut cur = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
                 };
-                cur = next;
-            }
-            return self.intersect_schemas(&cur, &db, hint);
-        }
-        if let Some(arr) = ob.get("allOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'allOf' at '{hint}' must not be empty");
-            }
-            let mut base = ob.clone();
-            base.remove("allOf");
-            let mut cur = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
-            };
-            for item in arr {
-                let Some(next) = self.intersect_schemas(&cur, item, hint)? else {
-                    return Ok(None);
-                };
-                cur = next;
-            }
-            return self.intersect_schemas(&da, &cur, hint);
-        }
-
-        // Distribute over `anyOf`.
-        if let Some(arr) = oa.get("anyOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'anyOf' at '{hint}' must not be empty");
-            }
-            let mut base = oa.clone();
-            base.remove("anyOf");
-            let base_val = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
-            };
-            let mut out_branches = Vec::new();
-            for br in arr {
-                if let Some(step1) = self.intersect_schemas(&base_val, br, hint)?
-                    && let Some(step2) = self.intersect_schemas(&step1, &db, hint)?
-                {
-                    out_branches.push(step2);
+                for item in arr {
+                    let Some(next) = self.intersect_schemas_with_state(
+                        &cur,
+                        item,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    cur = next;
                 }
-            }
-            if out_branches.is_empty() {
-                return Ok(None);
-            }
-            let mut res = Map::new();
-            res.insert("anyOf".to_string(), Value::Array(out_branches));
-            return Ok(Some(Value::Object(res)));
-        }
-        if let Some(arr) = ob.get("anyOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'anyOf' at '{hint}' must not be empty");
-            }
-            let mut base = ob.clone();
-            base.remove("anyOf");
-            let base_val = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
-            };
-            let mut out_branches = Vec::new();
-            for br in arr {
-                if let Some(step1) = self.intersect_schemas(&base_val, br, hint)?
-                    && let Some(step2) = self.intersect_schemas(&da, &step1, hint)?
-                {
-                    out_branches.push(step2);
-                }
-            }
-            if out_branches.is_empty() {
-                return Ok(None);
-            }
-            let mut res = Map::new();
-            res.insert("anyOf".to_string(), Value::Array(out_branches));
-            return Ok(Some(Value::Object(res)));
-        }
-
-        // Distribute over `oneOf` (since `(X1 xor X2) and Y == (X1 and Y) xor (X2 and Y)`).
-        if let Some(arr) = oa.get("oneOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'oneOf' at '{hint}' must not be empty");
-            }
-            let mut base = oa.clone();
-            base.remove("oneOf");
-            let base_val = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
-            };
-            let mut out_branches = Vec::new();
-            for br in arr {
-                if let Some(step1) = self.intersect_schemas(&base_val, br, hint)?
-                    && let Some(step2) = self.intersect_schemas(&step1, &db, hint)?
-                {
-                    out_branches.push(step2);
-                }
-            }
-            if out_branches.is_empty() {
-                return Ok(None);
-            }
-            let mut res = Map::new();
-            res.insert("oneOf".to_string(), Value::Array(out_branches));
-            return Ok(Some(Value::Object(res)));
-        }
-        if let Some(arr) = ob.get("oneOf").and_then(Value::as_array) {
-            if arr.is_empty() {
-                bail!("JSON Schema 'oneOf' at '{hint}' must not be empty");
-            }
-            let mut base = ob.clone();
-            base.remove("oneOf");
-            let base_val = if has_validation_keys(&base) {
-                Value::Object(base)
-            } else {
-                Value::Bool(true)
-            };
-            let mut out_branches = Vec::new();
-            for br in arr {
-                if let Some(step1) = self.intersect_schemas(&base_val, br, hint)?
-                    && let Some(step2) = self.intersect_schemas(&da, &step1, hint)?
-                {
-                    out_branches.push(step2);
-                }
-            }
-            if out_branches.is_empty() {
-                return Ok(None);
-            }
-            let mut res = Map::new();
-            res.insert("oneOf".to_string(), Value::Array(out_branches));
-            return Ok(Some(Value::Object(res)));
-        }
-
-        let mut merged = Map::new();
-
-        // 1. Intersect `type`.
-        let ta = extract_explicit_types(oa, hint)?;
-        let tb = extract_explicit_types(ob, hint)?;
-        if let Some(types) = intersect_type_sets(ta.as_ref(), tb.as_ref()) {
-            if types.is_empty() {
-                return Ok(None);
-            }
-            if types.len() == 1 {
-                merged.insert("type".to_string(), Value::String(types[0].clone()));
-            } else {
-                merged.insert(
-                    "type".to_string(),
-                    Value::Array(types.into_iter().map(Value::String).collect()),
+                return self.intersect_schemas_with_state(
+                    &cur,
+                    &db,
+                    hint,
+                    &next_seen_a,
+                    &next_seen_b,
+                    state,
                 );
             }
-        }
+            if let Some(arr) = ob.get("allOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'allOf' at '{hint}' must not be empty");
+                }
+                let mut base = ob.clone();
+                base.remove("allOf");
+                let mut cur = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
+                };
+                for item in arr {
+                    let Some(next) = self.intersect_schemas_with_state(
+                        &cur,
+                        item,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    cur = next;
+                }
+                return self.intersect_schemas_with_state(
+                    &da,
+                    &cur,
+                    hint,
+                    &next_seen_a,
+                    &next_seen_b,
+                    state,
+                );
+            }
 
-        // 2. Intersect `const` / `enum`.
-        let lits_a = extract_literals_if_present(oa, hint)?;
-        let lits_b = extract_literals_if_present(ob, hint)?;
-        match (lits_a, lits_b) {
-            (Some(la), Some(lb)) => {
-                let mut common = Vec::new();
-                for x in &la {
-                    if lb.iter().any(|y| json_values_schema_equal(x, y))
-                        && !common.iter().any(|y| json_values_schema_equal(x, y))
-                    {
-                        common.push(x.clone());
+            // Distribute over `anyOf`.
+            if let Some(arr) = oa.get("anyOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'anyOf' at '{hint}' must not be empty");
+                }
+                let mut base = oa.clone();
+                base.remove("anyOf");
+                let base_val = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
+                };
+                let mut out_branches = Vec::new();
+                for br in arr {
+                    state.charge(hint)?;
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &step1,
+                        &db,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
+                        out_branches.push(step2);
                     }
                 }
-                if common.is_empty() {
+                if out_branches.is_empty() {
                     return Ok(None);
                 }
-                merged.insert("enum".to_string(), Value::Array(common));
+                let mut res = Map::new();
+                res.insert("anyOf".to_string(), Value::Array(out_branches));
+                return Ok(Some(Value::Object(res)));
             }
-            (Some(la), None) => {
-                merged.insert("enum".to_string(), Value::Array(la));
+            if let Some(arr) = ob.get("anyOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'anyOf' at '{hint}' must not be empty");
+                }
+                let mut base = ob.clone();
+                base.remove("anyOf");
+                let base_val = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
+                };
+                let mut out_branches = Vec::new();
+                for br in arr {
+                    state.charge(hint)?;
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &da,
+                        &step1,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
+                        out_branches.push(step2);
+                    }
+                }
+                if out_branches.is_empty() {
+                    return Ok(None);
+                }
+                let mut res = Map::new();
+                res.insert("anyOf".to_string(), Value::Array(out_branches));
+                return Ok(Some(Value::Object(res)));
             }
-            (None, Some(lb)) => {
-                merged.insert("enum".to_string(), Value::Array(lb));
-            }
-            (None, None) => {}
-        }
 
-        // 3. Intersect string length bounds.
-        let min_la = parse_nonneg_bound(oa, "minLength", MAX_STRING_BOUND, hint)?;
-        let min_lb = parse_nonneg_bound(ob, "minLength", MAX_STRING_BOUND, hint)?;
-        if let Some(m) = max_opt(min_la, min_lb) {
-            merged.insert("minLength".to_string(), Value::Number((m as u64).into()));
-        }
-        let max_la = parse_nonneg_bound(oa, "maxLength", MAX_STRING_BOUND, hint)?;
-        let max_lb = parse_nonneg_bound(ob, "maxLength", MAX_STRING_BOUND, hint)?;
-        if let Some(m) = min_opt(max_la, max_lb) {
-            merged.insert("maxLength".to_string(), Value::Number((m as u64).into()));
-        }
-
-        // 4. Intersect array bounds, `prefixItems`, and `items`.
-        let min_ia = parse_nonneg_bound(oa, "minItems", MAX_ARRAY_BOUND, hint)?;
-        let min_ib = parse_nonneg_bound(ob, "minItems", MAX_ARRAY_BOUND, hint)?;
-        if let Some(m) = max_opt(min_ia, min_ib) {
-            merged.insert("minItems".to_string(), Value::Number((m as u64).into()));
-        }
-        let max_ia = parse_nonneg_bound(oa, "maxItems", MAX_ARRAY_BOUND, hint)?;
-        let max_ib = parse_nonneg_bound(ob, "maxItems", MAX_ARRAY_BOUND, hint)?;
-        if let Some(m) = min_opt(max_ia, max_ib) {
-            merged.insert("maxItems".to_string(), Value::Number((m as u64).into()));
-        }
-
-        let pfx_a = oa.get("prefixItems").and_then(Value::as_array);
-        let pfx_b = ob.get("prefixItems").and_then(Value::as_array);
-        let items_a = oa.get("items");
-        let items_b = ob.get("items");
-        let max_pfx = pfx_a.map_or(0, Vec::len).max(pfx_b.map_or(0, Vec::len));
-        if max_pfx > 0 {
-            let mut merged_pfx = Vec::with_capacity(max_pfx);
-            for idx in 0..max_pfx {
-                let sa = pfx_a
-                    .and_then(|p| p.get(idx))
-                    .or(items_a)
-                    .unwrap_or(&Value::Bool(true));
-                let sb = pfx_b
-                    .and_then(|p| p.get(idx))
-                    .or(items_b)
-                    .unwrap_or(&Value::Bool(true));
-                let cell = self
-                    .intersect_schemas(sa, sb, &format!("{hint}-pfx-{idx}"))?
-                    .unwrap_or(Value::Bool(false));
-                merged_pfx.push(cell);
+            // Distribute over `oneOf` (since `(X1 xor X2) and Y == (X1 and Y) xor (X2 and Y)`).
+            if let Some(arr) = oa.get("oneOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'oneOf' at '{hint}' must not be empty");
+                }
+                let mut base = oa.clone();
+                base.remove("oneOf");
+                let base_val = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
+                };
+                let mut out_branches = Vec::new();
+                for br in arr {
+                    state.charge(hint)?;
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &step1,
+                        &db,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
+                        out_branches.push(step2);
+                    }
+                }
+                if out_branches.is_empty() {
+                    return Ok(None);
+                }
+                let mut res = Map::new();
+                res.insert("oneOf".to_string(), Value::Array(out_branches));
+                return Ok(Some(Value::Object(res)));
             }
-            merged.insert("prefixItems".to_string(), Value::Array(merged_pfx));
-        }
-        match (items_a, items_b) {
-            (Some(ia), Some(ib)) => {
-                let cell = self
-                    .intersect_schemas(ia, ib, &format!("{hint}-items"))?
-                    .unwrap_or(Value::Bool(false));
-                merged.insert("items".to_string(), cell);
+            if let Some(arr) = ob.get("oneOf").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    bail!("JSON Schema 'oneOf' at '{hint}' must not be empty");
+                }
+                let mut base = ob.clone();
+                base.remove("oneOf");
+                let base_val = if has_validation_keys(&base) {
+                    Value::Object(base)
+                } else {
+                    Value::Bool(true)
+                };
+                let mut out_branches = Vec::new();
+                for br in arr {
+                    state.charge(hint)?;
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &da,
+                        &step1,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
+                        out_branches.push(step2);
+                    }
+                }
+                if out_branches.is_empty() {
+                    return Ok(None);
+                }
+                let mut res = Map::new();
+                res.insert("oneOf".to_string(), Value::Array(out_branches));
+                return Ok(Some(Value::Object(res)));
             }
-            (Some(ia), None) => {
-                merged.insert("items".to_string(), ia.clone());
-            }
-            (None, Some(ib)) => {
-                merged.insert("items".to_string(), ib.clone());
-            }
-            (None, None) => {}
-        }
 
-        // 5. Intersect object `properties`, `required`, and `additionalProperties`.
-        let props_a = oa.get("properties").and_then(Value::as_object);
-        let props_b = ob.get("properties").and_then(Value::as_object);
-        let addl_a = oa.get("additionalProperties");
-        let addl_b = ob.get("additionalProperties");
+            let mut merged = Map::new();
 
-        if props_a.is_some() || props_b.is_some() {
-            let mut all_keys = Vec::new();
-            if let Some(pa) = props_a {
-                for k in pa.keys() {
-                    all_keys.push(k.clone());
+            // 1. Intersect `type`.
+            let ta = extract_explicit_types(oa, hint)?;
+            let tb = extract_explicit_types(ob, hint)?;
+            if let Some(types) = intersect_type_sets(ta.as_ref(), tb.as_ref()) {
+                if types.is_empty() {
+                    return Ok(None);
+                }
+                if types.len() == 1 {
+                    merged.insert("type".to_string(), Value::String(types[0].clone()));
+                } else {
+                    merged.insert(
+                        "type".to_string(),
+                        Value::Array(types.into_iter().map(Value::String).collect()),
+                    );
                 }
             }
-            if let Some(pb) = props_b {
-                for k in pb.keys() {
-                    if !all_keys.contains(k) {
+
+            // 2. Intersect `const` / `enum`.
+            let lits_a = extract_literals_if_present(oa, hint)?;
+            let lits_b = extract_literals_if_present(ob, hint)?;
+            match (lits_a, lits_b) {
+                (Some(la), Some(lb)) => {
+                    let mut common = Vec::new();
+                    for x in &la {
+                        if lb.iter().any(|y| json_values_schema_equal(x, y))
+                            && !common.iter().any(|y| json_values_schema_equal(x, y))
+                        {
+                            common.push(x.clone());
+                        }
+                    }
+                    if common.is_empty() {
+                        return Ok(None);
+                    }
+                    merged.insert("enum".to_string(), Value::Array(common));
+                }
+                (Some(la), None) => {
+                    merged.insert("enum".to_string(), Value::Array(la));
+                }
+                (None, Some(lb)) => {
+                    merged.insert("enum".to_string(), Value::Array(lb));
+                }
+                (None, None) => {}
+            }
+
+            // 3. Intersect string length bounds.
+            let min_la = parse_nonneg_bound(oa, "minLength", MAX_STRING_BOUND, hint)?;
+            let min_lb = parse_nonneg_bound(ob, "minLength", MAX_STRING_BOUND, hint)?;
+            if let Some(m) = max_opt(min_la, min_lb) {
+                merged.insert("minLength".to_string(), Value::Number((m as u64).into()));
+            }
+            let max_la = parse_nonneg_bound(oa, "maxLength", MAX_STRING_BOUND, hint)?;
+            let max_lb = parse_nonneg_bound(ob, "maxLength", MAX_STRING_BOUND, hint)?;
+            if let Some(m) = min_opt(max_la, max_lb) {
+                merged.insert("maxLength".to_string(), Value::Number((m as u64).into()));
+            }
+
+            // 4. Intersect array bounds, `prefixItems`, and `items`.
+            let min_ia = parse_nonneg_bound(oa, "minItems", MAX_ARRAY_BOUND, hint)?;
+            let min_ib = parse_nonneg_bound(ob, "minItems", MAX_ARRAY_BOUND, hint)?;
+            if let Some(m) = max_opt(min_ia, min_ib) {
+                merged.insert("minItems".to_string(), Value::Number((m as u64).into()));
+            }
+            let max_ia = parse_nonneg_bound(oa, "maxItems", MAX_ARRAY_BOUND, hint)?;
+            let max_ib = parse_nonneg_bound(ob, "maxItems", MAX_ARRAY_BOUND, hint)?;
+            if let Some(m) = min_opt(max_ia, max_ib) {
+                merged.insert("maxItems".to_string(), Value::Number((m as u64).into()));
+            }
+
+            let pfx_a = oa.get("prefixItems").and_then(Value::as_array);
+            let pfx_b = ob.get("prefixItems").and_then(Value::as_array);
+            let items_a = oa.get("items");
+            let items_b = ob.get("items");
+            let max_pfx = pfx_a.map_or(0, Vec::len).max(pfx_b.map_or(0, Vec::len));
+            // Structural children (array elements / object properties) guard `$ref` cycles,
+            // so pass empty ancestries while preserving shared `depth` and `ops` budgets.
+            let empty_seen = BTreeSet::new();
+            if max_pfx > 0 {
+                let mut merged_pfx = Vec::with_capacity(max_pfx);
+                for idx in 0..max_pfx {
+                    let sa = pfx_a
+                        .and_then(|p| p.get(idx))
+                        .or(items_a)
+                        .unwrap_or(&Value::Bool(true));
+                    let sb = pfx_b
+                        .and_then(|p| p.get(idx))
+                        .or(items_b)
+                        .unwrap_or(&Value::Bool(true));
+                    let cell = self
+                        .intersect_schemas_with_state(
+                            sa,
+                            sb,
+                            &format!("{hint}-pfx-{idx}"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged_pfx.push(cell);
+                }
+                merged.insert("prefixItems".to_string(), Value::Array(merged_pfx));
+            }
+            match (items_a, items_b) {
+                (Some(ia), Some(ib)) => {
+                    let cell = self
+                        .intersect_schemas_with_state(
+                            ia,
+                            ib,
+                            &format!("{hint}-items"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged.insert("items".to_string(), cell);
+                }
+                (Some(ia), None) => {
+                    merged.insert("items".to_string(), ia.clone());
+                }
+                (None, Some(ib)) => {
+                    merged.insert("items".to_string(), ib.clone());
+                }
+                (None, None) => {}
+            }
+
+            // 5. Intersect object `properties`, `required`, and `additionalProperties`.
+            let props_a = oa.get("properties").and_then(Value::as_object);
+            let props_b = ob.get("properties").and_then(Value::as_object);
+            let addl_a = oa.get("additionalProperties");
+            let addl_b = ob.get("additionalProperties");
+
+            if props_a.is_some() || props_b.is_some() {
+                let mut all_keys = Vec::new();
+                if let Some(pa) = props_a {
+                    for k in pa.keys() {
                         all_keys.push(k.clone());
                     }
                 }
-            }
-            let mut merged_props = Map::new();
-            for k in all_keys {
-                let eff_a = props_a
-                    .and_then(|p| p.get(&k))
-                    .or(addl_a)
-                    .unwrap_or(&Value::Bool(true));
-                let eff_b = props_b
-                    .and_then(|p| p.get(&k))
-                    .or(addl_b)
-                    .unwrap_or(&Value::Bool(true));
-                let prop_merged = self
-                    .intersect_schemas(eff_a, eff_b, &format!("{hint}-{k}"))?
-                    .unwrap_or(Value::Bool(false));
-                merged_props.insert(k, prop_merged);
-            }
-            merged.insert("properties".to_string(), Value::Object(merged_props));
-        }
-
-        match (addl_a, addl_b) {
-            (Some(aa), Some(ab)) => {
-                let addl_merged = self
-                    .intersect_schemas(aa, ab, &format!("{hint}-addl"))?
-                    .unwrap_or(Value::Bool(false));
-                merged.insert("additionalProperties".to_string(), addl_merged);
-            }
-            (Some(aa), None) => {
-                merged.insert("additionalProperties".to_string(), aa.clone());
-            }
-            (None, Some(ab)) => {
-                merged.insert("additionalProperties".to_string(), ab.clone());
-            }
-            (None, None) => {}
-        }
-
-        let req_a = extract_required_list(oa, hint)?;
-        let req_b = extract_required_list(ob, hint)?;
-        if !req_a.is_empty() || !req_b.is_empty() {
-            let mut merged_req = req_a;
-            for r in req_b {
-                if !merged_req.contains(&r) {
-                    merged_req.push(r);
+                if let Some(pb) = props_b {
+                    for k in pb.keys() {
+                        if !all_keys.contains(k) {
+                            all_keys.push(k.clone());
+                        }
+                    }
                 }
+                let mut merged_props = Map::new();
+                for k in all_keys {
+                    let eff_a = props_a
+                        .and_then(|p| p.get(&k))
+                        .or(addl_a)
+                        .unwrap_or(&Value::Bool(true));
+                    let eff_b = props_b
+                        .and_then(|p| p.get(&k))
+                        .or(addl_b)
+                        .unwrap_or(&Value::Bool(true));
+                    let prop_merged = self
+                        .intersect_schemas_with_state(
+                            eff_a,
+                            eff_b,
+                            &format!("{hint}-{k}"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged_props.insert(k, prop_merged);
+                }
+                merged.insert("properties".to_string(), Value::Object(merged_props));
             }
-            merged.insert(
-                "required".to_string(),
-                Value::Array(merged_req.into_iter().map(Value::String).collect()),
-            );
-        }
 
-        Ok(Some(Value::Object(merged)))
+            match (addl_a, addl_b) {
+                (Some(aa), Some(ab)) => {
+                    let addl_merged = self
+                        .intersect_schemas_with_state(
+                            aa,
+                            ab,
+                            &format!("{hint}-addl"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged.insert("additionalProperties".to_string(), addl_merged);
+                }
+                (Some(aa), None) => {
+                    merged.insert("additionalProperties".to_string(), aa.clone());
+                }
+                (None, Some(ab)) => {
+                    merged.insert("additionalProperties".to_string(), ab.clone());
+                }
+                (None, None) => {}
+            }
+
+            let req_a = extract_required_list(oa, hint)?;
+            let req_b = extract_required_list(ob, hint)?;
+            if !req_a.is_empty() || !req_b.is_empty() {
+                let mut merged_req = req_a;
+                for r in req_b {
+                    if !merged_req.contains(&r) {
+                        merged_req.push(r);
+                    }
+                }
+                merged.insert(
+                    "required".to_string(),
+                    Value::Array(merged_req.into_iter().map(Value::String).collect()),
+                );
+            }
+
+            Ok(Some(Value::Object(merged)))
+        })();
+        state.exit();
+        res
     }
 
     fn compile_object_map(

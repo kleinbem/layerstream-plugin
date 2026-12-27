@@ -77,6 +77,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    let mut received_shutdown = false;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -88,6 +89,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
         };
         let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
         if op == "shutdown" {
+            received_shutdown = true;
             break;
         }
         if op == "cancel" {
@@ -109,7 +111,12 @@ pub fn run_worker_server(port: u16) -> Result<()> {
         }
     }
 
-    clean_shutdown.store(true, Ordering::Release);
+    // Only suppress the parent-death watchdog on an explicit `shutdown` request.
+    // Unexpected TCP EOF / read errors during an in-flight `open` must leave the
+    // watchdog active so orphaned workers exit cleanly instead of continuing to load.
+    if received_shutdown {
+        clean_shutdown.store(true, Ordering::Release);
+    }
     {
         let cs = cancel_state.lock();
         for flag in cs.1.values() {
@@ -907,5 +914,132 @@ mod tests {
         assert!(client.generate_stream("abc", &gp).is_err());
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_ipc_progress_callback_error_and_broken_socket_teardown() {
+        // 1. Progress callback error propagates out of rpc_internal instead of being ignored.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let req: Value = serde_json::from_str(&line).expect("req");
+            let id = req["id"].as_u64().unwrap_or(1);
+            let _ = send_json_line(
+                &mut sock,
+                &json!({
+                    "id": id,
+                    "event": "progress",
+                    "progress": {
+                        "repo_id": "Org/Repo",
+                        "filename": "model.gguf",
+                        "shard_index": 1,
+                        "shard_count": 1,
+                        "downloaded_bytes": 10,
+                        "total_bytes": 100,
+                        "mib_per_s": 1.0,
+                        "cached": false,
+                        "done": false,
+                    }
+                }),
+            );
+            // Wait briefly before closing so client observes the progress event first.
+            let mut drain = String::new();
+            let _ = reader.read_line(&mut drain);
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let reader = BufReader::new(stream.try_clone().expect("clone"));
+        let state = Arc::new(Mutex::new(WorkerState {
+            child: None,
+            child_stdin: None,
+            sock_writer: Some(stream),
+            reader_thread: None,
+            loaded: true,
+            model_path: None,
+            last_summary: None,
+            next_id: 1,
+            pending_rpc: HashMap::new(),
+            active_streams: HashMap::new(),
+        }));
+        let rs = Arc::clone(&state);
+        let rt = thread::spawn(move || reader_loop(reader, rs));
+        state.lock().reader_thread = Some(rt);
+        let client = WorkerClient {
+            state: Arc::clone(&state),
+            send_lock: Arc::new(Mutex::new(())),
+        };
+
+        let cb: ProgressCallback = Arc::new(|_p| {
+            Err(hf_gguf::HfError::DownloadFailed(
+                "user cancelled download".to_string(),
+            ))
+        });
+        let err = client
+            .rpc_internal("open", json!({}), Some(cb))
+            .expect_err("callback error must propagate");
+        assert!(format!("{err:#}").contains("user cancelled download"));
+
+        // 2. Unexpected disconnect wakes both pending RPCs and active streams in reader_loop,
+        //    and a broken write socket triggers fail_connection() teardown.
+        let (rpc_tx, rpc_rx) = mpsc::channel();
+        let (stream_tx, stream_rx) = mpsc::channel();
+        {
+            let mut st = state.lock();
+            st.pending_rpc.insert(9001, rpc_tx);
+            st.active_streams.insert(9002, stream_tx);
+            // Force subsequent writes to fail so send_cmd invokes fail_connection().
+            if let Some(ref sock) = st.sock_writer {
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        let send_err = client
+            .stats()
+            .expect_err("write on shut-down socket must fail");
+        assert!(format!("{send_err:#}").contains("worker IPC send failed"));
+        assert!(!state.lock().loaded);
+        assert!(state.lock().sock_writer.is_none());
+        assert!(rpc_rx.try_recv().is_err());
+        assert!(stream_rx.try_recv().is_err());
+
+        client.unload();
+        let _ = srv.join();
+
+        // 3. Unexpected peer EOF directly drives reader_loop's wake-all drain loop.
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let srv2 = thread::spawn(move || {
+            let (sock, _) = listener2.accept().expect("accept2");
+            // Wait until client registers pending entries, then drop connection abruptly.
+            thread::sleep(Duration::from_millis(30));
+            drop(sock);
+        });
+        let stream2 = TcpStream::connect(addr2).expect("connect2");
+        let reader2 = BufReader::new(stream2.try_clone().expect("clone2"));
+        let (rpc_tx2, rpc_rx2) = mpsc::channel();
+        let (stream_tx2, stream_rx2) = mpsc::channel();
+        let state2 = Arc::new(Mutex::new(WorkerState {
+            child: None,
+            child_stdin: None,
+            sock_writer: Some(stream2),
+            reader_thread: None,
+            loaded: true,
+            model_path: None,
+            last_summary: None,
+            next_id: 1,
+            pending_rpc: HashMap::from([(101, rpc_tx2)]),
+            active_streams: HashMap::from([(102, stream_tx2)]),
+        }));
+        reader_loop(reader2, Arc::clone(&state2));
+        let _ = srv2.join();
+        let rpc_msg = rpc_rx2.recv().expect("rpc woken");
+        assert_eq!(rpc_msg["ok"], json!(false));
+        assert!(matches!(
+            stream_rx2.recv().expect("stream woken"),
+            WorkerStreamEvent::Error(_)
+        ));
     }
 }

@@ -40,6 +40,17 @@ impl WorkerState {
             None
         }
     }
+
+    /// Tears down a broken/timed-out socket so partial JSON frames can never be reused,
+    /// and wakes all waiting RPCs and streams promptly.
+    fn fail_connection(&mut self) {
+        self.loaded = false;
+        if let Some(sock) = self.sock_writer.take() {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+        self.pending_rpc.clear();
+        self.active_streams.clear();
+    }
 }
 
 /// Parent-side handle to an isolated worker subprocess.
@@ -117,6 +128,9 @@ impl WorkerClient {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        // Bound blocking socket writes so a wedged worker cannot hold `send_lock`/`WorkerState`
+        // indefinitely and block `unload()` or `cancel()` from reaching the kill deadline.
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut hello_line = String::new();
@@ -219,11 +233,15 @@ impl WorkerClient {
                 "model has been unloaded"
             )));
         }
-        let sock = st
-            .sock_writer
-            .as_mut()
-            .ok_or_else(|| WorkerError::new("RuntimeError", "model has been unloaded"))?;
-        send_json_line(sock, msg).map_err(|e| {
+        let send_res = {
+            let sock = st
+                .sock_writer
+                .as_mut()
+                .ok_or_else(|| WorkerError::new("RuntimeError", "model has been unloaded"))?;
+            send_json_line(sock, msg)
+        };
+        send_res.map_err(|e| {
+            st.fail_connection();
             anyhow!(WorkerError::new(
                 "RuntimeError",
                 format!("worker IPC send failed: {e}")
@@ -265,8 +283,11 @@ impl WorkerClient {
                         if let Some(ref cb) = on_progress
                             && let Some(p_val) = msg.get("progress")
                             && let Ok(p) = serde_json::from_value::<DownloadProgress>(p_val.clone())
+                            && let Err(cb_err) = cb(&p)
                         {
-                            let _ = cb(&p);
+                            let mut st = self.state.lock();
+                            st.pending_rpc.remove(&req_id);
+                            return Err(cb_err.into());
                         }
                         continue;
                     }
@@ -484,6 +505,7 @@ impl WorkerClient {
             let mut st = self.state.lock();
             st.loaded = false;
             if let Some(mut sock) = st.sock_writer.take() {
+                let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ =
                     send_json_line(&mut sock, &json!({"id": 0, "op": "shutdown", "params": {}}));
                 let _ = sock.shutdown(std::net::Shutdown::Both);
@@ -555,15 +577,19 @@ impl WorkerCancelHandle {
         let _send_guard = self.send_lock.lock();
         let mut st = self.state.lock();
         let cancel_id = st.alloc_id();
-        if let Some(sock) = st.sock_writer.as_mut() {
+        let ok = if let Some(sock) = st.sock_writer.as_mut() {
             send_json_line(
                 sock,
                 &json!({"id": cancel_id, "op": "cancel", "params": {"target_id": self.req_id}}),
             )
             .is_ok()
         } else {
-            false
+            return false;
+        };
+        if !ok {
+            st.fail_connection();
         }
+        ok
     }
 }
 
@@ -622,7 +648,7 @@ impl WorkerStream {
             let _send_guard = self.send_lock.lock();
             let mut st = self.state.lock();
             let cancel_id = st.alloc_id();
-            if let Some(sock) = st.sock_writer.as_mut() {
+            let ok = if let Some(sock) = st.sock_writer.as_mut() {
                 send_json_line(
                     sock,
                     &json!({"id": cancel_id, "op": "cancel", "params": {"target_id": self.req_id}}),
@@ -630,7 +656,11 @@ impl WorkerStream {
                 .is_ok()
             } else {
                 false
+            };
+            if !ok && st.sock_writer.is_some() {
+                st.fail_connection();
             }
+            ok
         };
 
         if cancel_sent {

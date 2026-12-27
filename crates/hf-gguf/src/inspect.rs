@@ -346,7 +346,7 @@ fn fetch_remote_header_bytes(spec: &HfSpec, max_bytes: usize) -> Result<Vec<u8>>
             .get(&current_url)
             .header("Range", &format!("bytes=0-{}", max_bytes - 1));
         if let Some(tok) = token.as_deref()
-            && crate::url_origin(&current_url) == initial_origin
+            && crate::should_send_auth(&current_url, &initial_origin)
         {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
@@ -751,7 +751,9 @@ mod tests {
                 unsafe { std::env::remove_var("HF_TOKEN") }
             }
         }
-        assert!(hub_server.join().expect("hub join"));
+        // Plain HTTP endpoints must never receive ambient Bearer tokens (CWE-319),
+        // and cross-origin CDN redirects must never receive them either.
+        assert!(!hub_server.join().expect("hub join"));
         assert!(!cdn_server.join().expect("cdn join"));
         assert_eq!(meta.architecture, "glm4moe");
     }
