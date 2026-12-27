@@ -36,196 +36,176 @@ uint64_t ls_vram_safe_cap(uint64_t free_bytes, uint64_t total_bytes, bool unifie
     return (free_bytes > headroom) ? (free_bytes - headroom) : 0;
 }
 
-ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_t err_cap) {
-    if (!cfg || !cfg->model_path) {
-        ls_internal::set_error(err_buf, err_cap, "invalid ls_engine_config: model_path is null");
-        return nullptr;
-    }
+struct StreamingTensorLayout {
+    bool allow_cpu_offload = false;
+    size_t buft_align = 256;
+    ggml_backend_buffer_type_t cpu_buft = nullptr;
+    size_t cpu_align = 64;
+    std::vector<TensorBinding> gpu_non_layer_tensors;
+    std::vector<TensorBinding> cpu_non_layer_tensors;
+    std::optional<TensorBinding> stream_head_candidate;
+    uint64_t max_dense_layer_bytes = 0;
+    uint64_t max_moe_layer_bytes = 0;
+    uint64_t base_resident_bytes = 0;
+    uint64_t streamed_dense_max = 0;
+    uint64_t streamed_moe_max = 0;
+    uint32_t resident_split_r = 0;
+};
 
-    ls_internal::ensure_llama_initialized();
-
-    auto * eng = new ls_engine();
-    eng->full_resident_reference = cfg->full_resident_reference;
-    eng->io_user_data = cfg->io_user_data;
-    eng->load_tensors_cb = cfg->load_tensors_cb;
-    eng->load_layer_direct_cb = cfg->load_layer_direct_cb;
-    eng->load_slices_cb = cfg->load_slices_cb;
-
-    const uint32_t n_ctx = cfg->n_ctx > 0 ? cfg->n_ctx : 2048;
-    const uint32_t n_batch = cfg->n_batch > 0 ? cfg->n_batch : 512;
-    const uint32_t n_threads = cfg->n_threads > 0 ? cfg->n_threads : 4;
-
-    // Static CPU-only device list used when `use_gpu == false` so llama.cpp never
-    // opens Vulkan0/CUDA0 or allocates GPU compute buffers in CPU test mode.
+// Static CPU-only device list used when `use_gpu == false` so llama.cpp never
+// opens Vulkan0/CUDA0 or allocates GPU compute buffers in CPU test mode.
+static ggml_backend_dev_t * cpu_only_devices() {
     static ggml_backend_dev_t g_cpu_only_devs[2] = {nullptr, nullptr};
     static std::once_flag g_cpu_dev_once;
     std::call_once(g_cpu_dev_once, []() {
         g_cpu_only_devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         g_cpu_only_devs[1] = nullptr;
     });
+    return g_cpu_only_devs;
+}
 
-    if (cfg->full_resident_reference) {
-        ggml_backend_dev_t ref_gpu_dev = nullptr;
-        ggml_backend_dev_t active_devs[3] = {nullptr, nullptr, nullptr};
-        if (cfg->use_gpu) {
-            ggml_backend_buffer_type_t dummy_buft = nullptr;
-            bool dummy_gpu = false, dummy_uma = false, dummy_unified = false, dummy_cuda = false;
-            std::string gpu_err;
-            if (!ls_internal::select_target_buft(
-                    true,
-                    ref_gpu_dev,
-                    dummy_buft,
-                    dummy_gpu,
-                    dummy_uma,
-                    dummy_unified,
-                    dummy_cuda,
-                    eng->backend_name,
-                    gpu_err
-                )) {
-                ls_internal::set_error(err_buf, err_cap, gpu_err);
-                ls_engine_free(eng);
-                return nullptr;
-            }
-            eng->is_unified_memory = dummy_unified;
-            eng->is_cuda_backend = dummy_cuda;
-        }
-        llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers = cfg->use_gpu ? 999 : 0;
-        mparams.no_alloc = false;
-        mparams.load_mtp = true;
-        if (!cfg->use_gpu && g_cpu_only_devs[0] != nullptr) {
-            mparams.devices = g_cpu_only_devs;
-        } else if (cfg->use_gpu && ref_gpu_dev != nullptr) {
-            // Pass only the GPU device: llama.cpp automatically adds CPU as a fallback
-            // and treats every entry in mparams.devices as a layer-split compute target.
-            active_devs[0] = ref_gpu_dev;
-            active_devs[1] = nullptr;
-            mparams.devices = active_devs;
-        }
-
-        eng->model = llama_model_load_from_file(cfg->model_path, mparams);
-        if (!eng->model) {
-            ls_internal::set_error(err_buf, err_cap, "llama_model_load_from_file failed (reference mode)");
-            ls_engine_free(eng);
-            return nullptr;
-        }
-        eng->vocab = llama_model_get_vocab(eng->model);
-        eng->n_layers = static_cast<uint32_t>(llama_model_n_layer(eng->model));
-        eng->resident_layers = eng->n_layers;
-        eng->streamed_layers = 0;
-        eng->using_gpu = cfg->use_gpu && llama_supports_gpu_offload();
-
-        llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = n_ctx;
-        cparams.n_batch = n_batch;
-        cparams.n_ubatch = n_batch;
-        cparams.n_rs_seq = 16;
-        cparams.n_threads = static_cast<int32_t>(n_threads);
-        cparams.n_threads_batch = static_cast<int32_t>(n_threads);
-        if (!cfg->use_gpu) {
-            cparams.offload_kqv = false;
-            cparams.op_offload = false;
-        }
-        if (cfg->kv_cache_type == 1) {
-            cparams.type_k = GGML_TYPE_Q8_0;
-            cparams.type_v = GGML_TYPE_Q8_0;
-            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        } else if (cfg->kv_cache_type == 2) {
-            cparams.type_k = GGML_TYPE_Q4_0;
-            cparams.type_v = GGML_TYPE_Q4_0;
-            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        } else {
-            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        }
-        // Reference mode is 100% resident: use llama.cpp's lightweight abort_callback for
-        // cancellation instead of cb_eval so ggml_backend_sched stays on the zero-callback fast path.
-        cparams.abort_callback = &ls_engine::abort_cb;
-        cparams.abort_callback_data = eng;
-
-        eng->ctx = llama_init_from_model(eng->model, cparams);
-        if (!eng->ctx) {
-            ls_internal::set_error(err_buf, err_cap, "llama_init_from_model failed (reference mode)");
-            ls_engine_free(eng);
-            return nullptr;
-        }
-        llama_memory_t mem = llama_get_memory(eng->ctx);
-        eng->rs_rollback_max = llama_n_rs_seq(eng->ctx);
-        const bool can_kv_trim =
-            mem != nullptr && llama_memory_can_shift(mem) && llama_memory_seq_rm(mem, 0, 1, -1);
-        eng->can_speculate = can_kv_trim || eng->rs_rollback_max > 0;
-        eng->init_mtp_context(n_ctx, n_batch, n_threads, cfg->kv_cache_type);
-        return eng;
+static bool init_engine_context(
+    ls_engine * eng,
+    uint32_t n_ctx,
+    uint32_t n_batch,
+    uint32_t n_threads,
+    int32_t kv_cache_type,
+    bool gpu_offload,
+    bool install_cb_eval,
+    const char * fail_msg,
+    char * err_buf,
+    size_t err_cap
+) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = n_ctx;
+    cparams.n_batch = n_batch;
+    cparams.n_ubatch = n_batch;
+    cparams.n_rs_seq = 16;
+    cparams.n_threads = static_cast<int32_t>(n_threads);
+    cparams.n_threads_batch = static_cast<int32_t>(n_threads);
+    if (!gpu_offload) {
+        cparams.offload_kqv = false;
+        cparams.op_offload = false;
+    }
+    if (kv_cache_type == 1) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    } else if (kv_cache_type == 2) {
+        cparams.type_k = GGML_TYPE_Q4_0;
+        cparams.type_v = GGML_TYPE_Q4_0;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    } else {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
+    // Use abort_callback for cooperative cancellation on every model, and only install cb_eval
+    // when layers are actually streamed so 100% resident models stay on llama.cpp's fast path.
+    cparams.abort_callback = &ls_engine::abort_cb;
+    cparams.abort_callback_data = eng;
+    if (install_cb_eval) {
+        cparams.cb_eval = &ls_engine::cb_eval;
+        cparams.cb_eval_user_data = eng;
     }
 
-    if (const char * p = std::getenv("LAYERSTREAM_PROFILE"); p && p[0] != '\0' && p[0] != '0') {
-        eng->profile_enabled = true;
+    eng->ctx = llama_init_from_model(eng->model, cparams);
+    if (!eng->ctx) {
+        ls_internal::set_error(err_buf, err_cap, fail_msg);
+        return false;
     }
 
-    if (!cfg->load_tensors_cb) {
-        ls_internal::set_error(err_buf, err_cap, "load_tensors_cb must be set in streaming mode");
-        ls_engine_free(eng);
-        return nullptr;
-    }
+    llama_memory_t mem = llama_get_memory(eng->ctx);
+    eng->rs_rollback_max = llama_n_rs_seq(eng->ctx);
+    const bool can_kv_trim =
+        mem != nullptr && llama_memory_can_shift(mem) && llama_memory_seq_rm(mem, 0, 1, -1);
+    eng->can_speculate = can_kv_trim || eng->rs_rollback_max > 0;
+    eng->init_mtp_context(n_ctx, n_batch, n_threads, kv_cache_type);
+    return true;
+}
 
-    ggml_backend_dev_t chosen_gpu_dev = nullptr;
-    ggml_backend_buffer_type_t target_buft = nullptr;
-    std::string gpu_err;
-    if (!ls_internal::select_target_buft(
-            cfg->use_gpu,
-            chosen_gpu_dev,
-            target_buft,
-            eng->using_gpu,
-            eng->is_uma_zero_copy,
-            eng->is_unified_memory,
-            eng->is_cuda_backend,
-            eng->backend_name,
-            gpu_err
-        )) {
-        ls_internal::set_error(
-            err_buf,
-            err_cap,
-            gpu_err.empty() ? "failed to select target ggml backend buffer type" : gpu_err
-        );
-        ls_engine_free(eng);
-        return nullptr;
-    }
-
-    // 1. Load metadata and tensor graph with zero memory allocation.
+static bool init_reference_mode(
+    ls_engine * eng,
+    const ls_engine_config * cfg,
+    uint32_t n_ctx,
+    uint32_t n_batch,
+    uint32_t n_threads,
+    char * err_buf,
+    size_t err_cap
+) {
+    ggml_backend_dev_t * cpu_devs = cpu_only_devices();
+    ggml_backend_dev_t ref_gpu_dev = nullptr;
     ggml_backend_dev_t active_devs[3] = {nullptr, nullptr, nullptr};
+    if (cfg->use_gpu) {
+        ggml_backend_buffer_type_t dummy_buft = nullptr;
+        bool dummy_gpu = false, dummy_uma = false, dummy_unified = false, dummy_cuda = false;
+        std::string gpu_err;
+        if (!ls_internal::select_target_buft(
+                true,
+                ref_gpu_dev,
+                dummy_buft,
+                dummy_gpu,
+                dummy_uma,
+                dummy_unified,
+                dummy_cuda,
+                eng->backend_name,
+                gpu_err
+            )) {
+            ls_internal::set_error(err_buf, err_cap, gpu_err);
+            return false;
+        }
+        eng->is_unified_memory = dummy_unified;
+        eng->is_cuda_backend = dummy_cuda;
+    }
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = eng->using_gpu ? 999 : 0;
-    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
-    mparams.no_alloc = true;
+    mparams.n_gpu_layers = cfg->use_gpu ? 999 : 0;
+    mparams.no_alloc = false;
     mparams.load_mtp = true;
-    if (!eng->using_gpu && g_cpu_only_devs[0] != nullptr) {
-        mparams.devices = g_cpu_only_devs;
-    } else if (eng->using_gpu && chosen_gpu_dev != nullptr) {
+    if (!cfg->use_gpu && cpu_devs[0] != nullptr) {
+        mparams.devices = cpu_devs;
+    } else if (cfg->use_gpu && ref_gpu_dev != nullptr) {
         // Pass only the GPU device: llama.cpp automatically adds CPU as a fallback
         // and treats every entry in mparams.devices as a layer-split compute target.
-        active_devs[0] = chosen_gpu_dev;
+        active_devs[0] = ref_gpu_dev;
         active_devs[1] = nullptr;
         mparams.devices = active_devs;
     }
 
     eng->model = llama_model_load_from_file(cfg->model_path, mparams);
     if (!eng->model) {
-        ls_internal::set_error(err_buf, err_cap, "llama_model_load_from_file(no_alloc=true) failed");
-        ls_engine_free(eng);
-        return nullptr;
+        ls_internal::set_error(err_buf, err_cap, "llama_model_load_from_file failed (reference mode)");
+        return false;
     }
     eng->vocab = llama_model_get_vocab(eng->model);
     eng->n_layers = static_cast<uint32_t>(llama_model_n_layer(eng->model));
-    eng->layer_plans.resize(eng->n_layers);
-    for (uint32_t i = 0; i < eng->n_layers; ++i) {
-        eng->layer_plans[i].layer_idx = static_cast<int32_t>(i);
-    }
+    eng->resident_layers = eng->n_layers;
+    eng->streamed_layers = 0;
+    eng->using_gpu = cfg->use_gpu && llama_supports_gpu_offload();
 
-    // 2. Partition all model tensors into non-layer tensors (GPU resident, CPU resident,
+    return init_engine_context(
+        eng,
+        n_ctx,
+        n_batch,
+        n_threads,
+        cfg->kv_cache_type,
+        cfg->use_gpu,
+        false,
+        "llama_init_from_model failed (reference mode)",
+        err_buf,
+        err_cap
+    );
+}
+
+static void classify_and_size_tensors(
+    ls_engine * eng,
+    const ls_engine_config * cfg,
+    ggml_backend_buffer_type_t target_buft,
+    StreamingTensorLayout & layout
+) {
+    // Partition all model tensors into non-layer tensors (GPU resident, CPU resident,
     // or streamed LM head) vs blk.{L}.* layers (dense or sparse MoE).
     // On unified-memory GPUs (Jetson Orin, Apple Silicon, iGPUs), moving embeddings/head to
     // CPU RAM allocates from the exact same physical DRAM pool and would trick auto-budget
     // into over-allocating resident layers -> ignore cpu_embeddings/cpu_head there.
-    const bool allow_cpu_offload = eng->using_gpu && !eng->is_unified_memory;
+    layout.allow_cpu_offload = eng->using_gpu && !eng->is_unified_memory;
     if (eng->using_gpu && eng->is_unified_memory && (cfg->cpu_embeddings || cfg->cpu_head)) {
         std::fprintf(
             stderr,
@@ -233,14 +213,10 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             "to prevent RAM over-budgeting\n"
         );
     }
-    const size_t buft_align = std::max<size_t>(ggml_backend_buft_get_alignment(target_buft), 256);
-    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-    const size_t cpu_align = std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), 64);
+    layout.buft_align = std::max<size_t>(ggml_backend_buft_get_alignment(target_buft), 256);
+    layout.cpu_buft = ggml_backend_cpu_buffer_type();
+    layout.cpu_align = std::max<size_t>(ggml_backend_buft_get_alignment(layout.cpu_buft), 64);
     std::unordered_set<const ggml_tensor *> seen_ptrs;
-
-    std::vector<TensorBinding> gpu_non_layer_tensors;
-    std::vector<TensorBinding> cpu_non_layer_tensors;
-    std::optional<TensorBinding> stream_head_candidate;
 
     for (const auto & kv : ls_llama::tensors_by_name(eng->model)) {
         const std::string & name = kv.first;
@@ -262,27 +238,27 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             if (is_tok_embd && is_output_head) {
                 // Tied embeddings: used at both start and end of every pass, so never alias
                 // into ping-pong slots; pin on CPU only on discrete GPUs when requested.
-                if (allow_cpu_offload && (cfg->cpu_embeddings || cfg->cpu_head || cfg->stream_head)) {
-                    cpu_non_layer_tensors.push_back(std::move(tb));
+                if (layout.allow_cpu_offload && (cfg->cpu_embeddings || cfg->cpu_head || cfg->stream_head)) {
+                    layout.cpu_non_layer_tensors.push_back(std::move(tb));
                 } else {
-                    gpu_non_layer_tensors.push_back(std::move(tb));
+                    layout.gpu_non_layer_tensors.push_back(std::move(tb));
                 }
             } else if (is_tok_embd) {
-                if (allow_cpu_offload && cfg->cpu_embeddings) {
-                    cpu_non_layer_tensors.push_back(std::move(tb));
+                if (layout.allow_cpu_offload && cfg->cpu_embeddings) {
+                    layout.cpu_non_layer_tensors.push_back(std::move(tb));
                 } else {
-                    gpu_non_layer_tensors.push_back(std::move(tb));
+                    layout.gpu_non_layer_tensors.push_back(std::move(tb));
                 }
             } else if (is_output_head) {
-                if (allow_cpu_offload && cfg->cpu_head) {
-                    cpu_non_layer_tensors.push_back(std::move(tb));
+                if (layout.allow_cpu_offload && cfg->cpu_head) {
+                    layout.cpu_non_layer_tensors.push_back(std::move(tb));
                 } else if (cfg->stream_head) {
-                    stream_head_candidate = std::move(tb);
+                    layout.stream_head_candidate = std::move(tb);
                 } else {
-                    gpu_non_layer_tensors.push_back(std::move(tb));
+                    layout.gpu_non_layer_tensors.push_back(std::move(tb));
                 }
             } else {
-                gpu_non_layer_tensors.push_back(std::move(tb));
+                layout.gpu_non_layer_tensors.push_back(std::move(tb));
             }
         }
     }
@@ -329,12 +305,10 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     }
 
     // Compute per-layer aligned byte sizes (for MoE layers, this is the expert-only size).
-    uint64_t max_dense_layer_bytes = 0;
-    uint64_t max_moe_layer_bytes = 0;
     for (auto & plan : eng->layer_plans) {
         uint64_t off = 0;
         for (auto & tb : plan.tensors) {
-            off = align_up(off, buft_align);
+            off = align_up(off, layout.buft_align);
             tb.offset = off;
             const size_t alloc_sz = std::max<size_t>(
                 ggml_backend_buft_get_alloc_size(target_buft, tb.tensor),
@@ -345,23 +319,22 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         }
         plan.total_bytes = align_up(off, 4096);
         if (plan.is_moe_sparse) {
-            max_moe_layer_bytes = std::max(max_moe_layer_bytes, plan.total_bytes);
+            layout.max_moe_layer_bytes = std::max(layout.max_moe_layer_bytes, plan.total_bytes);
         } else {
-            max_dense_layer_bytes = std::max(max_dense_layer_bytes, plan.total_bytes);
+            layout.max_dense_layer_bytes = std::max(layout.max_dense_layer_bytes, plan.total_bytes);
         }
     }
 
     // Compute GPU base resident size (GPU non-layer tensors + all MoE non-expert tensors).
-    uint64_t base_resident_bytes = 0;
     auto add_base_res = [&](const TensorBinding & tb) {
-        base_resident_bytes = align_up(base_resident_bytes, buft_align);
+        layout.base_resident_bytes = align_up(layout.base_resident_bytes, layout.buft_align);
         const size_t alloc_sz = std::max<size_t>(
             ggml_backend_buft_get_alloc_size(target_buft, tb.tensor),
             static_cast<size_t>(tb.nbytes)
         );
-        base_resident_bytes += alloc_sz;
+        layout.base_resident_bytes += alloc_sz;
     };
-    for (const auto & tb : gpu_non_layer_tensors) {
+    for (const auto & tb : layout.gpu_non_layer_tensors) {
         add_base_res(tb);
     }
     for (const auto & plan : eng->layer_plans) {
@@ -369,8 +342,16 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             add_base_res(tb);
         }
     }
+}
 
-    // 3. Decide hybrid partial-residency split R = resident_layers in [0..n_layers].
+static void plan_residency_and_stream_head(
+    ls_engine * eng,
+    const ls_engine_config * cfg,
+    ggml_backend_buffer_type_t target_buft,
+    uint32_t n_ctx,
+    uint32_t n_batch,
+    StreamingTensorLayout & layout
+) {
     uint32_t R = 0;
     uint64_t effective_budget = cfg->vram_budget_auto ? 0 : cfg->vram_budget_bytes;
     bool probed_safe_cap_valid = false;
@@ -428,11 +409,11 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         128ULL * 1024 * 1024,
         (static_cast<uint64_t>(n_batch) * 384ULL * 1024 * 1024) / 512ULL
     );
-    const uint64_t dense_slots_gpu = (max_dense_layer_bytes > 0) ? (2 * max_dense_layer_bytes) : 0;
-    const uint64_t moe_slot_gpu = (max_moe_layer_bytes > 0) ? max_moe_layer_bytes : 0;
+    const uint64_t dense_slots_gpu = (layout.max_dense_layer_bytes > 0) ? (2 * layout.max_dense_layer_bytes) : 0;
+    const uint64_t moe_slot_gpu = (layout.max_moe_layer_bytes > 0) ? layout.max_moe_layer_bytes : 0;
     const uint64_t pin_reserve = eng->is_uma_zero_copy
         ? 0
-        : std::max(max_dense_layer_bytes, max_moe_layer_bytes);
+        : std::max(layout.max_dense_layer_bytes, layout.max_moe_layer_bytes);
     const uint64_t slot_reserve = dense_slots_gpu + moe_slot_gpu + pin_reserve;
     const uint64_t driver_and_io_reserve = eng->using_gpu
         ? (448ULL * 1024 * 1024)
@@ -440,11 +421,11 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     const uint64_t reserve = slot_reserve + kv_bytes + compute_scratch + driver_and_io_reserve;
 
     uint64_t stream_head_alloc_bytes = 0;
-    if (stream_head_candidate.has_value()) {
+    if (layout.stream_head_candidate.has_value()) {
         stream_head_alloc_bytes = align_up(
             std::max<size_t>(
-                ggml_backend_buft_get_alloc_size(target_buft, stream_head_candidate->tensor),
-                static_cast<size_t>(stream_head_candidate->nbytes)
+                ggml_backend_buft_get_alloc_size(target_buft, layout.stream_head_candidate->tensor),
+                static_cast<size_t>(layout.stream_head_candidate->nbytes)
             ),
             4096
         );
@@ -453,7 +434,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     // to share a slot with `stream_head_candidate`. On unified memory / CPU (`!allow_cpu_offload`),
     // the head falls back to permanent resident memory, so include it in full-residency checks.
     const uint64_t full_res_head_bytes =
-        (stream_head_candidate.has_value() && !allow_cpu_offload) ? stream_head_alloc_bytes : 0;
+        (layout.stream_head_candidate.has_value() && !layout.allow_cpu_offload) ? stream_head_alloc_bytes : 0;
     uint64_t active_budget_cap = 0;
 
     if (cfg->resident_layers >= 0) {
@@ -467,10 +448,10 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
                 total_all_layers += eng->layer_plans[il].total_bytes;
             }
             const bool fits_full = (R == eng->n_layers) &&
-                (base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= max_allowed);
+                (layout.base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= max_allowed);
             if (!fits_full) {
                 uint32_t clamped_r = 0;
-                uint64_t used = base_resident_bytes + reserve;
+                uint64_t used = layout.base_resident_bytes + reserve;
                 while (clamped_r < R && used + eng->layer_plans[clamped_r].total_bytes <= max_allowed) {
                     used += eng->layer_plans[clamped_r].total_bytes;
                     ++clamped_r;
@@ -501,14 +482,14 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
                 static_cast<unsigned long long>(effective_budget / kMiB)
             );
         }
-        uint64_t used = base_resident_bytes + reserve;
+        uint64_t used = layout.base_resident_bytes + reserve;
         // If ALL layers fit cleanly inside `effective_budget` WITHOUT streaming slots,
         // promote to full residency (R = n_layers) so small models never needlessly stream!
         uint64_t total_all_layers = 0;
         for (uint32_t il = 0; il < eng->n_layers; ++il) {
             total_all_layers += eng->layer_plans[il].total_bytes;
         }
-        if (base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= effective_budget) {
+        if (layout.base_resident_bytes + full_res_head_bytes + total_all_layers + kv_bytes + compute_scratch + driver_and_io_reserve <= effective_budget) {
             R = eng->n_layers;
         } else {
             while (R < eng->n_layers && used + eng->layer_plans[R].total_bytes <= effective_budget) {
@@ -517,22 +498,21 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             }
         }
     }
-    uint64_t streamed_dense_max = 0;
-    uint64_t streamed_moe_max = 0;
+
     auto recount_streamed = [&]() {
         eng->resident_layers = R;
         eng->streamed_layers = eng->n_layers - R;
         eng->streamed_dense_layers = 0;
         eng->streamed_moe_layers = 0;
-        streamed_dense_max = 0;
-        streamed_moe_max = 0;
+        layout.streamed_dense_max = 0;
+        layout.streamed_moe_max = 0;
         for (uint32_t l = R; l < eng->n_layers; ++l) {
             if (eng->layer_plans[l].is_moe_sparse) {
                 eng->streamed_moe_layers += 1;
-                streamed_moe_max = std::max(streamed_moe_max, eng->layer_plans[l].total_bytes);
+                layout.streamed_moe_max = std::max(layout.streamed_moe_max, eng->layer_plans[l].total_bytes);
             } else {
                 eng->streamed_dense_layers += 1;
-                streamed_dense_max = std::max(streamed_dense_max, eng->layer_plans[l].total_bytes);
+                layout.streamed_dense_max = std::max(layout.streamed_dense_max, eng->layer_plans[l].total_bytes);
             }
         }
         eng->moe_active_streaming = (eng->streamed_moe_layers > 0);
@@ -543,10 +523,10 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     // Resolve `--stream-head` candidate: stream through ping-pong GPU slots when it fits
     // within `streamed_dense_max` (0 extra VRAM!), otherwise fall back cleanly to CPU RAM
     // (on GPU) or normal resident buffer (on CPU / unified memory).
-    if (stream_head_candidate.has_value()) {
-        TensorBinding head_tb = std::move(*stream_head_candidate);
+    if (layout.stream_head_candidate.has_value()) {
+        TensorBinding head_tb = std::move(*layout.stream_head_candidate);
         const size_t head_alloc = static_cast<size_t>(stream_head_alloc_bytes);
-        if (eng->streamed_dense_layers > 0 && head_alloc <= streamed_dense_max) {
+        if (eng->streamed_dense_layers > 0 && head_alloc <= layout.streamed_dense_max) {
             LayerPlan head_plan;
             head_plan.layer_idx = static_cast<int32_t>(eng->n_layers);
             head_tb.offset = 0;
@@ -557,8 +537,8 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             eng->head_streamed = true;
             eng->streamed_dense_layers += 1;
             eng->stream_end_layer = eng->n_layers + 1;
-        } else if (allow_cpu_offload) {
-            cpu_non_layer_tensors.push_back(std::move(head_tb));
+        } else if (layout.allow_cpu_offload) {
+            layout.cpu_non_layer_tensors.push_back(std::move(head_tb));
         } else {
             // Head falls back to permanent resident memory: demote resident layers if needed
             // so adding `stream_head_alloc_bytes` never exceeds `active_budget_cap`.
@@ -570,22 +550,24 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
                 const uint64_t fixed_overhead = (R == eng->n_layers)
                     ? (kv_bytes + compute_scratch + driver_and_io_reserve)
                     : reserve;
-                if (base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + fixed_overhead > active_budget_cap) {
-                    while (R > 0 && base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + reserve > active_budget_cap) {
+                if (layout.base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + fixed_overhead > active_budget_cap) {
+                    while (R > 0 && layout.base_resident_bytes + stream_head_alloc_bytes + res_layers_bytes + reserve > active_budget_cap) {
                         --R;
                         res_layers_bytes -= eng->layer_plans[R].total_bytes;
                     }
                     recount_streamed();
                 }
             }
-            gpu_non_layer_tensors.push_back(std::move(head_tb));
+            layout.gpu_non_layer_tensors.push_back(std::move(head_tb));
         }
     }
 
-    // 4. Build combined GPU resident plan (GPU non-layer + all MoE non-expert + blk.0..R-1).
+    layout.resident_split_r = R;
+
+    // Build combined GPU resident plan (GPU non-layer + all MoE non-expert + blk.0..R-1).
     uint64_t res_off = 0;
     auto push_resident = [&](TensorBinding tb) {
-        res_off = align_up(res_off, buft_align);
+        res_off = align_up(res_off, layout.buft_align);
         tb.offset = res_off;
         const size_t alloc_sz = std::max<size_t>(
             ggml_backend_buft_get_alloc_size(target_buft, tb.tensor),
@@ -595,7 +577,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         eng->resident_plan.tensors.push_back(std::move(tb));
     };
 
-    for (auto & tb : gpu_non_layer_tensors) {
+    for (auto & tb : layout.gpu_non_layer_tensors) {
         push_resident(std::move(tb));
     }
     for (uint32_t l = 0; l < eng->n_layers; ++l) {
@@ -615,14 +597,14 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     eng->resident_plan.total_bytes = eng->resident_bytes;
     eng->resident_plan.finalize_arrays();
 
-    // 4b. Build CPU resident plan (if --cpu-embeddings / --cpu-head / fallback --stream-head).
-    if (!cpu_non_layer_tensors.empty()) {
+    // Build CPU resident plan (if --cpu-embeddings / --cpu-head / fallback --stream-head).
+    if (!layout.cpu_non_layer_tensors.empty()) {
         uint64_t cpu_off = 0;
-        for (auto & tb : cpu_non_layer_tensors) {
-            cpu_off = align_up(cpu_off, cpu_align);
+        for (auto & tb : layout.cpu_non_layer_tensors) {
+            cpu_off = align_up(cpu_off, layout.cpu_align);
             tb.offset = cpu_off;
             const size_t alloc_sz = std::max<size_t>(
-                ggml_backend_buft_get_alloc_size(cpu_buft, tb.tensor),
+                ggml_backend_buft_get_alloc_size(layout.cpu_buft, tb.tensor),
                 static_cast<size_t>(tb.nbytes)
             );
             cpu_off += alloc_sz;
@@ -632,13 +614,19 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         eng->cpu_resident_plan.total_bytes = eng->cpu_resident_bytes;
         eng->cpu_resident_plan.finalize_arrays();
     }
+}
 
-    // 5. Allocate real backend buffers: GPU Resident (+ optional CPU Resident).
+static bool allocate_and_load_resident_buffers(
+    ls_engine * eng,
+    ggml_backend_buffer_type_t target_buft,
+    const StreamingTensorLayout & layout,
+    char * err_buf,
+    size_t err_cap
+) {
     eng->resident_buf = ggml_backend_buft_alloc_buffer(target_buft, eng->resident_bytes);
     if (!eng->resident_buf) {
         ls_internal::set_error(err_buf, err_cap, "failed to allocate resident backend buffer");
-        ls_engine_free(eng);
-        return nullptr;
+        return false;
     }
     ggml_backend_buffer_set_usage(eng->resident_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
@@ -650,11 +638,10 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     }
 
     if (!eng->cpu_resident_plan.tensors.empty()) {
-        eng->cpu_resident_buf = ggml_backend_buft_alloc_buffer(cpu_buft, eng->cpu_resident_bytes);
+        eng->cpu_resident_buf = ggml_backend_buft_alloc_buffer(layout.cpu_buft, eng->cpu_resident_bytes);
         if (!eng->cpu_resident_buf) {
             ls_internal::set_error(err_buf, err_cap, "failed to allocate CPU resident backend buffer");
-            ls_engine_free(eng);
-            return nullptr;
+            return false;
         }
         ggml_backend_buffer_set_usage(eng->cpu_resident_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         auto * cpu_base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(eng->cpu_resident_buf));
@@ -675,8 +662,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
         );
         if (rc != 0) {
             ls_internal::set_error(err_buf, err_cap, "failed to load CPU resident tensors");
-            ls_engine_free(eng);
-            return nullptr;
+            return false;
         }
     }
 
@@ -695,8 +681,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             );
             if (rc != 0) {
                 ls_internal::set_error(err_buf, err_cap, "failed to load resident tensors (UMA/host)");
-                ls_engine_free(eng);
-                return nullptr;
+                return false;
             }
         } else {
             // Stream resident tensors in bounded chunks (<= max single tensor) so loading
@@ -712,8 +697,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             uint8_t * staging = alloc_aligned_4k(chunk_cap);
             if (!staging) {
                 ls_internal::set_error(err_buf, err_cap, "failed to allocate resident staging buffer");
-                ls_engine_free(eng);
-                return nullptr;
+                return false;
             }
 
             int rc = 0;
@@ -759,37 +743,42 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             free_aligned_4k(staging);
             if (rc != 0) {
                 ls_internal::set_error(err_buf, err_cap, "failed to load resident tensors (discrete)");
-                ls_engine_free(eng);
-                return nullptr;
+                return false;
             }
         }
     }
+    return true;
+}
 
-    // 6. Allocate streaming buffers:
-    //    - 2 ping-pong GPU slots for streamed dense layers (and optional streamed LM head)
-    //    - 1 shared GPU expert slot for streamed sparse MoE layers
+static bool allocate_streaming_buffers_and_worker(
+    ls_engine * eng,
+    ggml_backend_buffer_type_t target_buft,
+    const StreamingTensorLayout & layout,
+    char * err_buf,
+    size_t err_cap
+) {
+    const uint32_t R = layout.resident_split_r;
     if (eng->streamed_dense_layers > 0) {
-        eng->slot_bytes = align_up(std::max<uint64_t>(streamed_dense_max, 4096), 4096);
+        eng->slot_bytes = align_up(std::max<uint64_t>(layout.streamed_dense_max, 4096), 4096);
         for (int s = 0; s < 2; ++s) {
             eng->slot_buf[s] = ggml_backend_buft_alloc_buffer(target_buft, eng->slot_bytes);
             if (!eng->slot_buf[s]) {
                 ls_internal::set_error(err_buf, err_cap, "failed to allocate ping-pong GPU slot buffer");
-                ls_engine_free(eng);
-                return nullptr;
+                return false;
             }
             ggml_backend_buffer_set_usage(eng->slot_buf[s], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
 
         eng->next_dense_layer.assign(eng->stream_end_layer, -1);
         int32_t prev_dense = -1;
-        int dense_rank = 0;
+        uint32_t dense_rank = 0;
         for (uint32_t l = R; l < eng->stream_end_layer; ++l) {
             auto & plan = eng->layer_plans[l];
             if (plan.is_moe_sparse || plan.tensors.empty()) {
                 continue;
             }
             plan.finalize_arrays();
-            plan.slot_idx = dense_rank & 1;
+            plan.slot_idx = static_cast<int>(dense_rank & 1U);
             ++dense_rank;
 
             if (eng->first_dense_stream_layer < 0) {
@@ -811,12 +800,11 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
     }
 
     if (eng->streamed_moe_layers > 0) {
-        eng->expert_slot_bytes = align_up(std::max<uint64_t>(streamed_moe_max, 4096), 4096);
+        eng->expert_slot_bytes = align_up(std::max<uint64_t>(layout.streamed_moe_max, 4096), 4096);
         eng->expert_slot_buf = ggml_backend_buft_alloc_buffer(target_buft, eng->expert_slot_bytes);
         if (!eng->expert_slot_buf) {
             ls_internal::set_error(err_buf, err_cap, "failed to allocate MoE expert GPU slot buffer");
-            ls_engine_free(eng);
-            return nullptr;
+            return false;
         }
         ggml_backend_buffer_set_usage(eng->expert_slot_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
@@ -849,16 +837,14 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             for (int s = 0; s < n_pin_bufs; ++s) {
                 if (ls_cuda::host_alloc(reinterpret_cast<void **>(&eng->pin_buf[s]), pin_bytes, ls_cuda::kHostAllocDefault) != ls_cuda::kSuccess) {
                     ls_internal::set_error(err_buf, err_cap, "failed to allocate CUDA pinned staging buffer");
-                    ls_engine_free(eng);
-                    return nullptr;
+                    return false;
                 }
                 std::memset(eng->pin_buf[s], 0, pin_bytes);
             }
             for (int s = 0; s < 2; ++s) {
                 if (ls_cuda::event_create_with_flags(&eng->slot_event[s], ls_cuda::kEventDisableTiming) != ls_cuda::kSuccess) {
                     ls_internal::set_error(err_buf, err_cap, "failed to create CUDA slot event");
-                    ls_engine_free(eng);
-                    return nullptr;
+                    return false;
                 }
             }
         } else
@@ -869,8 +855,7 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
                 eng->pin_buf[s] = alloc_aligned_4k(pin_bytes);
                 if (!eng->pin_buf[s]) {
                     ls_internal::set_error(err_buf, err_cap, "failed to allocate 4K-aligned host staging buffer");
-                    ls_engine_free(eng);
-                    return nullptr;
+                    return false;
                 }
                 std::memset(eng->pin_buf[s], 0, pin_bytes);
             }
@@ -882,61 +867,136 @@ ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_
             eng->worker_thread = std::thread([eng]() { eng->worker_loop(); });
         } catch (const std::exception & e) {
             ls_internal::set_error(err_buf, err_cap, std::string("failed to start I/O worker thread: ") + e.what());
-            ls_engine_free(eng);
-            return nullptr;
+            return false;
         } catch (...) {
             ls_internal::set_error(err_buf, err_cap, "failed to start I/O worker thread");
+            return false;
+        }
+    }
+    return true;
+}
+
+ls_engine * ls_engine_create(const ls_engine_config * cfg, char * err_buf, size_t err_cap) {
+    if (!cfg || !cfg->model_path) {
+        ls_internal::set_error(err_buf, err_cap, "invalid ls_engine_config: model_path is null");
+        return nullptr;
+    }
+
+    ls_internal::ensure_llama_initialized();
+
+    auto * eng = new ls_engine();
+    eng->full_resident_reference = cfg->full_resident_reference;
+    eng->io_user_data = cfg->io_user_data;
+    eng->load_tensors_cb = cfg->load_tensors_cb;
+    eng->load_layer_direct_cb = cfg->load_layer_direct_cb;
+    eng->load_slices_cb = cfg->load_slices_cb;
+
+    const uint32_t n_ctx = cfg->n_ctx > 0 ? cfg->n_ctx : 2048;
+    const uint32_t n_batch = cfg->n_batch > 0 ? cfg->n_batch : 512;
+    const uint32_t n_threads = cfg->n_threads > 0 ? cfg->n_threads : 4;
+
+    if (cfg->full_resident_reference) {
+        if (!init_reference_mode(eng, cfg, n_ctx, n_batch, n_threads, err_buf, err_cap)) {
             ls_engine_free(eng);
             return nullptr;
         }
+        return eng;
     }
 
-    ls_llama::clear_model_no_alloc(eng->model);
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = n_ctx;
-    cparams.n_batch = n_batch;
-    cparams.n_ubatch = n_batch;
-    cparams.n_rs_seq = 16;
-    cparams.n_threads = static_cast<int32_t>(n_threads);
-    cparams.n_threads_batch = static_cast<int32_t>(n_threads);
-    if (!eng->using_gpu) {
-        cparams.offload_kqv = false;
-        cparams.op_offload = false;
-    }
-    if (cfg->kv_cache_type == 1) {
-        cparams.type_k = GGML_TYPE_Q8_0;
-        cparams.type_v = GGML_TYPE_Q8_0;
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    } else if (cfg->kv_cache_type == 2) {
-        cparams.type_k = GGML_TYPE_Q4_0;
-        cparams.type_v = GGML_TYPE_Q4_0;
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    } else {
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    }
-    // Use abort_callback for cooperative cancellation on every model, and only install cb_eval
-    // when layers are actually streamed so 100% resident models stay on llama.cpp's fast path.
-    cparams.abort_callback = &ls_engine::abort_cb;
-    cparams.abort_callback_data = eng;
-    if (eng->streamed_dense_layers > 0 || eng->streamed_moe_layers > 0) {
-        cparams.cb_eval = &ls_engine::cb_eval;
-        cparams.cb_eval_user_data = eng;
+    if (const char * p = std::getenv("LAYERSTREAM_PROFILE"); p && p[0] != '\0' && p[0] != '0') {
+        eng->profile_enabled = true;
     }
 
-    eng->ctx = llama_init_from_model(eng->model, cparams);
-    if (!eng->ctx) {
-        ls_internal::set_error(err_buf, err_cap, "llama_init_from_model failed");
+    if (!cfg->load_tensors_cb) {
+        ls_internal::set_error(err_buf, err_cap, "load_tensors_cb must be set in streaming mode");
         ls_engine_free(eng);
         return nullptr;
     }
 
-    llama_memory_t mem = llama_get_memory(eng->ctx);
-    eng->rs_rollback_max = llama_n_rs_seq(eng->ctx);
-    const bool can_kv_trim =
-        mem != nullptr && llama_memory_can_shift(mem) && llama_memory_seq_rm(mem, 0, 1, -1);
-    eng->can_speculate = can_kv_trim || eng->rs_rollback_max > 0;
-    eng->init_mtp_context(n_ctx, n_batch, n_threads, cfg->kv_cache_type);
+    ggml_backend_dev_t chosen_gpu_dev = nullptr;
+    ggml_backend_buffer_type_t target_buft = nullptr;
+    std::string gpu_err;
+    if (!ls_internal::select_target_buft(
+            cfg->use_gpu,
+            chosen_gpu_dev,
+            target_buft,
+            eng->using_gpu,
+            eng->is_uma_zero_copy,
+            eng->is_unified_memory,
+            eng->is_cuda_backend,
+            eng->backend_name,
+            gpu_err
+        )) {
+        ls_internal::set_error(
+            err_buf,
+            err_cap,
+            gpu_err.empty() ? "failed to select target ggml backend buffer type" : gpu_err
+        );
+        ls_engine_free(eng);
+        return nullptr;
+    }
+
+    // 1. Load metadata and tensor graph with zero memory allocation.
+    ggml_backend_dev_t * cpu_devs = cpu_only_devices();
+    ggml_backend_dev_t active_devs[3] = {nullptr, nullptr, nullptr};
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = eng->using_gpu ? 999 : 0;
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    mparams.no_alloc = true;
+    mparams.load_mtp = true;
+    if (!eng->using_gpu && cpu_devs[0] != nullptr) {
+        mparams.devices = cpu_devs;
+    } else if (eng->using_gpu && chosen_gpu_dev != nullptr) {
+        // Pass only the GPU device: llama.cpp automatically adds CPU as a fallback
+        // and treats every entry in mparams.devices as a layer-split compute target.
+        active_devs[0] = chosen_gpu_dev;
+        active_devs[1] = nullptr;
+        mparams.devices = active_devs;
+    }
+
+    eng->model = llama_model_load_from_file(cfg->model_path, mparams);
+    if (!eng->model) {
+        ls_internal::set_error(err_buf, err_cap, "llama_model_load_from_file(no_alloc=true) failed");
+        ls_engine_free(eng);
+        return nullptr;
+    }
+    eng->vocab = llama_model_get_vocab(eng->model);
+    eng->n_layers = static_cast<uint32_t>(llama_model_n_layer(eng->model));
+    eng->layer_plans.resize(eng->n_layers);
+    for (uint32_t i = 0; i < eng->n_layers; ++i) {
+        eng->layer_plans[i].layer_idx = static_cast<int32_t>(i);
+    }
+
+    // 2–3. Classify tensors, plan hybrid residency split, and resolve --stream-head.
+    StreamingTensorLayout layout;
+    classify_and_size_tensors(eng, cfg, target_buft, layout);
+    plan_residency_and_stream_head(eng, cfg, target_buft, n_ctx, n_batch, layout);
+
+    // 4–6. Allocate and populate resident buffers, streaming slots, and I/O worker.
+    if (!allocate_and_load_resident_buffers(eng, target_buft, layout, err_buf, err_cap) ||
+        !allocate_streaming_buffers_and_worker(eng, target_buft, layout, err_buf, err_cap)) {
+        ls_engine_free(eng);
+        return nullptr;
+    }
+
+    ls_llama::clear_model_no_alloc(eng->model);
+
+    const bool install_cb_eval = eng->streamed_dense_layers > 0 || eng->streamed_moe_layers > 0;
+    if (!init_engine_context(
+            eng,
+            n_ctx,
+            n_batch,
+            n_threads,
+            cfg->kv_cache_type,
+            eng->using_gpu,
+            install_cb_eval,
+            "llama_init_from_model failed",
+            err_buf,
+            err_cap
+        )) {
+        ls_engine_free(eng);
+        return nullptr;
+    }
     return eng;
 }
 
