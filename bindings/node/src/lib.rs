@@ -9,13 +9,10 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use layerstream_core::sdk::{
-    CheckOptions, EngineStatsSnapshot, LoadedSession, OpenSessionOptions, RecommendOptions,
-    check_model, inspect_gguf_file, pull_model, recommend_repo,
+    CheckOptions, LoadedSession, OpenSessionOptions, RecommendOptions, check_model,
+    inspect_gguf_file, pull_model, recommend_repo,
 };
-use layerstream_core::worker_ipc::{
-    WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
-    run_worker_server as core_run_worker_server,
-};
+use layerstream_core::worker_ipc::run_worker_server as core_run_worker_server;
 use layerstream_core::{
     ChatMessage, GenerateOptions, GenerateSummary, IncomingChatMessage, KvCacheType,
     LsSampleParams, ParsedAssistantOutput, StreamDelta, StreamEngine,

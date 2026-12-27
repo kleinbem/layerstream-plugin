@@ -160,27 +160,291 @@ pub fn run_worker_server(port: u16) -> Result<()> {
     Ok(())
 }
 
+struct RequestCleanupGuard {
+    cancel_state: CancelState,
+    req_id: u64,
+}
+
+impl Drop for RequestCleanupGuard {
+    fn drop(&mut self) {
+        self.cancel_state.lock().finish(self.req_id);
+    }
+}
+
+fn send_worker_msg(writer: &Mutex<TcpStream>, msg: &Value) {
+    let mut w = writer.lock();
+    let _ = send_json_line(&mut w, msg);
+}
+
+fn handle_open(
+    req_id: u64,
+    params: Value,
+    session: &mut Option<LoadedSession>,
+    writer: &Arc<Mutex<TcpStream>>,
+) -> Result<()> {
+    let open: WorkerOpenParams = serde_json::from_value(params)?;
+    crate::engine::StreamEngine::set_log_verbose(open.verbose);
+    let on_progress: Option<ProgressCallback> = if open.stream_progress {
+        let pw = Arc::clone(writer);
+        Some(Arc::new(move |ev: &DownloadProgress| {
+            send_worker_msg(
+                &pw,
+                &json!({"id": req_id, "event": "progress", "progress": ev}),
+            );
+            Ok(())
+        }))
+    } else {
+        None
+    };
+    let opts = OpenSessionOptions {
+        draft_model: open.draft_model,
+        quant: open.quant,
+        revision: open.revision,
+        cache_dir: open.cache_dir,
+        vram_budget_auto: open.vram_budget_auto,
+        vram_budget_bytes: open.vram_budget_bytes,
+        resident_layers: open.resident_layers,
+        ctx_size: open.ctx_size,
+        batch_size: open.batch_size,
+        threads: open.threads,
+        kv_cache_type: open.kv_cache_type,
+        use_gpu: open.use_gpu,
+        prefer_direct_io: open.prefer_direct_io,
+        cpu_embeddings: open.cpu_embeddings,
+        cpu_head: open.cpu_head,
+        stream_head: open.stream_head,
+        moe_active_streaming: open.moe_active_streaming,
+        max_draft_tokens: open.max_draft_tokens,
+        on_progress,
+    };
+    let loaded = LoadedSession::open(&open.model, opts)?;
+    let model_path = loaded.model_path.to_string_lossy().into_owned();
+    *session = Some(loaded);
+    send_worker_msg(
+        writer,
+        &json!({"id": req_id, "ok": true, "result": {"model_path": model_path}}),
+    );
+    Ok(())
+}
+
+fn handle_generate_or_chat(
+    req_id: u64,
+    op: &str,
+    params: &Value,
+    sess: &mut LoadedSession,
+    writer: &Mutex<TcpStream>,
+    cancel_state: &CancelState,
+) -> Result<()> {
+    let is_chat = op == "chat" || op == "chat_stream";
+    let is_stream = op == "generate_stream" || op == "chat_stream";
+    let gp: WorkerGenParams =
+        serde_json::from_value(params.get("params").cloned().unwrap_or_else(|| json!({})))?;
+    let prompt = if is_chat {
+        let msgs: Vec<IncomingChatMessage> =
+            serde_json::from_value(params.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+        let chat_msgs = build_chat_messages(&msgs, gp.tools.as_deref())?;
+        sess.engine
+            .apply_chat_template(&chat_msgs, gp.add_generation_prompt)?
+    } else {
+        params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("invalid generate 'prompt'"))?
+            .to_string()
+    };
+
+    // Validate sampling options before registering the cancel flag so
+    // rejected parameters never allocate or retain cancel state.
+    let gen_opts = gp.to_generate_options(sess.default_max_draft_tokens)?;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut cs = cancel_state.lock();
+        if cs.cancelled.remove(&req_id) {
+            cancel_flag.store(true, Ordering::Relaxed);
+        }
+        cs.flags.insert(req_id, Arc::clone(&cancel_flag));
+    }
+
+    let mut collected = String::new();
+    let summary = sess.engine.generate_stream_with_cancel(
+        &prompt,
+        &gen_opts,
+        sess.draft.as_mut(),
+        Some(&cancel_flag),
+        |_tok, piece| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return false;
+            }
+            if is_stream {
+                send_worker_msg(
+                    writer,
+                    &json!({"id": req_id, "event": "chunk", "text": piece}),
+                );
+            } else {
+                collected.push_str(piece);
+            }
+            true
+        },
+    )?;
+
+    sess.last_summary = Some(summary.clone());
+
+    if is_stream {
+        send_worker_msg(
+            writer,
+            &json!({"id": req_id, "event": "done", "summary": summary}),
+        );
+    } else {
+        let parsed = if is_chat && gp.parse_output {
+            Some(parse_assistant_output(&collected))
+        } else {
+            None
+        };
+        send_worker_msg(
+            writer,
+            &json!({
+                "id": req_id,
+                "ok": true,
+                "result": {"text": collected, "parsed": parsed},
+                "summary": summary,
+            }),
+        );
+    }
+    Ok(())
+}
+
+fn handle_session_op(
+    req_id: u64,
+    op: &str,
+    params: &Value,
+    sess: &mut LoadedSession,
+    writer: &Mutex<TcpStream>,
+    cancel_state: &CancelState,
+) -> Result<()> {
+    match op {
+        "stats" => {
+            let snap = sess.stats_snapshot();
+            send_worker_msg(writer, &json!({"id": req_id, "ok": true, "result": snap}));
+        }
+        "tokenize" => {
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("invalid tokenize 'text'"))?;
+            let add_special = params
+                .get("add_special")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parse_special = params
+                .get("parse_special")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tokens = sess.engine.tokenize(text, add_special, parse_special)?;
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}),
+            );
+        }
+        "detokenize" => {
+            let tokens: Vec<i32> =
+                serde_json::from_value(params.get("tokens").cloned().unwrap_or_else(|| json!([])))?;
+            let text = sess.engine.detokenize(&tokens)?;
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"text": text}}),
+            );
+        }
+        "apply_chat_template" => {
+            let msgs: Vec<IncomingChatMessage> = serde_json::from_value(
+                params.get("messages").cloned().unwrap_or_else(|| json!([])),
+            )?;
+            let add_gen = params
+                .get("add_generation_prompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let tools: Option<Vec<Value>> = params
+                .get("tools")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?;
+            let chat_msgs = build_chat_messages(&msgs, tools.as_deref())?;
+            let prompt = sess.engine.apply_chat_template(&chat_msgs, add_gen)?;
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"prompt": prompt}}),
+            );
+        }
+        "kv_clear" => {
+            sess.engine.kv_clear();
+            send_worker_msg(writer, &json!({"id": req_id, "ok": true, "result": {}}));
+        }
+        "kv_trim" => {
+            let pos_min_u64 = params
+                .get("pos_min")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("invalid kv_trim 'pos_min'"))?;
+            let pos_min = i32::try_from(pos_min_u64)
+                .map_err(|_| anyhow!("invalid kv_trim 'pos_min' {pos_min_u64} exceeds i32::MAX"))?;
+            let trimmed = sess.engine.kv_trim(pos_min);
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"trimmed": trimmed}}),
+            );
+        }
+        "save_state" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("invalid save_state 'path'"))?;
+            let tokens = sess.engine.save_state(path)?;
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}),
+            );
+        }
+        "load_state" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("invalid load_state 'path'"))?;
+            let tokens = sess.engine.load_state(path)?;
+            send_worker_msg(
+                writer,
+                &json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}),
+            );
+        }
+        "generate" | "chat" | "generate_stream" | "chat_stream" => {
+            handle_generate_or_chat(req_id, op, params, sess, writer, cancel_state)?;
+        }
+        other => bail!("unknown worker op '{other}'"),
+    }
+    Ok(())
+}
+
+fn dispatch_worker_op(
+    req_id: u64,
+    op: &str,
+    params: Value,
+    session: &mut Option<LoadedSession>,
+    writer: &Arc<Mutex<TcpStream>>,
+    cancel_state: &CancelState,
+) -> Result<()> {
+    if op == "open" {
+        return handle_open(req_id, params, session, writer);
+    }
+    let Some(sess) = session.as_mut() else {
+        bail!("model has been unloaded");
+    };
+    handle_session_op(req_id, op, &params, sess, writer, cancel_state)
+}
+
 fn worker_engine_loop(
     work_rx: mpsc::Receiver<Option<Value>>,
     writer: Arc<Mutex<TcpStream>>,
     cancel_state: CancelState,
 ) {
     let mut session: Option<LoadedSession> = None;
-
-    let send = |msg: &Value| {
-        let mut w = writer.lock();
-        let _ = send_json_line(&mut w, msg);
-    };
-
-    struct RequestCleanupGuard {
-        cancel_state: CancelState,
-        req_id: u64,
-    }
-    impl Drop for RequestCleanupGuard {
-        fn drop(&mut self) {
-            self.cancel_state.lock().finish(self.req_id);
-        }
-    }
 
     while let Ok(Some(cmd)) = work_rx.recv() {
         let req_id = cmd.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -195,239 +459,45 @@ fn worker_engine_loop(
             .to_string();
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let already_cancelled = cancel_state.lock().cancelled.remove(&req_id);
-        if already_cancelled {
+        if cancel_state.lock().cancelled.remove(&req_id) {
             if op == "generate_stream" || op == "chat_stream" {
-                send(&json!({"id": req_id, "event": "done", "summary": Value::Null}));
+                send_worker_msg(
+                    &writer,
+                    &json!({"id": req_id, "event": "done", "summary": Value::Null}),
+                );
             } else {
-                send(&json!({"id": req_id, "ok": true, "result": {}, "summary": Value::Null}));
+                send_worker_msg(
+                    &writer,
+                    &json!({"id": req_id, "ok": true, "result": {}, "summary": Value::Null}),
+                );
             }
             continue;
         }
 
-        let res: Result<()> = (|| {
-            match op.as_str() {
-                "open" => {
-                    let open: WorkerOpenParams = serde_json::from_value(params)?;
-                    crate::engine::StreamEngine::set_log_verbose(open.verbose);
-                    let on_progress: Option<ProgressCallback> = if open.stream_progress {
-                        let pw = Arc::clone(&writer);
-                        Some(Arc::new(move |ev: &DownloadProgress| {
-                            let mut w = pw.lock();
-                            let _ = send_json_line(
-                                &mut w,
-                                &json!({"id": req_id, "event": "progress", "progress": ev}),
-                            );
-                            Ok(())
-                        }))
-                    } else {
-                        None
-                    };
-                    let opts = OpenSessionOptions {
-                        draft_model: open.draft_model,
-                        quant: open.quant,
-                        revision: open.revision,
-                        cache_dir: open.cache_dir,
-                        vram_budget_auto: open.vram_budget_auto,
-                        vram_budget_bytes: open.vram_budget_bytes,
-                        resident_layers: open.resident_layers,
-                        ctx_size: open.ctx_size,
-                        batch_size: open.batch_size,
-                        threads: open.threads,
-                        kv_cache_type: open.kv_cache_type,
-                        use_gpu: open.use_gpu,
-                        prefer_direct_io: open.prefer_direct_io,
-                        cpu_embeddings: open.cpu_embeddings,
-                        cpu_head: open.cpu_head,
-                        stream_head: open.stream_head,
-                        moe_active_streaming: open.moe_active_streaming,
-                        max_draft_tokens: open.max_draft_tokens,
-                        on_progress,
-                    };
-                    let loaded = LoadedSession::open(&open.model, opts)?;
-                    let model_path = loaded.model_path.to_string_lossy().into_owned();
-                    session = Some(loaded);
-                    send(&json!({"id": req_id, "ok": true, "result": {"model_path": model_path}}));
-                }
-                _ => {
-                    let Some(sess) = session.as_mut() else {
-                        bail!("model has been unloaded");
-                    };
-                    match op.as_str() {
-                        "stats" => {
-                            let snap = sess.stats_snapshot();
-                            send(&json!({"id": req_id, "ok": true, "result": snap}));
-                        }
-                        "tokenize" => {
-                            let text = params
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| anyhow!("invalid tokenize 'text'"))?;
-                            let add_special = params
-                                .get("add_special")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let parse_special = params
-                                .get("parse_special")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let tokens = sess.engine.tokenize(text, add_special, parse_special)?;
-                            send(&json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}));
-                        }
-                        "detokenize" => {
-                            let tokens: Vec<i32> = serde_json::from_value(
-                                params.get("tokens").cloned().unwrap_or_else(|| json!([])),
-                            )?;
-                            let text = sess.engine.detokenize(&tokens)?;
-                            send(&json!({"id": req_id, "ok": true, "result": {"text": text}}));
-                        }
-                        "apply_chat_template" => {
-                            let msgs: Vec<IncomingChatMessage> = serde_json::from_value(
-                                params.get("messages").cloned().unwrap_or_else(|| json!([])),
-                            )?;
-                            let add_gen = params
-                                .get("add_generation_prompt")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true);
-                            let tools: Option<Vec<Value>> = params
-                                .get("tools")
-                                .filter(|v| !v.is_null())
-                                .map(|v| serde_json::from_value(v.clone()))
-                                .transpose()?;
-                            let chat_msgs = build_chat_messages(&msgs, tools.as_deref())?;
-                            let prompt = sess.engine.apply_chat_template(&chat_msgs, add_gen)?;
-                            send(&json!({"id": req_id, "ok": true, "result": {"prompt": prompt}}));
-                        }
-                        "kv_clear" => {
-                            sess.engine.kv_clear();
-                            send(&json!({"id": req_id, "ok": true, "result": {}}));
-                        }
-                        "kv_trim" => {
-                            let pos_min_u64 = params
-                                .get("pos_min")
-                                .and_then(Value::as_u64)
-                                .ok_or_else(|| anyhow!("invalid kv_trim 'pos_min'"))?;
-                            let pos_min = i32::try_from(pos_min_u64).map_err(|_| {
-                                anyhow!("invalid kv_trim 'pos_min' {pos_min_u64} exceeds i32::MAX")
-                            })?;
-                            let trimmed = sess.engine.kv_trim(pos_min);
-                            send(
-                                &json!({"id": req_id, "ok": true, "result": {"trimmed": trimmed}}),
-                            );
-                        }
-                        "save_state" => {
-                            let path = params
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| anyhow!("invalid save_state 'path'"))?;
-                            let tokens = sess.engine.save_state(path)?;
-                            send(&json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}));
-                        }
-                        "load_state" => {
-                            let path = params
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| anyhow!("invalid load_state 'path'"))?;
-                            let tokens = sess.engine.load_state(path)?;
-                            send(&json!({"id": req_id, "ok": true, "result": {"tokens": tokens}}));
-                        }
-                        "generate" | "chat" | "generate_stream" | "chat_stream" => {
-                            let is_chat = op == "chat" || op == "chat_stream";
-                            let is_stream = op == "generate_stream" || op == "chat_stream";
-                            let gp: WorkerGenParams = serde_json::from_value(
-                                params.get("params").cloned().unwrap_or_else(|| json!({})),
-                            )?;
-                            let prompt = if is_chat {
-                                let msgs: Vec<IncomingChatMessage> = serde_json::from_value(
-                                    params.get("messages").cloned().unwrap_or_else(|| json!([])),
-                                )?;
-                                let chat_msgs = build_chat_messages(&msgs, gp.tools.as_deref())?;
-                                sess.engine
-                                    .apply_chat_template(&chat_msgs, gp.add_generation_prompt)?
-                            } else {
-                                params
-                                    .get("prompt")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| anyhow!("invalid generate 'prompt'"))?
-                                    .to_string()
-                            };
-
-                            // Validate sampling options before registering the cancel flag so
-                            // rejected parameters never allocate or retain cancel state.
-                            let gen_opts = gp.to_generate_options(sess.default_max_draft_tokens)?;
-
-                            let cancel_flag = Arc::new(AtomicBool::new(false));
-                            {
-                                let mut cs = cancel_state.lock();
-                                if cs.cancelled.remove(&req_id) {
-                                    cancel_flag.store(true, Ordering::Relaxed);
-                                }
-                                cs.flags.insert(req_id, Arc::clone(&cancel_flag));
-                            }
-
-                            let mut collected = String::new();
-                            let gen_res = sess.engine.generate_stream_with_cancel(
-                                &prompt,
-                                &gen_opts,
-                                sess.draft.as_mut(),
-                                Some(&cancel_flag),
-                                |_tok, piece| {
-                                    if cancel_flag.load(Ordering::Relaxed) {
-                                        return false;
-                                    }
-                                    if is_stream {
-                                        send(
-                                            &json!({"id": req_id, "event": "chunk", "text": piece}),
-                                        );
-                                    } else {
-                                        collected.push_str(piece);
-                                    }
-                                    true
-                                },
-                            );
-
-                            let summary = gen_res?;
-                            sess.last_summary = Some(summary.clone());
-
-                            if is_stream {
-                                send(&json!({"id": req_id, "event": "done", "summary": summary}));
-                            } else {
-                                let parsed = if is_chat && gp.parse_output {
-                                    Some(parse_assistant_output(&collected))
-                                } else {
-                                    None
-                                };
-                                send(&json!({
-                                    "id": req_id,
-                                    "ok": true,
-                                    "result": {"text": collected, "parsed": parsed},
-                                    "summary": summary,
-                                }));
-                            }
-                        }
-                        other => bail!("unknown worker op '{other}'"),
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = res {
+        if let Err(err) =
+            dispatch_worker_op(req_id, &op, params, &mut session, &writer, &cancel_state)
+        {
             let (err_type, message) = classify_error(&err);
             if op == "generate_stream" || op == "chat_stream" {
-                send(&json!({
-                    "id": req_id,
-                    "event": "error",
-                    "err_type": err_type,
-                    "message": message,
-                }));
+                send_worker_msg(
+                    &writer,
+                    &json!({
+                        "id": req_id,
+                        "event": "error",
+                        "err_type": err_type,
+                        "message": message,
+                    }),
+                );
             } else {
-                send(&json!({
-                    "id": req_id,
-                    "ok": false,
-                    "err_type": err_type,
-                    "message": message,
-                }));
+                send_worker_msg(
+                    &writer,
+                    &json!({
+                        "id": req_id,
+                        "ok": false,
+                        "err_type": err_type,
+                        "message": message,
+                    }),
+                );
             }
         }
     }

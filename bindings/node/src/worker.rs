@@ -1,4 +1,23 @@
-use super::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use layerstream_core::KvCacheType;
+use layerstream_core::sdk::EngineStatsSnapshot;
+use layerstream_core::worker_ipc::{
+    WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
+};
+use layerstream_core::{GenerateSummary, IncomingChatMessage};
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+use parking_lot::Mutex;
+use serde_json::Value as JsonValue;
+
+use super::{
+    ChatResultJs, EngineStatsJs, GenerateOptionsWire, GenerateResultJs, GenerateSummaryJs,
+    IoStatsJs, OpenOptionsWire, generic_err, invalid_arg, map_anyhow_err, parsed_to_js,
+    run_blocking, summary_to_js,
+};
 
 pub(crate) fn map_worker_err(err: anyhow::Error) -> Error {
     if let Some(we) = err.downcast_ref::<WorkerError>() {
