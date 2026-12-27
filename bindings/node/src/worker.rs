@@ -13,7 +13,7 @@ use napi_derive::napi;
 use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
 
-use super::{
+use crate::types::{
     ChatResultJs, EngineStatsJs, GenerateOptionsWire, GenerateResultJs, GenerateSummaryJs,
     IoStatsJs, OpenOptionsWire, generic_err, invalid_arg, map_anyhow_err, parsed_to_js,
     run_blocking, summary_to_js,
