@@ -129,15 +129,17 @@ impl ExpertSliceCache {
         self.cache.as_mut()?.get(&key).map(Vec::as_slice)
     }
 
-    pub(crate) fn insert(&mut self, key: SliceKey, bytes: &[u8]) {
+    pub(crate) fn insert(&mut self, key: SliceKey, bytes: &[u8]) -> bool {
         self.maybe_trim_for_memory_pressure();
         let budget = self.ensure_budget();
         if budget == 0 || bytes.is_empty() || bytes.len() > budget / 2 {
-            return;
+            return false;
         }
         if let Some(cache) = self.ensure_cache() {
             cache.insert(key, bytes.to_vec());
+            return true;
         }
+        false
     }
 
     #[cfg(test)]

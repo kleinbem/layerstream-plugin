@@ -780,7 +780,7 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     const dispClient = new OpenAI("third-spec");
     await dispClient[Symbol.asyncDispose]();
 
-    // unloadAll() drains in-flight model load before unloading
+    // unloadAll() drains in-flight model load before unloading and shares overlapping cleanup
     let resolveInFlight;
     AutoModel.fromPretrained = () =>
       new Promise((res) => {
@@ -789,8 +789,44 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     const inFlightClient = new OpenAI({ model: "in-flight-spec" });
     const reqP = inFlightClient.completions.create({ prompt: "hi" });
     const unloadP = inFlightClient.unload();
-    resolveInFlight(new AutoModel(makeFakeBackend(), false));
-    await Promise.allSettled([reqP, unloadP]);
+    const overlappingCloseP = inFlightClient.close();
+    const pendingModel = new AutoModel(makeFakeBackend(), false);
+    resolveInFlight(pendingModel);
+    await Promise.allSettled([reqP]);
+    await Promise.all([unloadP, overlappingCloseP]);
+    assert.equal(pendingModel.isLoaded, false);
+
+    // Dynamic model load raced with close() rejects after load finishes and unloads the model
+    let resolveDyn;
+    const dynStarted = new Promise((res) => {
+      AutoModel.fromPretrained = () => {
+        res();
+        return new Promise((resolveLoad) => {
+          resolveDyn = resolveLoad;
+        });
+      };
+    });
+    const dynClient = new OpenAI();
+    const dynReq = dynClient.completions.create({ model: "dyn-race-spec", prompt: "hi" });
+    await dynStarted;
+    const dynClose = dynClient.close();
+    const dynModel = new AutoModel(makeFakeBackend(), false);
+    resolveDyn(dynModel);
+    await assert.rejects(() => dynReq, /closed/);
+    await dynClose;
+    assert.equal(dynModel.isLoaded, false);
+
+    // Isolated worker chat with parseOutput: true + AbortSignal stays cancellable via stream
+    const isoParsedModel = new AutoModel(
+      makeFakeBackend({ streamChunks: ["<think>t</think>hello"] }),
+      true,
+    );
+    const parsedWithSignal = await isoParsedModel.chat([{ role: "user", content: "hi" }], {
+      parseOutput: true,
+      signal: new AbortController().signal,
+    });
+    assert.equal(parsedWithSignal.content, "hello");
+    assert.equal(parsedWithSignal.reasoningContent, "t");
 
     // Empty client: resolve() raced with close() in the same turn never publishes a model
     let fromPretrainedCalls = 0;
@@ -816,6 +852,28 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     const listCloseP = listRaceClient.close();
     await assert.rejects(() => racedList, /closed/);
     await listCloseP;
+
+    // close() while an unload() is finishing drains a late listModels() load and propagates prior errors
+    let releaseSlowUnload;
+    let markSlowUnloadEntered;
+    const slowUnloadEntered = new Promise((resolve) => {
+      markSlowUnloadEntered = resolve;
+    });
+    const slowUnloadClient = new OpenAI({ model: "slow-unload-spec" });
+    await slowUnloadClient.completions.create({ prompt: "hi" });
+    const slowEng = slowUnloadClient._mgr._models.get("slow-unload-spec");
+    slowEng.unload = () =>
+      new Promise((_, reject) => {
+        releaseSlowUnload = () => reject(new Error("unload-boom"));
+        markSlowUnloadEntered();
+      });
+    const slowUnloadP = slowUnloadClient.unload();
+    await slowUnloadEntered;
+    const closeDuringUnloadP = slowUnloadClient.close();
+    releaseSlowUnload();
+    await assert.rejects(() => slowUnloadP, /unload-boom/);
+    await assert.rejects(() => closeDuringUnloadP, /unload-boom/);
+    assert.equal(slowUnloadClient._mgr._models.size, 0);
 
     // unload() frees models while leaving the client reusable for subsequent requests
     const reusableClient = new OpenAI({ model: "reusable-spec" });

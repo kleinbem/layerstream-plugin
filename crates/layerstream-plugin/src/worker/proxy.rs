@@ -63,7 +63,8 @@ pub async fn serve_with_coordinator_and_api_key(
 }
 
 async fn coord_health(State(state): State<WorkerCoordinator>) -> impl IntoResponse {
-    if let Some(err) = state.loading_error() {
+    let (loading_status, loading_error) = state.loading_snapshot();
+    if let Some(err) = loading_error {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -76,7 +77,7 @@ async fn coord_health(State(state): State<WorkerCoordinator>) -> impl IntoRespon
         )
             .into_response();
     }
-    if let Some(status) = state.loading_status() {
+    if let Some(status) = loading_status {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -152,13 +153,14 @@ async fn coord_proxy_inference(
     State(state): State<WorkerCoordinator>,
     req: Request<Body>,
 ) -> Response {
-    if let Some(err) = state.loading_error() {
+    let (loading_status, loading_error) = state.loading_snapshot();
+    if let Some(err) = loading_error {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("background model download failed: {err}"),
         );
     }
-    if let Some(status) = state.loading_status() {
+    if let Some(status) = loading_status {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("model is still downloading: {status}"),

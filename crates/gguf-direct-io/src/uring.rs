@@ -174,7 +174,7 @@ impl UringReader {
             }
 
             if submitted == 0 {
-                break;
+                continue;
             }
 
             loop {
@@ -354,11 +354,7 @@ mod tests {
         }];
         assert!(reader.read_batch(&eof_op).is_err());
 
-        // 5. Poisoned ring (ring == None) fails closed immediately.
-        reader.ring = None;
-        assert!(reader.read_batch(&eof_op).is_err());
-
-        // 4. Invalid fd returns EBADF error.
+        // 4. Invalid fd returns EBADF error (must run while ring is still healthy).
         let bad_op = [UringReadOp {
             fd: -1,
             ptr: eof_buf.as_mut_ptr(),
@@ -366,6 +362,37 @@ mod tests {
             offset: 0,
             min_valid: 64,
         }];
-        assert!(reader.read_batch(&bad_op).is_err());
+        let bad_err = reader.read_batch(&bad_op).unwrap_err();
+        match bad_err {
+            GgufIoError::Io { source, .. } => {
+                assert_eq!(source.raw_os_error(), Some(libc::EBADF));
+            }
+            other => panic!("expected EBADF Io error, got {other:?}"),
+        }
+
+        // 5. Batch of 128 zero-length ops followed by a non-empty op must not stop early.
+        let mut after_zeros = vec![0u8; 4096];
+        let mut many_zeros: Vec<UringReadOp> = (0..URING_ENTRIES)
+            .map(|_| UringReadOp {
+                fd,
+                ptr: after_zeros.as_mut_ptr(),
+                len: 0,
+                offset: 0,
+                min_valid: 0,
+            })
+            .collect();
+        many_zeros.push(UringReadOp {
+            fd,
+            ptr: after_zeros.as_mut_ptr(),
+            len: after_zeros.len(),
+            offset: 4096,
+            min_valid: after_zeros.len(),
+        });
+        assert_eq!(reader.read_batch(&many_zeros).unwrap(), 4096);
+        assert_eq!(&after_zeros[..], &data[4096..8192]);
+
+        // 6. Poisoned ring (ring == None) fails closed immediately.
+        reader.ring = None;
+        assert!(reader.read_batch(&eof_op).is_err());
     }
 }

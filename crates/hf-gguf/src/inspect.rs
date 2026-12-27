@@ -160,19 +160,22 @@ impl<'a> Cursor<'a> {
         Some(())
     }
 
-    fn read_u32_like(&mut self, vtype: u32) -> Option<u32> {
+    /// Reads a scalar integer value as `u32`.
+    /// Returns `None` if the buffer ended early (truncated), `Some(None)` if the value
+    /// was skipped or out of `u32` range, and `Some(Some(v))` on success.
+    fn read_u32_like(&mut self, vtype: u32) -> Option<Option<u32>> {
         match vtype {
-            0 => Some(u32::from(self.read_u8()?)),
-            1 => u32::try_from(self.read_u8()? as i8).ok(),
-            2 => Some(u32::from(self.read_u16()?)),
-            3 => u32::try_from(self.read_u16()? as i16).ok(),
-            4 => self.read_u32(),
-            5 => u32::try_from(self.read_u32()? as i32).ok(),
-            10 => u32::try_from(self.read_u64()?).ok(),
-            11 => u32::try_from(self.read_u64()? as i64).ok(),
+            0 => Some(Some(u32::from(self.read_u8()?))),
+            1 => Some(u32::try_from(self.read_u8()? as i8).ok()),
+            2 => Some(Some(u32::from(self.read_u16()?))),
+            3 => Some(u32::try_from(self.read_u16()? as i16).ok()),
+            4 => Some(Some(self.read_u32()?)),
+            5 => Some(u32::try_from(self.read_u32()? as i32).ok()),
+            10 => Some(u32::try_from(self.read_u64()?).ok()),
+            11 => Some(u32::try_from(self.read_u64()? as i64).ok()),
             _ => {
                 self.skip_scalar(vtype)?;
-                None
+                Some(None)
             }
         }
     }
@@ -184,6 +187,12 @@ impl<'a> Cursor<'a> {
 /// array extends beyond a 256 KiB HTTP `Range` slice) because `general.*` and
 /// `<arch>.*` keys precede tokenizer arrays in GGUF files.
 pub fn parse_gguf_header_metadata(bytes: &[u8]) -> Result<RemoteGgufMetadata> {
+    parse_gguf_header_metadata_with_completeness(bytes).map(|(meta, _)| meta)
+}
+
+fn parse_gguf_header_metadata_with_completeness(
+    bytes: &[u8],
+) -> Result<(RemoteGgufMetadata, bool)> {
     let mut cur = Cursor::new(bytes);
     let magic = cur
         .take(4)
@@ -219,12 +228,15 @@ pub fn parse_gguf_header_metadata(bytes: &[u8]) -> Result<RemoteGgufMetadata> {
     let mut is_hybrid_ssm = false;
     let mut file_type = None;
     let mut quantization_version = None;
+    let mut complete = true;
 
     for _ in 0..kv_count {
         let Some(key) = cur.read_str() else {
+            complete = false;
             break;
         };
         let Some(vtype) = cur.read_u32() else {
+            complete = false;
             break;
         };
         if key.contains(".ssm.") || key.contains(".time_mix") {
@@ -233,44 +245,79 @@ pub fn parse_gguf_header_metadata(bytes: &[u8]) -> Result<RemoteGgufMetadata> {
         match key.as_str() {
             "general.architecture" if vtype == 8 => {
                 let Some(v) = cur.read_str() else {
+                    complete = false;
                     break;
                 };
                 architecture = v;
             }
             "general.name" if vtype == 8 => {
                 let Some(v) = cur.read_str() else {
+                    complete = false;
                     break;
                 };
                 name = Some(v);
             }
             "general.file_type" => {
-                file_type = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                file_type = v;
             }
             "general.quantization_version" => {
-                quantization_version = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                quantization_version = v;
             }
             other if other.ends_with(".block_count") => {
-                block_count = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                block_count = v;
             }
             other if other.ends_with(".context_length") => {
-                context_length = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                context_length = v;
             }
             other if other.ends_with(".embedding_length") => {
-                embedding_length = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                embedding_length = v;
             }
             other if other.ends_with(".expert_count") => {
-                expert_count = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                expert_count = v;
             }
             other if other.ends_with(".expert_used_count") => {
-                expert_used_count = cur.read_u32_like(vtype);
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                expert_used_count = v;
             }
             other if other.ends_with(".nextn_predict_layers") => {
-                if let Some(n) = cur.read_u32_like(vtype) {
+                let Some(v) = cur.read_u32_like(vtype) else {
+                    complete = false;
+                    break;
+                };
+                if let Some(n) = v {
                     mtp_layers = n;
                 }
             }
             _ => {
                 if cur.skip_scalar(vtype).is_none() {
+                    complete = false;
                     break;
                 }
             }
@@ -283,24 +330,27 @@ pub fn parse_gguf_header_metadata(bytes: &[u8]) -> Result<RemoteGgufMetadata> {
         ));
     }
 
-    Ok(RemoteGgufMetadata {
-        gguf_version,
-        tensor_count,
-        kv_count,
-        architecture,
-        name,
-        block_count,
-        context_length,
-        embedding_length,
-        expert_count,
-        expert_used_count,
-        mtp_layers,
-        has_mtp: mtp_layers > 0,
-        is_moe: expert_count.unwrap_or(0) > 0,
-        is_hybrid_ssm,
-        file_type,
-        quantization_version,
-    })
+    Ok((
+        RemoteGgufMetadata {
+            gguf_version,
+            tensor_count,
+            kv_count,
+            architecture,
+            name,
+            block_count,
+            context_length,
+            embedding_length,
+            expert_count,
+            expert_used_count,
+            mtp_layers,
+            has_mtp: mtp_layers > 0,
+            is_moe: expert_count.unwrap_or(0) > 0,
+            is_hybrid_ssm,
+            file_type,
+            quantization_version,
+        },
+        complete,
+    ))
 }
 
 /// Inspects a local GGUF file's header (reading at most 1 MiB) without loading tensor weights.
@@ -312,8 +362,9 @@ pub fn inspect_local_gguf(path: &Path) -> Result<RemoteGgufMetadata> {
         .take(REMOTE_HEADER_PROBE_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|e| HfError::io(format!("read local GGUF header {}", path.display()), e))?;
-    match parse_gguf_header_metadata(&buf) {
-        Ok(meta) if meta.block_count.is_some() => Ok(meta),
+    match parse_gguf_header_metadata_with_completeness(&buf) {
+        Ok((meta, true)) => Ok(meta),
+        first_res if buf.len() < REMOTE_HEADER_PROBE_BYTES => first_res.map(|(meta, _)| meta),
         _ => {
             file.take((REMOTE_HEADER_RETRY_BYTES - REMOTE_HEADER_PROBE_BYTES) as u64)
                 .read_to_end(&mut buf)
@@ -393,9 +444,9 @@ fn fetch_remote_header_bytes(spec: &HfSpec, max_bytes: usize) -> Result<Vec<u8>>
 /// MoE, hybrid-SSM, and MTP metadata without downloading model weights.
 pub fn inspect_remote_gguf(spec: &HfSpec) -> Result<RemoteGgufMetadata> {
     let buf = fetch_remote_header_bytes(spec, REMOTE_HEADER_PROBE_BYTES)?;
-    match parse_gguf_header_metadata(&buf) {
-        Ok(meta) if meta.block_count.is_some() => Ok(meta),
-        first_res if buf.len() < REMOTE_HEADER_PROBE_BYTES => first_res,
+    match parse_gguf_header_metadata_with_completeness(&buf) {
+        Ok((meta, true)) => Ok(meta),
+        first_res if buf.len() < REMOTE_HEADER_PROBE_BYTES => first_res.map(|(meta, _)| meta),
         _ => {
             let larger = fetch_remote_header_bytes(spec, REMOTE_HEADER_RETRY_BYTES)?;
             parse_gguf_header_metadata(&larger)
@@ -756,5 +807,31 @@ mod tests {
         assert!(!hub_server.join().expect("hub join"));
         assert!(!cdn_server.join().expect("cdn join"));
         assert_eq!(meta.architecture, "glm4moe");
+    }
+
+    #[test]
+    fn inspect_local_retries_past_large_value_even_when_block_count_parsed_early() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&5u64.to_le_bytes());
+        push_kv_str(&mut raw, "general.architecture", "glm4moe");
+        push_kv_u32(&mut raw, "glm4moe.block_count", 64);
+        // 300 KiB string pushes expert_count + nextn_predict_layers beyond the 256 KiB first probe.
+        push_kv_str(&mut raw, "general.description", &"x".repeat(300 * 1024));
+        push_kv_u32(&mut raw, "glm4moe.expert_count", 128);
+        push_kv_u32(&mut raw, "glm4moe.nextn_predict_layers", 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big_header.gguf");
+        std::fs::write(&path, &raw).unwrap();
+
+        let meta = inspect_local_gguf(&path).unwrap();
+        assert_eq!(meta.block_count, Some(64));
+        assert!(meta.is_moe);
+        assert_eq!(meta.expert_count, Some(128));
+        assert!(meta.has_mtp);
+        assert_eq!(meta.mtp_layers, 1);
     }
 }

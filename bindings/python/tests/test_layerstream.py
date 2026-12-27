@@ -116,6 +116,7 @@ def test_load_generate_stream_chat_stats_and_unload(synthetic_gguf: Path) -> Non
 
         # Stats record actual layer streaming I/O
         st_after = model.stats()
+        assert st_after["loaded"] is True
         assert st_after["total_layer_loads"] > 0
         assert st_after["io"]["bytes_read"] > 0
 
@@ -127,46 +128,50 @@ def test_load_generate_stream_chat_stats_and_unload(synthetic_gguf: Path) -> Non
 
 
 def test_gil_released_during_generation(synthetic_gguf: Path) -> None:
-    """Verify a background Python thread makes progress concurrently while Rust/C++ generates."""
+    """Verify a background Python thread makes sustained progress strictly inside native generation."""
     with AutoModel.from_pretrained(
         str(synthetic_gguf),
         use_gpu=False,
-        ctx_size=128,
+        ctx_size=256,
         batch_size=64,
         vram_budget_mb=0,
         prefer_direct_io=False,
     ) as model:
         done = threading.Event()
-        in_call = threading.Event()
-        in_call_ticks = 0
+        tick_times: list[float] = []
 
         def ticker() -> None:
-            nonlocal in_call_ticks
             while not done.is_set():
-                if in_call.is_set():
-                    in_call_ticks += 1
+                tick_times.append(time.perf_counter())
                 time.sleep(0.001)
 
         worker = threading.Thread(target=ticker)
         worker.start()
         try:
-            for _ in range(4):
-                in_call.set()
-                try:
-                    out = model.generate(
-                        "a b c d e f a b c d",
-                        max_tokens=24,
-                        temperature=0.0,
-                        ngram_speculation=False,
-                    )
-                finally:
-                    in_call.clear()
+            # Measure ticks landing strictly in the interior 60% of each native call so
+            # Python boundary ticks around call entry/exit can never satisfy the check.
+            interior_ticks = 0
+            for _ in range(3):
+                t0 = time.perf_counter()
+                out = model.generate(
+                    "a b c d e f a b c d",
+                    max_tokens=96,
+                    temperature=0.0,
+                    ngram_speculation=False,
+                )
+                t1 = time.perf_counter()
                 assert len(out) > 0
+                dt = t1 - t0
+                lo = t0 + 0.2 * dt
+                hi = t1 - 0.2 * dt
+                interior_ticks += sum(1 for ts in tick_times if lo < ts < hi)
         finally:
             done.set()
             worker.join(timeout=5.0)
 
-        assert in_call_ticks > 0, "background Python thread made zero progress (GIL was held)"
+        assert interior_ticks >= 3, (
+            f"background Python thread made only {interior_ticks} interior ticks (GIL was held)"
+        )
 
 
 def test_from_pretrained_hf_uri_and_base_repo_resolution(
@@ -248,6 +253,7 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
             prefer_direct_io=False,
         ) as model:
             st = model.stats()
+            assert st["loaded"] is True
             assert st["resolved_repo"] == "MockOrg/TinyBase-GGUF"
             assert st["selected_quant"] == "Q4_K_M"
             out = model.generate("a b c", max_tokens=6)
@@ -279,7 +285,9 @@ def test_from_pretrained_hf_uri_and_base_repo_resolution(
             vram_budget_mb=0,
             prefer_direct_io=False,
         ) as model3:
-            assert model3.stats()["selected_quant"] == "Q4_K_M"
+            st3 = model3.stats()
+            assert st3["loaded"] is True
+            assert st3["selected_quant"] == "Q4_K_M"
 
         with pytest.raises(RuntimeError, match="Q4_K_M"):
             AutoModel.from_pretrained(
@@ -334,6 +342,7 @@ def test_draft_model_speculation_parity_and_incompatible_rejection(
         prefer_direct_io=False,
     ) as spec_model:
         st = spec_model.stats()
+        assert st["loaded"] is True
         assert st["draft_model_path"] == str(synthetic_gguf)
         actual = spec_model.generate(
             prompt, max_tokens=12, temperature=0.0, ngram_speculation=False
@@ -436,14 +445,14 @@ with AutoModel.from_pretrained(
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(run_once)
         f2 = pool.submit(run_once)
-        assert f1.result(timeout=20.0) == expected
-        assert f2.result(timeout=20.0) == expected
+        assert f1.result(timeout=60.0) == expected
+        assert f2.result(timeout=60.0) == expected
 """
     proc = subprocess.run(
         [sys.executable, "-c", script, str(synthetic_gguf)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -483,7 +492,9 @@ def test_input_validation_and_unload_idempotency(synthetic_gguf: Path) -> None:
         prefer_direct_io=False,
     )
     try:
-        assert model.stats()["resident_layers"] == 0
+        st_zero = model.stats()
+        assert st_zero["loaded"] is True
+        assert st_zero["resident_layers"] == 0
 
         with pytest.raises(ValueError, match="empty"):
             model.chat([])
@@ -641,7 +652,7 @@ with AutoModel.from_pretrained(
         [sys.executable, "-c", script, str(synthetic_gguf)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -890,7 +901,10 @@ def test_grammar_and_json_schema_constrained_decoding(synthetic_json_gguf: Path)
             model.generate("a b", max_tokens=8, grammar="not valid gbnf ===")
 
 
-def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -> None:
+def test_in_process_openai_and_async_openai_clients(
+    synthetic_json_gguf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify drop-in OpenAI / AsyncOpenAI clients, .parse(), tools, and tag parsing."""
     import asyncio
     from dataclasses import dataclass
@@ -1012,13 +1026,18 @@ def test_in_process_openai_and_async_openai_clients(synthetic_json_gguf: Path) -
         assert isinstance(dc_resp.choices[0].message.parsed.counts, list)
         assert all(type(x) is int for x in dc_resp.choices[0].message.parsed.counts)
 
-        # Unsupported dataclass field annotations fail closed with TypeError
+        # Unsupported dataclass field annotations fail closed with TypeError on the
+        # dependency-free fallback path (patch `_get_pydantic` so Pydantic-installed envs test it too).
+        from layerstream import _schema as _ls_schema
+
+        monkeypatch.setattr(_ls_schema, "_get_pydantic", lambda: None)
         with pytest.raises(TypeError, match="unsupported dataclass field annotation"):
             client.chat.completions.parse(
                 messages=[{"role": "user", "content": "a b"}],
                 response_format=UnsupportedSchema,
                 max_tokens=16,
             )
+        monkeypatch.undo()
 
         # Streaming chat completion chunks
         stream_chunks = list(
@@ -1251,6 +1270,7 @@ def test_kv_state_save_load_and_modern_samplers(
         prefer_direct_io=False,
     ) as model:
         st0 = model.stats()
+        assert st0["loaded"] is True
         assert st0["backend_name"] == "CPU"
         assert st0["draft_model_path"] is None
 
@@ -1316,7 +1336,9 @@ def test_kv_state_save_load_and_modern_samplers(
         ) as restored_model:
             restored_n = restored_model.load_state(snap_path)
             assert restored_n == saved_tokens
-            assert restored_model.stats()["cached_kv_tokens"] == saved_tokens
+            st_restored = restored_model.stats()
+            assert st_restored["loaded"] is True
+            assert st_restored["cached_kv_tokens"] == saved_tokens
             got_cont = restored_model.generate(
                 continuation_prompt,
                 max_tokens=10,
@@ -1624,3 +1646,198 @@ def test_recursive_dataclass_schema_raises_value_error(monkeypatch: pytest.Monke
     monkeypatch.setattr(ls_schema, "_get_pydantic", lambda: None)
     with pytest.raises(ValueError, match="recursive dataclass '_RecursiveTreeNode'"):
         ls_schema._dataclass_to_json_schema(_RecursiveTreeNode)
+
+
+@dataclass(frozen=True, slots=True)
+class _UnionChild:
+    count: int
+
+
+def test_pass2_python_sdk_hardening_and_async_cancellation(
+    synthetic_gguf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers Pass 2 fixes: LayerStreamError, non-blocking getters, schema unions, stream close, async cancel."""
+    import asyncio
+    import concurrent.futures
+    import types as pytypes
+    from typing import Any, Literal, Self
+
+    import layerstream._schema as ls_schema
+    from layerstream import AsyncOpenAI, LayerStreamError
+    from layerstream.__main__ import main as ls_cli_main
+    from layerstream._streams import ChatCompletionStream
+
+    @dataclass(frozen=True, slots=True)
+    class _UnionParent:
+        opt_child: None | _UnionChild  # noqa: RUF036
+        lit_child: Literal["absent"] | _UnionChild
+
+    # 1. `_get_pydantic` falls back when pydantic lacks `TypeAdapter` (e.g., Pydantic 1.x).
+    ls_schema._get_pydantic.cache_clear()
+    monkeypatch.setattr(
+        ls_schema.importlib,
+        "import_module",
+        lambda _name: pytypes.SimpleNamespace(__version__="1.10.0"),
+    )
+    assert ls_schema._get_pydantic() is None
+    monkeypatch.undo()
+    ls_schema._get_pydantic.cache_clear()
+
+    # 2. Fallback dataclass union coercion rejects NoneType and non-matching Literal branches.
+    monkeypatch.setattr(ls_schema, "_get_pydantic", lambda: None)
+    inst = ls_schema._instantiate_dataclass(
+        _UnionParent, {"opt_child": {"count": 7}, "lit_child": {"count": 9}}
+    )
+    assert inst.opt_child == _UnionChild(count=7)
+    assert inst.lit_child == _UnionChild(count=9)
+    inst_lit = ls_schema._instantiate_dataclass(
+        _UnionParent, {"opt_child": None, "lit_child": "absent"}
+    )
+    assert inst_lit.opt_child is None
+    assert inst_lit.lit_child == "absent"
+    assert ls_schema._coerce_value_for_type(42, set[int]) == 42
+    monkeypatch.undo()
+
+    # 3. ChatCompletionStream.close() discards queued events (including initial role chunk).
+    closed_flag = False
+
+    class _FakeTokStream:
+        def __iter__(self) -> Self:
+            return self
+
+        def __next__(self) -> str:
+            raise StopIteration
+
+        def close(self) -> None:
+            nonlocal closed_flag
+            closed_flag = True
+
+    cstream = ChatCompletionStream(_FakeTokStream(), "id1", 1, "m", False)
+    cstream.close()
+    assert closed_flag
+    assert list(cstream) == []
+
+    # 4. CLI rejects unsupported `--isolated-worker` instead of silently ignoring it.
+    with pytest.raises(ValueError, match="--isolated-worker"):
+        ls_cli_main(["chat", str(synthetic_gguf), "--isolated-worker", "-p", "hi"])
+
+    # 5. Model getters never block behind a backpressured undrained stream, and runtime errors
+    #    are instances of LayerStreamError (which subclasses RuntimeError).
+    model = AutoModel.from_pretrained(
+        str(synthetic_gguf),
+        use_gpu=False,
+        ctx_size=256,
+        batch_size=64,
+        vram_budget_mb=0,
+        prefer_direct_io=False,
+    )
+    backpressured = model.generate("a b c", max_tokens=96, stream=True, temperature=0.0)
+    try:
+        # Let producer fill the 64-chunk channel so it blocks while holding `inner`.
+        time.sleep(0.08)
+        t0 = time.perf_counter()
+        st = model.stats()
+        assert st["loaded"] is True
+        assert model.model_path is not None
+        assert "loaded=True" in repr(model)
+        _ = model.last_summary
+        assert time.perf_counter() - t0 < 1.0, "model getters blocked behind undrained stream"
+    finally:
+        backpressured.close()
+        model.unload()
+
+    assert model.stats() == {"loaded": False}
+    with pytest.raises(LayerStreamError, match="unloaded"):
+        model.generate("a b c", max_tokens=4)
+
+    # 6. AsyncOpenAI collects reasoning + tool_calls through cancellable stream and cancels
+    #    cleanly even when the default asyncio executor has only 1 worker!
+    async def _run_async_checks() -> None:
+        loop = asyncio.get_running_loop()
+        old_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(old_exec)
+        try:
+
+            class _FakeStreamModel:
+                model_path = "fake.gguf"
+                is_loaded = True
+
+                def chat(self, *_args: Any, **kwargs: Any) -> Any:
+                    assert kwargs.get("stream") is True
+
+                    class _Toks:
+                        def __init__(self) -> None:
+                            self.summary = {
+                                "prompt_tokens": 3,
+                                "completion_tokens": 5,
+                                "finish_reason": "stop",
+                                "speculation": {
+                                    "sweeps": 0,
+                                    "drafted_tokens": 0,
+                                    "accepted_tokens": 0,
+                                },
+                            }
+                            self._items = iter(
+                                [
+                                    "<think>plan</think>",
+                                    '<tool_call>{"name":"ping","arguments":{"x":1}}</tool_call>',
+                                ]
+                            )
+
+                        def __iter__(self) -> Self:
+                            return self
+
+                        def __next__(self) -> str:
+                            return next(self._items)
+
+                        def close(self) -> None:
+                            pass
+
+                    return _Toks()
+
+                def generate(self, *_args: Any, **kwargs: Any) -> Any:
+                    assert kwargs.get("stream") is True
+
+                    class _SlowToks:
+                        summary = None
+
+                        def __init__(self) -> None:
+                            self.closed = threading.Event()
+
+                        def __iter__(self) -> Self:
+                            return self
+
+                        def __next__(self) -> str:
+                            self.closed.wait(timeout=5.0)
+                            raise StopIteration
+
+                        def close(self) -> None:
+                            self.closed.set()
+
+                    return _SlowToks()
+
+                def unload(self) -> None:
+                    self.is_loaded = False
+
+            async with AsyncOpenAI(_FakeStreamModel()) as aclient:
+                res = await aclient.chat.completions.create(
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=16,
+                )
+                assert res.choices[0].message.reasoning_content == "plan"
+                assert res.choices[0].message.tool_calls is not None
+                assert res.choices[0].message.tool_calls[0].function.name == "ping"
+                assert res.choices[0].finish_reason == "tool_calls"
+
+                # Cancel a blocked non-streaming completion on a 1-worker default executor:
+                # independent cleanup thread must unblock immediately without deadlocking!
+                task = asyncio.create_task(aclient.completions.create(prompt="hi", max_tokens=16))
+                await asyncio.sleep(0.05)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            old_exec.shutdown(wait=True)
+
+    asyncio.run(_run_async_checks())

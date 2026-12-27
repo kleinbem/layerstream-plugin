@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import typing
 from collections import deque
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, override
 
@@ -28,6 +29,43 @@ def usage_from_summary(summary: Mapping[str, Any] | None) -> CompletionUsage | N
     p = int(summary.get("prompt_tokens", 0))
     c = int(summary.get("completion_tokens", 0))
     return CompletionUsage(prompt_tokens=p, completion_tokens=c, total_tokens=p + c)
+
+
+async def run_detached[T](
+    fn: Callable[[], T],
+    *,
+    on_cancel: Callable[[T], None] | None = None,
+) -> T:
+    """Run blocking work on an independent daemon thread so a saturated or
+    single-worker default asyncio executor cannot deadlock opens or cleanup."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[T] = loop.create_future()
+
+    def _finish(result: T | None, exc: BaseException | None) -> None:
+        if done.done():
+            if exc is None and on_cancel is not None and result is not None:
+                threading.Thread(target=on_cancel, args=(result,), daemon=True).start()
+            return
+        if exc is not None:
+            done.set_exception(exc)
+        else:
+            done.set_result(typing.cast(T, result))
+
+    def _runner() -> None:
+        result: T | None = None
+        exc: BaseException | None = None
+        try:
+            result = fn()
+        except BaseException as err:  # noqa: BLE001
+            exc = err
+        try:
+            loop.call_soon_threadsafe(_finish, result, exc)
+        except RuntimeError:  # pragma: no cover
+            if exc is None and on_cancel is not None and result is not None:
+                on_cancel(result)
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return await done
 
 
 class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
@@ -66,10 +104,7 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
         try:
             has_item, chunk = await asyncio.to_thread(_step)
         except asyncio.CancelledError:
-            try:
-                await asyncio.to_thread(self.close)
-            except asyncio.CancelledError:
-                self.close()
+            await run_detached(self.close)
             raise
         if not has_item or chunk is None:
             raise StopAsyncIteration
@@ -87,7 +122,7 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        await asyncio.to_thread(self.close)
+        await run_detached(self.close)
 
 
 class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
@@ -121,6 +156,7 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
     @override
     def close(self) -> None:
         self._finished = True
+        self._pending.clear()
         self._stream.close()
 
     def _enqueue_deltas(self, deltas: Sequence[Mapping[str, Any]]) -> None:
@@ -212,10 +248,11 @@ class CompletionStream(AsyncStreamMixin[Completion]):
         model_id: str,
     ) -> None:
         self._stream = token_stream
-        self._id = req_id
-        self._created = created
-        self._model_id = model_id
+        self.req_id = req_id
+        self.created = created
+        self.model_id = model_id
         self._finished = False
+        self.raw_summary: Mapping[str, Any] | None = None
 
     @override
     def close(self) -> None:
@@ -229,19 +266,20 @@ class CompletionStream(AsyncStreamMixin[Completion]):
         try:
             piece = next(self._stream)
             return Completion(
-                id=self._id,
-                created=self._created,
-                model=self._model_id,
+                id=self.req_id,
+                created=self.created,
+                model=self.model_id,
                 choices=[CompletionChoice(text=piece, index=0, finish_reason=None)],
             )
         except StopIteration:
             self._finished = True
             summary = getattr(self._stream, "summary", None)
+            self.raw_summary = summary
             reason = summary["finish_reason"] if summary else "stop"
             return Completion(
-                id=self._id,
-                created=self._created,
-                model=self._model_id,
+                id=self.req_id,
+                created=self.created,
+                model=self.model_id,
                 choices=[CompletionChoice(text="", index=0, finish_reason=reason)],
                 usage=usage_from_summary(summary),
             )

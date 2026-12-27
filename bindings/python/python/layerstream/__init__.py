@@ -137,6 +137,7 @@ from ._types import (  # noqa: E402
     SpeculationStatsDict,
     ToolCallDict,
     ToolCallFunctionDict,
+    UnloadedEngineStatsDict,
 )
 from .openai import AsyncOpenAI, OpenAI  # noqa: E402
 
@@ -387,7 +388,7 @@ class AutoModel:
         )
         if isinstance(res, (_NativeTokenStream, _WorkerTokenStream)):
             return TokenStream(res)
-        return str(res)
+        return cast(str | TokenStream, res)
 
     def _generate_with_summary(
         self,
@@ -530,12 +531,13 @@ class AutoModel:
             raise FileNotFoundError(f"KV state file not found: '{raw_path}'")
         return int(self._backend.load_state(raw_path))
 
-    def stats(self) -> EngineStatsDict:
+    def stats(self) -> EngineStatsDict | UnloadedEngineStatsDict:
         st = self._backend.stats()
         if st.get("loaded"):
             st.setdefault("isolated_worker", False)
             st.setdefault("worker_pid", None)
-        return cast(EngineStatsDict, st)
+            return cast(EngineStatsDict, st)
+        return cast(UnloadedEngineStatsDict, st)
 
     @property
     def last_summary(self) -> GenerateSummaryDict | None:
@@ -613,6 +615,7 @@ __all__ = [
     "TokenStream",
     "ToolCallDict",
     "ToolCallFunctionDict",
+    "UnloadedEngineStatsDict",
     "__version__",
     "check",
     "configured_backend_dirs",

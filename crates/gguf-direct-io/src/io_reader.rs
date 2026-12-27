@@ -335,12 +335,12 @@ impl LayerIoPool {
         let entries = crate::expert_profile::read_expert_profile(path)?;
         let mut loaded = 0usize;
         let mut scratch = Vec::new();
-        let budget_bytes = self.expert_cache.lock().ensure_budget();
-        if budget_bytes == 0 {
-            return Ok(0);
-        }
-        let max_entry_bytes = budget_bytes / 2;
         for entry in entries {
+            let budget_bytes = self.expert_cache.lock().ensure_budget();
+            if budget_bytes == 0 {
+                break;
+            }
+            let max_entry_bytes = budget_bytes / 2;
             let shard_idx = entry.shard_idx as usize;
             let Ok(len) = usize::try_from(entry.len) else {
                 continue;
@@ -362,15 +362,16 @@ impl LayerIoPool {
                 scratch.resize(len, 0);
             }
             let file = &self.shards[shard_idx].buffered;
-            if pread_all(file, &mut scratch[..len], entry.file_offset).is_ok() {
-                self.expert_cache.lock().insert(
+            if pread_all(file, &mut scratch[..len], entry.file_offset).is_ok()
+                && self.expert_cache.lock().insert(
                     SliceKey {
                         shard_idx,
                         file_offset: entry.file_offset,
                         len,
                     },
                     &scratch[..len],
-                );
+                )
+            {
                 loaded += 1;
             }
         }

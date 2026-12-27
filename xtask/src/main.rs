@@ -199,8 +199,11 @@ fn extract_workflow_llama_refs(workflow_yaml: &str) -> Vec<(usize, String)> {
                 }
                 j += 1;
             }
-            if is_llama_repo && let Some(entry) = found_ref {
-                out.push(entry);
+            if is_llama_repo {
+                match found_ref {
+                    Some((line_no, val)) if !val.is_empty() => out.push((line_no, val)),
+                    _ => out.push((i + 1, "<missing ref>".to_string())),
+                }
             }
             i = j;
             continue;
@@ -714,7 +717,7 @@ fn main() -> ExitCode {
         Some("coverage-python") => nix_develop(
             &root,
             Some(".#python"),
-            "cd bindings/python && PYTHONPATH=python pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100",
+            "cd bindings/python && if [ -d .wheel-local/layerstream ]; then python3 -c 'import pathlib, sys; s, w = pathlib.Path(\"python/layerstream\"), pathlib.Path(\".wheel-local/layerstream\"); ex = {\".py\", \".pyi\"}; sf = {p.relative_to(s) for p in s.rglob(\"*\") if p.is_file() and (p.suffix in ex or p.name == \"py.typed\")}; wf = {p.relative_to(w) for p in w.rglob(\"*\") if p.is_file() and (p.suffix in ex or p.name == \"py.typed\")}; (sf != wf or any((s / r).read_bytes() != (w / r).read_bytes() for r in sf)) and sys.exit(\"error: bindings/python/.wheel-local/layerstream is stale vs python/layerstream; rebuild/re-extract the wheel or remove .wheel-local\")' && PYTHONPATH=.wheel-local pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100; else pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100; fi",
         ),
         Some("coverage-node") => nix_develop(
             &root,

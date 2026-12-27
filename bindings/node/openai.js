@@ -270,6 +270,7 @@ class ModelManager {
     this._pendingResolves = new Set();
     this._defaultId = null;
     this._initPromise = null;
+    this._cleanupPromise = null;
     this._closed = false;
 
     if (
@@ -357,6 +358,9 @@ class ModelManager {
       }
 
       const loaded = await inFlight;
+      if (this._closed) {
+        throw new Error("OpenAI client is closed");
+      }
       return { modelId: key, engine: loaded };
     })();
     this._pendingResolves.add(rp);
@@ -398,7 +402,33 @@ class ModelManager {
   async unloadAll({ close = false } = {}) {
     if (close) {
       this._closed = true;
+      this._initialModel = null;
     }
+    let priorError = null;
+    while (this._cleanupPromise) {
+      const active = this._cleanupPromise;
+      if (!close) {
+        return active;
+      }
+      try {
+        await active;
+      } catch (err) {
+        priorError ??= err;
+      }
+    }
+    const run = this._runUnloadAll();
+    this._cleanupPromise = run;
+    try {
+      await run;
+    } finally {
+      this._cleanupPromise = null;
+    }
+    if (priorError) {
+      throw priorError;
+    }
+  }
+
+  async _runUnloadAll() {
     await this._drainInFlight();
 
     let firstError = null;
@@ -423,9 +453,7 @@ class ModelManager {
       }
       await this._drainInFlight();
     }
-    if (close) {
-      this._initialModel = null;
-    } else if (this._initialSpec && !this._models.has(this._initialSpec)) {
+    if (!this._closed && this._initialSpec && !this._models.has(this._initialSpec)) {
       this._initialModel = this._initialSpec;
     }
     if (firstError) {

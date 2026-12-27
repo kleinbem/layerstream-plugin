@@ -119,11 +119,15 @@ class _FakeBackend:
         self.unloaded = True
 
     def generate(self, prompt: str, **kwargs: Any) -> Any:
+        if kwargs.get("stream") and isinstance(self._gen_reply, str):
+            return _FakeTokenStream([self._gen_reply], summary=self._summary)
         if kwargs.get("return_summary"):
             return self._gen_reply, self._summary
         return self._gen_reply
 
     def chat(self, messages: Sequence[Mapping[str, Any]], **kwargs: Any) -> Any:
+        if kwargs.get("stream") and isinstance(self._chat_reply, str):
+            return _FakeTokenStream([self._chat_reply], summary=self._summary)
         if kwargs.get("return_summary"):
             return self._chat_reply, self._summary
         return self._chat_reply
@@ -553,6 +557,10 @@ async def test_openai_streams_model_manager_and_fallback_engines(
         "from_pretrained",
         classmethod(lambda cls, *a, **kw: _LS.AutoModel(lazy_backend, isolated_worker=False)),
     )
+    # Sync OpenAI.completions.create exercises AutoModel._generate_with_summary
+    sync_comp = ls_openai.OpenAI(model=_LS.AutoModel(lazy_backend, isolated_worker=False))
+    assert sync_comp.completions.create(prompt="hi").choices[0].text == "world"
+
     async with ls_openai.AsyncOpenAI() as aclient:
         c_out = await aclient.chat.completions.create(
             model="lazy-spec",
@@ -716,3 +724,125 @@ async def test_openai_model_manager_concurrency_and_schema_coercion(
         await t_waiter
     assert len(late_backends) == before_count + 1
     assert late_backends[-1].unloaded is True
+
+
+class _TestColour(enum.StrEnum):
+    RED = "red"
+
+
+class _TestCode(enum.IntEnum):
+    ONE = 1
+
+
+@dataclasses.dataclass
+class _TestEnumLitDC:
+    colour: Literal[_TestColour.RED]
+    code: Literal[_TestCode.ONE]
+
+
+@pytest.mark.asyncio
+async def test_pass2_pr205_enum_literal_detached_cancel_and_async_chat_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+    import threading
+
+    # 1. Fallback Literal coercion accepts StrEnum / IntEnum JSON values while rejecting bool==int.
+    monkeypatch.setattr(_schema, "_get_pydantic", lambda: None)
+    parsed = _schema.parse_structured_text('{"colour":"red","code":1}', _TestEnumLitDC)
+    assert parsed == _TestEnumLitDC(colour=_TestColour.RED, code=_TestCode.ONE)
+    with pytest.raises(TypeError):
+        _schema.parse_structured_text('{"colour":"red","code":true}', _TestEnumLitDC)
+
+    # 2. Cancelling run_detached while blocked triggers on_cancel and never raises InvalidStateError.
+    started = threading.Event()
+    release = threading.Event()
+    cancelled_item = threading.Event()
+
+    def _slow_open() -> str:
+        started.set()
+        release.wait(5.0)
+        return "orphan-stream"
+
+    t_cancel = asyncio.create_task(
+        _streams.run_detached(_slow_open, on_cancel=lambda _v: cancelled_item.set())
+    )
+    await asyncio.to_thread(started.wait, 5.0)
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+    release.set()
+    assert await asyncio.to_thread(cancelled_item.wait, 5.0)
+
+    # Exception propagation in run_detached works cleanly too.
+    def _raise_err() -> str:
+        raise ValueError("detached-err")
+
+    with pytest.raises(ValueError, match="detached-err"):
+        await _streams.run_detached(_raise_err)
+
+    # 3. Async non-streaming chat preserves canonical multi-<think> joining and whitespace stripping.
+    raw_chunks = [
+        "<think>first</think>",
+        "<think>second</think>",
+        "   ",
+        '<tool_call>{"name":"ping","arguments":{}}</tool_call>',
+    ]
+    eng_lock = threading.Lock()
+
+    class _SerialFakeModel:
+        is_loaded = True
+        model_path = "/fake/serial.gguf"
+
+        def generate(self, prompt: str, **kwargs: Any) -> Any:
+            return prompt
+
+        def chat(self, messages: Any, **kwargs: Any) -> Any:
+            assert kwargs.get("stream") is True
+            eng_lock.acquire()
+            idx = 0
+
+            class _Stream:
+                summary: typing.ClassVar[dict[str, Any]] = {
+                    "prompt_tokens": 2,
+                    "completion_tokens": 4,
+                    "finish_reason": "stop",
+                }
+
+                def __iter__(self) -> _Stream:
+                    return self
+
+                def __next__(self) -> str:
+                    nonlocal idx
+                    if idx >= len(raw_chunks):
+                        raise StopIteration
+                    out = raw_chunks[idx]
+                    idx += 1
+                    return out
+
+                def close(self) -> None:
+                    if eng_lock.locked():
+                        eng_lock.release()
+
+            return _Stream()
+
+        def unload(self) -> None:
+            pass
+
+    loop = asyncio.get_running_loop()
+    one_worker = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(one_worker)
+    try:
+        async with ls_openai.AsyncOpenAI(_SerialFakeModel()) as client:
+            r1, r2 = await asyncio.gather(
+                client.chat.completions.create(messages=[{"role": "user", "content": "a"}]),
+                client.chat.completions.create(messages=[{"role": "user", "content": "b"}]),
+            )
+            for resp in (r1, r2):
+                msg = resp.choices[0].message
+                assert msg.reasoning_content == "first\nsecond"
+                assert msg.content is None
+                assert msg.tool_calls is not None and msg.tool_calls[0].function.name == "ping"
+    finally:
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+        one_worker.shutdown(wait=True)

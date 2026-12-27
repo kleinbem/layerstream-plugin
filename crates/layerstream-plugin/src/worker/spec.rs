@@ -80,21 +80,15 @@ pub(crate) fn generate_worker_token() -> Result<String> {
 
 pub(crate) fn build_worker_registry(models: &[WorkerModelSpec]) -> Result<ModelRegistry> {
     let mut registry = ModelRegistry::default();
-    for (idx, m) in models.iter().enumerate() {
+    for m in models {
         if let Err(err) = registry.register_file(&m.path, Some(m.id.clone()), m.draft_path.clone())
         {
-            if idx == 0 {
-                bail!(
-                    "default model '{}' ({}) failed to register in worker: {err:#}",
-                    m.id,
-                    m.path.display()
-                );
-            }
-            tracing::warn!(model_id = %m.id, path = %m.path.display(), "skipping unavailable model in worker: {err:#}");
+            bail!(
+                "configured model '{}' ({}) failed to register in worker: {err:#}",
+                m.id,
+                m.path.display()
+            );
         }
-    }
-    if !models.is_empty() && registry.list().is_empty() {
-        bail!("all configured models failed to register in worker");
     }
     Ok(registry)
 }

@@ -36,6 +36,7 @@ const MAX_COMPILE_DEPTH: usize = 64;
 const MAX_GRAMMAR_RULES: usize = 4096;
 const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
 const MAX_INTERSECT_OPS: usize = 2048;
+const MAX_LITERAL_VALIDATE_OPS: usize = 4096;
 
 #[derive(Default)]
 struct IntersectState {
@@ -184,17 +185,43 @@ fn parse_nonneg_bound(
     Ok(Some(n as usize))
 }
 
+fn int_equals_float(i: i128, f: f64) -> bool {
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63 exact
+    const MAX_U64_PLUS1_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64 exact
+    if !f.is_finite() || f.fract() != 0.0 || !(MIN_I64_F64..MAX_U64_PLUS1_F64).contains(&f) {
+        return false;
+    }
+    (f as i128) == i
+}
+
+fn numbers_schema_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return ua == ub;
+    }
+    if (a.is_i64() && b.is_u64()) || (a.is_u64() && b.is_i64()) {
+        return false;
+    }
+    if let (Some(ia), Some(fb)) = (a.as_i64(), b.as_f64()) {
+        return int_equals_float(i128::from(ia), fb);
+    }
+    if let (Some(ua), Some(fb)) = (a.as_u64(), b.as_f64()) {
+        return int_equals_float(i128::from(ua), fb);
+    }
+    if let (Some(fa), Some(ib)) = (a.as_f64(), b.as_i64()) {
+        return int_equals_float(i128::from(ib), fa);
+    }
+    if let (Some(fa), Some(ub)) = (a.as_f64(), b.as_u64()) {
+        return int_equals_float(i128::from(ub), fa);
+    }
+    matches!((a.as_f64(), b.as_f64()), (Some(fa), Some(fb)) if fa == fb)
+}
+
 fn json_values_schema_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(na), Value::Number(nb)) => {
-            if na == nb {
-                return true;
-            }
-            match (na.as_f64(), nb.as_f64()) {
-                (Some(fa), Some(fb)) => fa == fb,
-                _ => false,
-            }
-        }
+        (Value::Number(na), Value::Number(nb)) => numbers_schema_equal(na, nb),
         (Value::Array(aa), Value::Array(ab)) => {
             aa.len() == ab.len()
                 && aa
@@ -291,6 +318,7 @@ struct SchemaCompiler<'a> {
     active_refs: BTreeSet<String>,
     counter: usize,
     depth: usize,
+    literal_validate_ops: usize,
 }
 
 impl<'a> SchemaCompiler<'a> {
@@ -305,6 +333,7 @@ impl<'a> SchemaCompiler<'a> {
             active_refs: BTreeSet::new(),
             counter: 0,
             depth: 0,
+            literal_validate_ops: 0,
         })
     }
 
@@ -332,10 +361,140 @@ impl<'a> SchemaCompiler<'a> {
         format!("s-{}-{stem}", self.counter)
     }
 
-    fn add_rule(&mut self, hint: &str, expr: String) -> String {
+    fn insert_rule(&mut self, name: String, expr: String, hint: &str) -> Result<()> {
+        if !self.rules.contains_key(&name) && self.rules.len() >= MAX_GRAMMAR_RULES {
+            bail!("JSON Schema at '{hint}' exceeds maximum GBNF rule budget ({MAX_GRAMMAR_RULES})");
+        }
+        self.rules.insert(name, expr);
+        Ok(())
+    }
+
+    fn add_rule(&mut self, hint: &str, expr: String) -> Result<String> {
         let name = self.fresh_rule_name(hint);
-        self.rules.insert(name.clone(), expr);
-        name
+        self.insert_rule(name.clone(), expr, hint)?;
+        Ok(name)
+    }
+
+    fn charge_literal_validate_op(&mut self) -> Result<()> {
+        self.literal_validate_ops += 1;
+        if self.literal_validate_ops > MAX_LITERAL_VALIDATE_OPS {
+            bail!(
+                "JSON Schema literal validation exceeds complexity budget ({MAX_LITERAL_VALIDATE_OPS})"
+            );
+        }
+        Ok(())
+    }
+
+    fn value_matches_schema(&mut self, val: &Value, schema: &Value, depth: usize) -> Result<bool> {
+        self.charge_literal_validate_op()?;
+        if depth >= MAX_COMPILE_DEPTH {
+            bail!("JSON Schema literal validation depth exceeds maximum ({MAX_COMPILE_DEPTH})");
+        }
+        match schema {
+            Value::Bool(b) => Ok(*b),
+            Value::Object(obj) => {
+                validate_supported_keywords(obj, "literal")?;
+                if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+                    let target = self.resolve_ref(ref_str)?;
+                    if !self.value_matches_schema(val, &target, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                if let Some(c) = obj.get("const")
+                    && !json_values_schema_equal(val, c)
+                {
+                    return Ok(false);
+                }
+                if let Some(arr) = obj.get("enum").and_then(Value::as_array)
+                    && !arr.iter().any(|e| json_values_schema_equal(val, e))
+                {
+                    return Ok(false);
+                }
+                if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+                    for sub in all_of {
+                        if !self.value_matches_schema(val, sub, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+                    let mut matched = false;
+                    for sub in any_of {
+                        if self.value_matches_schema(val, sub, depth + 1)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return Ok(false);
+                    }
+                }
+                if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+                    let mut count = 0usize;
+                    for sub in one_of {
+                        if self.value_matches_schema(val, sub, depth + 1)? {
+                            count += 1;
+                        }
+                    }
+                    if count != 1 {
+                        return Ok(false);
+                    }
+                }
+                self.value_matches_object_constraints(val, obj, depth)
+            }
+            _ => bail!("invalid JSON Schema node in literal validation"),
+        }
+    }
+
+    fn value_matches_object_constraints(
+        &mut self,
+        val: &Value,
+        obj: &Map<String, Value>,
+        depth: usize,
+    ) -> Result<bool> {
+        self.charge_literal_validate_op()?;
+        if !value_matches_local_constraints(val, obj)? {
+            return Ok(false);
+        }
+        match val {
+            Value::Array(arr) => {
+                let mut prefix_len = 0usize;
+                if let Some(pfx) = obj.get("prefixItems").and_then(Value::as_array) {
+                    prefix_len = pfx.len();
+                    for (idx, sub) in pfx.iter().enumerate() {
+                        if let Some(elem) = arr.get(idx)
+                            && !self.value_matches_schema(elem, sub, depth + 1)?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if let Some(items_schema) = obj.get("items") {
+                    for elem in arr.iter().skip(prefix_len) {
+                        if !self.value_matches_schema(elem, items_schema, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Value::Object(map) => {
+                let props = obj.get("properties").and_then(Value::as_object);
+                let addl = obj.get("additionalProperties");
+                for (k, v) in map {
+                    if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                        if !self.value_matches_schema(v, prop_schema, depth + 1)? {
+                            return Ok(false);
+                        }
+                    } else if let Some(addl_schema) = addl
+                        && !self.value_matches_schema(v, addl_schema, depth + 1)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
     }
 
     fn finish(self, root_expr: &str) -> String {
@@ -453,19 +612,23 @@ impl<'a> SchemaCompiler<'a> {
                 if let Some(cached) = self.ref_rules.get(ref_str) {
                     return Ok(cached.clone());
                 }
+                let saved_rules = self.rules.clone();
+                let saved_ref_rules = self.ref_rules.clone();
                 let target = self.resolve_ref(ref_str)?;
                 let rule_name = self.fresh_rule_name(ref_str.rsplit('/').next().unwrap_or("ref"));
                 self.ref_rules
                     .insert(ref_str.to_string(), Some(rule_name.clone()));
                 self.active_refs.insert(ref_str.to_string());
-                let compiled = self.compile_value(&target, &rule_name)?;
+                let compiled = self.compile_value(&target, &rule_name);
                 self.active_refs.remove(ref_str);
-                return match compiled {
+                return match compiled? {
                     Some(expr) => {
-                        self.rules.insert(rule_name.clone(), expr);
+                        self.insert_rule(rule_name.clone(), expr, hint)?;
                         Ok(Some(rule_name))
                     }
                     None => {
+                        self.rules = saved_rules;
+                        self.ref_rules = saved_ref_rules;
                         self.ref_rules.insert(ref_str.to_string(), None);
                         Ok(None)
                     }
@@ -560,7 +723,7 @@ impl<'a> SchemaCompiler<'a> {
             if alts.len() == 1 {
                 return Ok(alts.into_iter().next());
             }
-            return Ok(Some(self.add_rule(hint, alts.join(" | "))));
+            return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
         }
 
         if let Some(one_of_val) = obj.get("oneOf") {
@@ -600,7 +763,7 @@ impl<'a> SchemaCompiler<'a> {
             {
                 return Ok(None);
             }
-            if !value_matches_local_constraints(const_val, obj)? {
+            if !self.value_matches_object_constraints(const_val, obj, 0)? {
                 return Ok(None);
             }
             let lit = gbnf_json_value_literal(const_val)?;
@@ -616,14 +779,14 @@ impl<'a> SchemaCompiler<'a> {
             }
             let mut alts = Vec::with_capacity(enum_arr.len());
             for item in enum_arr {
-                if value_matches_local_constraints(item, obj)? {
+                if self.value_matches_object_constraints(item, obj, 0)? {
                     alts.push(format!("{} ws", gbnf_json_value_literal(item)?));
                 }
             }
             if alts.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(self.add_rule(hint, alts.join(" | "))));
+            return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
         }
 
         self.compile_object_map(obj, hint)
@@ -654,15 +817,28 @@ impl<'a> SchemaCompiler<'a> {
             return self.compile_value(&resolved[0].0, hint);
         }
 
-        // Case 1: All branches are pure literal (`const` / `enum`) sets -> keep values matching exactly 1 branch.
+        // Case 1: All branches are pure literal (`const` / `enum`) sets -> filter each branch
+        // by its sibling constraints first, then keep values matching exactly 1 branch.
         if let Some(literal_sets) = resolved
             .iter()
             .map(|(_, d)| extract_pure_literals(d))
             .collect::<Option<Result<Vec<Vec<Value>>>>>()
         {
-            let sets = literal_sets?;
+            let raw_sets = literal_sets?;
+            let mut sets = Vec::with_capacity(raw_sets.len());
+            for (i, raw_set) in raw_sets.into_iter().enumerate() {
+                let mut filtered = Vec::with_capacity(raw_set.len());
+                for cand in raw_set {
+                    if self.value_matches_schema(&cand, &resolved[i].1, 0)?
+                        && !filtered.iter().any(|x| json_values_schema_equal(x, &cand))
+                    {
+                        filtered.push(cand);
+                    }
+                }
+                sets.push(filtered);
+            }
             let mut exclusive = Vec::new();
-            for (i, set_i) in sets.iter().enumerate() {
+            for set_i in &sets {
                 for cand in set_i {
                     let match_count = sets
                         .iter()
@@ -670,9 +846,6 @@ impl<'a> SchemaCompiler<'a> {
                         .count();
                     if match_count == 1
                         && !exclusive.iter().any(|x| json_values_schema_equal(x, cand))
-                        && resolved[i].1.as_object().is_none_or(|o| {
-                            value_matches_local_constraints(cand, o).unwrap_or(false)
-                        })
                     {
                         exclusive.push(cand.clone());
                     }
@@ -685,7 +858,7 @@ impl<'a> SchemaCompiler<'a> {
             for v in &exclusive {
                 alts.push(format!("{} ws", gbnf_json_value_literal(v)?));
             }
-            return Ok(Some(self.add_rule(hint, alts.join(" | "))));
+            return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
         }
 
         // Case 2: Handle `(plain number XOR plain integer)` -> `json-nonint-number` alongside disjoint branches.
@@ -733,7 +906,7 @@ impl<'a> SchemaCompiler<'a> {
                         alts.push(r);
                     }
                 }
-                return Ok(Some(self.add_rule(hint, alts.join(" | "))));
+                return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
             }
         }
 
@@ -760,7 +933,7 @@ impl<'a> SchemaCompiler<'a> {
         if alts.len() == 1 {
             return Ok(alts.into_iter().next());
         }
-        Ok(Some(self.add_rule(hint, alts.join(" | "))))
+        Ok(Some(self.add_rule(hint, alts.join(" | "))?))
     }
 
     fn intersect_schemas(&self, a: &Value, b: &Value, hint: &str) -> Result<Option<Value>> {
@@ -1273,7 +1446,7 @@ impl<'a> SchemaCompiler<'a> {
                     if alts.len() == 1 {
                         return Ok(alts.into_iter().next());
                     }
-                    return Ok(Some(self.add_rule(hint, alts.join(" | "))));
+                    return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
                 }
                 _ => bail!("JSON Schema 'type' at '{hint}' must be a string or array of strings"),
             }
@@ -1326,7 +1499,7 @@ impl<'a> SchemaCompiler<'a> {
         if let Some(max_n) = max_len
             && max_n < min_len
         {
-            bail!("JSON Schema string at '{hint}' has maxLength ({max_n}) < minLength ({min_len})");
+            return Ok(None);
         }
         let expr = match (min_len, max_len) {
             (_, Some(0)) => "\"\\\"\" \"\\\"\" ws".to_string(),
@@ -1334,7 +1507,7 @@ impl<'a> SchemaCompiler<'a> {
             (m, Some(n)) if m == n => format!("\"\\\"\" json-char{{{m}}} \"\\\"\" ws"),
             (m, Some(n)) => format!("\"\\\"\" json-char{{{m},{n}}} \"\\\"\" ws"),
         };
-        Ok(Some(self.add_rule(hint, expr)))
+        Ok(Some(self.add_rule(hint, expr)?))
     }
 
     fn compile_array(&mut self, obj: &Map<String, Value>, hint: &str) -> Result<Option<String>> {
@@ -1354,7 +1527,7 @@ impl<'a> SchemaCompiler<'a> {
         if let Some(max_n) = max_items
             && max_n < min_items
         {
-            bail!("JSON Schema array at '{hint}' has maxItems ({max_n}) < minItems ({min_items})");
+            return Ok(None);
         }
 
         if let Some(pfx_val) = obj.get("prefixItems") {
@@ -1368,7 +1541,7 @@ impl<'a> SchemaCompiler<'a> {
                 );
             }
             if max_items == Some(0) {
-                return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())));
+                return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())?));
             }
 
             let mut eff_max = max_items;
@@ -1410,10 +1583,10 @@ impl<'a> SchemaCompiler<'a> {
 
             if p_len == 0 {
                 let Some(t_expr) = tail_item else {
-                    return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())));
+                    return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())?));
                 };
                 let expr = build_homogeneous_array_expr(&t_expr, min_items, eff_max);
-                return Ok(Some(self.add_rule(hint, expr)));
+                return Ok(Some(self.add_rule(hint, expr)?));
             }
 
             let after_prefix = match (&tail_item, eff_max) {
@@ -1457,11 +1630,11 @@ impl<'a> SchemaCompiler<'a> {
                 format!("\"[\" ws {req_head} (\",\" ws {t}){{{extra_req}}}{extra_opt} \"]\" ws")
             };
 
-            return Ok(Some(self.add_rule(hint, expr)));
+            return Ok(Some(self.add_rule(hint, expr)?));
         }
 
         if max_items == Some(0) {
-            return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())));
+            return Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())?));
         }
 
         let item_opt = match obj.get("items") {
@@ -1471,14 +1644,14 @@ impl<'a> SchemaCompiler<'a> {
 
         let Some(item_expr) = item_opt else {
             return if min_items == 0 {
-                Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())))
+                Ok(Some(self.add_rule(hint, "\"[\" ws \"]\" ws".to_string())?))
             } else {
                 Ok(None)
             };
         };
 
         let expr = build_homogeneous_array_expr(&item_expr, min_items, max_items);
-        Ok(Some(self.add_rule(hint, expr)))
+        Ok(Some(self.add_rule(hint, expr)?))
     }
 
     fn compile_object(&mut self, obj: &Map<String, Value>, hint: &str) -> Result<Option<String>> {
@@ -1510,18 +1683,18 @@ impl<'a> SchemaCompiler<'a> {
             return match addl {
                 None | Some(Value::Bool(true)) => Ok(Some("json-object".to_string())),
                 Some(Value::Bool(false)) => {
-                    Ok(Some(self.add_rule(hint, "\"{\" ws \"}\" ws".to_string())))
+                    Ok(Some(self.add_rule(hint, "\"{\" ws \"}\" ws".to_string())?))
                 }
                 Some(schema_val @ Value::Object(_)) => {
                     match self.compile_value(schema_val, &format!("{hint}-addl-val"))? {
                         Some(val_expr) => {
                             let kv = format!("json-string \":\" ws {val_expr}");
-                            let kv_rule = self.add_rule(&format!("{hint}-addl"), kv);
+                            let kv_rule = self.add_rule(&format!("{hint}-addl"), kv)?;
                             let map_expr =
                                 format!("\"{{\" ws ({kv_rule} (\",\" ws {kv_rule})*)? \"}}\" ws");
-                            Ok(Some(self.add_rule(hint, map_expr)))
+                            Ok(Some(self.add_rule(hint, map_expr)?))
                         }
-                        None => Ok(Some(self.add_rule(hint, "\"{\" ws \"}\" ws".to_string()))),
+                        None => Ok(Some(self.add_rule(hint, "\"{\" ws \"}\" ws".to_string())?)),
                     }
                 }
                 Some(_) => bail!("invalid 'additionalProperties' in JSON Schema at '{hint}'"),
@@ -1556,7 +1729,7 @@ impl<'a> SchemaCompiler<'a> {
             match self.compile_value(prop_schema, &format!("{hint}-{prop_name}"))? {
                 Some(val_expr) => {
                     let kv_expr = format!("{} \":\" ws {}", gbnf_string_token(prop_name), val_expr);
-                    let kv_rule = self.add_rule(&format!("{hint}-kv-{prop_name}"), kv_expr);
+                    let kv_rule = self.add_rule(&format!("{hint}-kv-{prop_name}"), kv_expr)?;
                     prop_rules.push((kv_rule, is_req));
                 }
                 None => {
@@ -1575,7 +1748,7 @@ impl<'a> SchemaCompiler<'a> {
                     return Ok(None);
                 };
                 let kv_expr = format!("{} \":\" ws {}", gbnf_string_token(req_name), aval);
-                let kv_rule = self.add_rule(&format!("{hint}-kv-{req_name}"), kv_expr);
+                let kv_rule = self.add_rule(&format!("{hint}-kv-{req_name}"), kv_expr)?;
                 prop_rules.push((kv_rule, true));
             }
         }
@@ -1588,15 +1761,16 @@ impl<'a> SchemaCompiler<'a> {
             && let Some(aval) = addl_val_expr.as_ref()
         {
             let key_rule =
-                self.compile_string_excluding_keys(&all_known_keys, &format!("{hint}-addl-key"));
+                self.compile_string_excluding_keys(&all_known_keys, &format!("{hint}-addl-key"))?;
             let kv = format!("{key_rule} \":\" ws {aval}");
-            Some(self.add_rule(&format!("{hint}-addl"), kv))
+            Some(self.add_rule(&format!("{hint}-addl"), kv)?)
         } else {
             None
         };
 
-        let obj_expr = self.build_ordered_object_fields(&prop_rules, addl_kv_rule.as_deref(), hint);
-        Ok(Some(self.add_rule(hint, obj_expr)))
+        let obj_expr =
+            self.build_ordered_object_fields(&prop_rules, addl_kv_rule.as_deref(), hint)?;
+        Ok(Some(self.add_rule(hint, obj_expr)?))
     }
 
     /// Emits named shared suffix & start rules ($O(N)$ grammar size in the number of optional fields)
@@ -1606,18 +1780,22 @@ impl<'a> SchemaCompiler<'a> {
         props: &[(String, bool)],
         addl_kv: Option<&str>,
         hint: &str,
-    ) -> String {
+    ) -> Result<String> {
         if props.is_empty() {
-            return match addl_kv {
+            return Ok(match addl_kv {
                 Some(akv) => format!("\"{{\" ws ({akv} (\",\" ws {akv})*)? \"}}\" ws"),
                 None => "\"{\" ws \"}\" ws".to_string(),
-            };
+            });
         }
 
         let n = props.len();
         let mut suf_after: Vec<Option<String>> = vec![None; n];
-        let mut cur_tail = addl_kv
-            .map(|akv| self.add_rule(&format!("{hint}-addl-tail"), format!("(\",\" ws {akv})*")));
+        let mut cur_tail = match addl_kv {
+            Some(akv) => {
+                Some(self.add_rule(&format!("{hint}-addl-tail"), format!("(\",\" ws {akv})*"))?)
+            }
+            None => None,
+        };
         suf_after[n - 1] = cur_tail.clone();
 
         for idx in (1..n).rev() {
@@ -1628,7 +1806,7 @@ impl<'a> SchemaCompiler<'a> {
                 (false, None) => format!("(\",\" ws {rule_i})?"),
                 (false, Some(t)) => format!("(\",\" ws {rule_i})? {t}"),
             };
-            let suf_rule = self.add_rule(&format!("{hint}-suf-{idx}"), step_expr);
+            let suf_rule = self.add_rule(&format!("{hint}-suf-{idx}"), step_expr)?;
             cur_tail = Some(suf_rule);
             suf_after[idx - 1] = cur_tail.clone();
         }
@@ -1652,7 +1830,7 @@ impl<'a> SchemaCompiler<'a> {
                 Some(akv) => self.add_rule(
                     &format!("{hint}-start-{limit}"),
                     format!("{last_emit} | {akv} (\",\" ws {akv})*"),
-                ),
+                )?,
                 None => last_emit,
             }
         };
@@ -1662,14 +1840,14 @@ impl<'a> SchemaCompiler<'a> {
             nonempty = self.add_rule(
                 &format!("{hint}-start-{idx}"),
                 format!("{here} | {nonempty}"),
-            );
+            )?;
         }
 
-        if first_req.is_some() {
+        Ok(if first_req.is_some() {
             format!("\"{{\" ws {nonempty} \"}}\" ws")
         } else {
             format!("\"{{\" ws ({nonempty})? \"}}\" ws")
-        }
+        })
     }
 
     /// Compiles a GBNF rule matching any valid JSON string token (`"..." ws`) whose decoded
@@ -1679,9 +1857,9 @@ impl<'a> SchemaCompiler<'a> {
         &mut self,
         excluded_keys: &BTreeSet<String>,
         hint: &str,
-    ) -> String {
+    ) -> Result<String> {
         if excluded_keys.is_empty() {
-            return "json-string".to_string();
+            return Ok("json-string".to_string());
         }
 
         #[derive(Default)]
@@ -1697,6 +1875,11 @@ impl<'a> SchemaCompiler<'a> {
                 let next_idx = if let Some(&existing) = nodes[cur].children.get(&ch) {
                     existing
                 } else {
+                    if nodes.len() >= MAX_GRAMMAR_RULES {
+                        bail!(
+                            "JSON Schema at '{hint}' exceeds maximum GBNF rule budget ({MAX_GRAMMAR_RULES})"
+                        );
+                    }
                     let id = nodes.len();
                     nodes.push(KeyTrie::default());
                     nodes[cur].children.insert(ch, id);
@@ -1721,18 +1904,18 @@ impl<'a> SchemaCompiler<'a> {
                 let not_branch_char = self.add_rule(
                     &format!("{hint}-not-{idx}"),
                     gbnf_json_char_excluding(&branch_chars),
-                );
+                )?;
                 alts.push(format!("{not_branch_char} json-char* \"\\\"\" ws"));
                 let children_vec: Vec<(char, usize)> =
                     nodes[idx].children.iter().map(|(&c, &n)| (c, n)).collect();
                 for (ch, child_idx) in children_vec {
                     let match_ch =
-                        self.add_rule(&format!("{hint}-ch-{idx}"), gbnf_json_char_matching(ch));
+                        self.add_rule(&format!("{hint}-ch-{idx}"), gbnf_json_char_matching(ch))?;
                     let child_rule = &state_rules[child_idx];
                     alts.push(format!("{match_ch} {child_rule}"));
                 }
             }
-            state_rules[idx] = self.add_rule(&format!("{hint}-st-{idx}"), alts.join(" | "));
+            state_rules[idx] = self.add_rule(&format!("{hint}-st-{idx}"), alts.join(" | "))?;
         }
 
         let root_state = &state_rules[0];

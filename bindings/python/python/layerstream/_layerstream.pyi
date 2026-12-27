@@ -7,6 +7,8 @@ from ._types import SamplingOptions
 
 __version__: str
 
+class LayerStreamError(RuntimeError): ...
+
 class StreamTagParser:
     def __init__(self) -> None: ...
     @property
@@ -29,6 +31,7 @@ class ServerHandle:
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
 
 class TokenStream(Iterator[str]):
@@ -40,6 +43,7 @@ class TokenStream(Iterator[str]):
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
     def close(self) -> None: ...
     @property
@@ -54,6 +58,7 @@ class NativeWorkerStream(Iterator[str]):
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
     def close(self) -> None: ...
     @property
@@ -273,6 +278,14 @@ class NativeAutoModel:
     @property
     def model_path(self) -> str | None: ...
     def unload(self) -> None: ...
+    def __enter__(self) -> NativeAutoModel: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+        /,
+    ) -> bool: ...
 
 def probe_gpu_memory(use_gpu: bool = True) -> tuple[int, int] | None: ...
 def probe_gpu_device(use_gpu: bool = True) -> tuple[int, int, str] | None: ...

@@ -96,31 +96,37 @@ pub fn select_best_candidate(
     candidates: &[TuneCandidateResult],
     storage: StorageStack,
 ) -> Option<&TuneCandidateResult> {
-    let mut best: Option<&TuneCandidateResult> = None;
+    let score = |x: &TuneCandidateResult| -> f64 {
+        let mut s = x.measured_mib_per_s;
+        if x.prefer_direct_io && x.direct_io_active {
+            s *= 1.05;
+        }
+        if storage == StorageStack::LinuxDmCrypt && x.io_threads == 1 {
+            s *= 1.03;
+        }
+        s
+    };
+
+    let max_score = candidates.iter().map(score).reduce(f64::max)?;
+
+    // Prefer fewer threads among all candidates within 3% of the peak effective throughput,
+    // breaking equal-thread ties by highest score.
+    let mut best: Option<(&TuneCandidateResult, f64)> = None;
     for c in candidates {
-        let Some(cur) = best else {
-            best = Some(c);
+        let s = score(c);
+        if s * 1.03 < max_score {
             continue;
-        };
-        let score = |x: &TuneCandidateResult| -> f64 {
-            let mut s = x.measured_mib_per_s;
-            if x.prefer_direct_io && x.direct_io_active {
-                s *= 1.05;
+        }
+        match best {
+            None => best = Some((c, s)),
+            Some((cur, cur_s)) => {
+                if c.io_threads < cur.io_threads || (c.io_threads == cur.io_threads && s > cur_s) {
+                    best = Some((c, s));
+                }
             }
-            if storage == StorageStack::LinuxDmCrypt && x.io_threads == 1 {
-                s *= 1.03;
-            }
-            s
-        };
-        let s_new = score(c);
-        let s_cur = score(cur);
-        if s_new > s_cur * 1.001
-            || ((s_new - s_cur).abs() <= s_cur * 0.001 && c.io_threads < cur.io_threads)
-        {
-            best = Some(c);
         }
     }
-    best
+    best.map(|(c, _)| c)
 }
 
 impl TunedProfile {
@@ -294,8 +300,16 @@ pub fn run_dir_storage_sweep(dir: &Path, profile: &HardwareProfile) -> Result<Tu
             }
         }
     }
+    struct ProbeFileGuard(PathBuf);
+    impl Drop for ProbeFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     let (probe_path, mut f) =
         created.ok_or_else(|| anyhow::anyhow!("failed to allocate unique tune probe file"))?;
+    let _cleanup_guard = ProbeFileGuard(probe_path.clone());
     {
         let chunk = vec![0xA5u8; 1024 * 1024];
         for _ in 0..DEFAULT_PROBE_MIB {
@@ -304,9 +318,7 @@ pub fn run_dir_storage_sweep(dir: &Path, profile: &HardwareProfile) -> Result<Tu
         f.sync_all()?;
     }
     drop(f);
-    let res = run_storage_sweep(&probe_path, profile);
-    let _ = fs::remove_file(&probe_path);
-    res
+    run_storage_sweep(&probe_path, profile)
 }
 
 fn probe_parallel_mib_per_s(
@@ -314,6 +326,10 @@ fn probe_parallel_mib_per_s(
     prefer_direct: bool,
     threads: usize,
 ) -> Result<(f64, bool)> {
+    let file_len = fs::metadata(path)?.len();
+    if file_len < 4096 {
+        return Ok((0.0, false));
+    }
     let t0 = Instant::now();
     let results: Result<Vec<(f64, bool)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(threads);
@@ -330,10 +346,14 @@ fn probe_parallel_mib_per_s(
         Ok(out)
     });
     let per_thread = results?;
+    let active_workers = per_thread.iter().filter(|&&(mib, _)| mib > 0.0).count();
+    if active_workers == 0 {
+        return Ok((0.0, false));
+    }
     let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
     // Each worker calls `probe_storage_mib_per_s`, which reads at most 16 MiB.
-    let file_mib = (fs::metadata(path)?.len().min(16 * 1024 * 1024) as f64) / (1024.0 * 1024.0);
-    let aggregate_mib_s = (file_mib * threads as f64) / wall_s;
+    let file_mib = (file_len.min(16 * 1024 * 1024) as f64) / (1024.0 * 1024.0);
+    let aggregate_mib_s = (file_mib * active_workers as f64) / wall_s;
     let all_direct = per_thread.iter().all(|&(_, d)| d);
     Ok((aggregate_mib_s, all_direct))
 }
@@ -405,6 +425,30 @@ mod tests {
         let best_nvme =
             select_best_candidate(&nvme_candidates, StorageStack::LinuxNvme).expect("nvme winner");
         assert_eq!(best_nvme.io_threads, 4);
+
+        // Within 3% on NVMe favors fewer threads (1 thread at 100 vs 2 threads at 101).
+        let tie_nvme = vec![
+            TuneCandidateResult {
+                prefer_direct_io: true,
+                io_threads: 1,
+                direct_io_active: true,
+                measured_mib_per_s: 100.0,
+                elapsed_ms: 10,
+            },
+            TuneCandidateResult {
+                prefer_direct_io: true,
+                io_threads: 2,
+                direct_io_active: true,
+                measured_mib_per_s: 101.0,
+                elapsed_ms: 10,
+            },
+        ];
+        assert_eq!(
+            select_best_candidate(&tie_nvme, StorageStack::LinuxNvme)
+                .expect("tie winner")
+                .io_threads,
+            1
+        );
         assert!(select_best_candidate(&[], StorageStack::LinuxNvme).is_none());
     }
 
@@ -439,16 +483,30 @@ mod tests {
         assert!(report.contains("Saved tuned profile:"));
         assert!(!tuned.format_report(None).contains("Saved tuned profile:"));
 
-        // Temporary-file directory sweep cleans up after itself
+        // Temporary-file directory sweep cleans up after itself (check real seq-suffixed prefix).
         let dir_tuned = run_dir_storage_sweep(&dir, &prof).expect("dir storage sweep");
         assert!(dir_tuned.measured_mib_per_s > 0.0);
+        let probe_prefix = format!(".layerstream-tune-probe-{}-", std::process::id());
+        let leftover = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(std::result::Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&probe_prefix))
+            });
         assert!(
-            !dir.join(format!(
-                ".layerstream-tune-probe-{}.tmp",
-                std::process::id()
-            ))
-            .exists()
+            !leftover,
+            "expected all temporary tune probe files to be removed"
         );
+
+        // Undersized (< 4096 bytes) file must not fabricate parallel throughput.
+        let tiny = dir.join("tiny.gguf");
+        fs::write(&tiny, vec![0x11u8; 1024]).expect("write tiny");
+        let (tiny_mib, tiny_direct) =
+            probe_parallel_mib_per_s(&tiny, false, 2).expect("tiny probe");
+        assert_eq!(tiny_mib, 0.0);
+        assert!(!tiny_direct);
 
         // Absent fingerprint returns Ok(None)
         assert!(

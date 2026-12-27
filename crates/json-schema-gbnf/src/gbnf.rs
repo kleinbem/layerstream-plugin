@@ -272,8 +272,32 @@ pub(super) fn schemas_provably_disjoint(a: &Value, b: &Value) -> bool {
     {
         return true;
     }
-    // Check required object properties for a provably disjoint discriminator field.
+    // Check required object properties for a provably disjoint discriminator field,
+    // but only when the two schemas cannot overlap on any non-object value (e.g. `null`).
     if let (Some(oa), Some(ob)) = (a.as_object(), b.as_object()) {
+        let non_object_types =
+            |schema: &Value, obj: &Map<String, Value>| -> Option<BTreeSet<&'static str>> {
+                if let Some(mut ts) = inferred_canonical_types(schema) {
+                    ts.remove("object");
+                    return Some(ts);
+                }
+                // Implicit object-only schemas in this compiler have no `type` but declare object keywords.
+                if !obj.contains_key("type")
+                    && (obj.contains_key("properties")
+                        || obj.contains_key("additionalProperties")
+                        || obj.contains_key("required"))
+                {
+                    return Some(BTreeSet::new());
+                }
+                None
+            };
+        let non_obj_disjoint = match (non_object_types(a, oa), non_object_types(b, ob)) {
+            (Some(ta), Some(tb)) => ta.is_disjoint(&tb),
+            _ => false,
+        };
+        if !non_obj_disjoint {
+            return false;
+        }
         let req_a: BTreeSet<&str> = oa
             .get("required")
             .and_then(Value::as_array)

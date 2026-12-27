@@ -1205,3 +1205,217 @@ fn rejects_unguarded_allof_ref_cycle_and_exponential_union_distribution() {
         .expect("root $ref with independent sibling $ref must compile");
     assert_all_gbnf_rules_defined(&gbnf_sib);
 }
+
+#[test]
+fn handles_exact_int_equality_container_literals_rule_budget_rollback_and_oneof_edges() {
+    // 1. Exact integer comparison beyond 2^53: 9007199254740992 != 9007199254740993.
+    let big_int_conflict = json!({
+        "allOf": [
+            { "const": 9_007_199_254_740_992_i64 },
+            { "const": 9_007_199_254_740_993_i64 }
+        ]
+    });
+    assert!(json_schema_to_gbnf(&big_int_conflict).is_err());
+    // Integer 1 still equals float 1.0, while 9007199254740993 != 9007199254740992.0.
+    let int_float_eq = json!({ "allOf": [{ "const": 1 }, { "const": 1.0 }] });
+    let g_eq = json_schema_to_gbnf(&int_float_eq).unwrap();
+    assert_all_gbnf_rules_defined(&g_eq);
+    let big_int_float_neq = json!({
+        "allOf": [
+            { "const": 9_007_199_254_740_993_i64 },
+            { "const": 9_007_199_254_740_992.0 }
+        ]
+    });
+    assert!(json_schema_to_gbnf(&big_int_float_neq).is_err());
+
+    // 2. Container literals validated against items / prefixItems / properties / additionalProperties.
+    assert!(json_schema_to_gbnf(&json!({"type":"array","items":false,"const":[1]})).is_err());
+    assert!(
+        json_schema_to_gbnf(&json!({"type":"object","properties":{"x":false},"const":{"x":1}}))
+            .is_err()
+    );
+    assert!(
+        json_schema_to_gbnf(&json!({
+            "type": "object",
+            "properties": { "x": { "type": "integer" } },
+            "additionalProperties": false,
+            "const": { "x": 1, "extra": 2 }
+        }))
+        .is_err()
+    );
+    let ok_container = json!({
+        "type": "array",
+        "prefixItems": [{ "type": "integer" }],
+        "items": { "type": "string" },
+        "const": [1, "ok"]
+    });
+    assert_all_gbnf_rules_defined(&json_schema_to_gbnf(&ok_container).unwrap());
+
+    // 3. Rule budget enforced on every insertion including `compile_string_excluding_keys`.
+    let huge_key = "a".repeat(2048);
+    let huge_prop_schema = json!({
+        "type": "object",
+        "properties": { huge_key: { "type": "integer" } }
+    });
+    let err = json_schema_to_gbnf(&huge_prop_schema).unwrap_err();
+    assert!(err.to_string().contains("rule budget"));
+
+    // 4. Provisional `$ref` rules are rolled back when the ref turns out unsatisfiable.
+    let rollback_schema = json!({
+        "$defs": {
+            "Dead": {
+                "type": "object",
+                "properties": {
+                    "self": { "$ref": "#/$defs/Dead" },
+                    "never": false
+                },
+                "required": ["never"]
+            }
+        },
+        "anyOf": [
+            { "$ref": "#/$defs/Dead" },
+            { "type": "string" }
+        ]
+    });
+    let g_rb = json_schema_to_gbnf(&rollback_schema).unwrap();
+    assert_all_gbnf_rules_defined(&g_rb);
+
+    // 5. Contradictory string/array bounds return Ok(None) so nullable union retains `null`.
+    let nullable_str = json!({"type":["string","null"],"minLength":2,"maxLength":1});
+    let g_ns = json_schema_to_gbnf(&nullable_str).unwrap();
+    assert!(g_ns.contains("root ::= ws json-null"));
+    assert_all_gbnf_rules_defined(&g_ns);
+    let nullable_arr = json!({"type":["array","null"],"minItems":2,"maxItems":1});
+    let g_na = json_schema_to_gbnf(&nullable_arr).unwrap();
+    assert!(g_na.contains("root ::= ws json-null"));
+    assert_all_gbnf_rules_defined(&g_na);
+
+    // 6. `oneOf` literal sets filter sibling constraints before counting exclusive matches.
+    let filtered_oneof = json!({
+        "oneOf": [
+            { "enum": ["a", "bb"], "maxLength": 1 },
+            { "const": "bb" }
+        ]
+    });
+    let g_fo = json_schema_to_gbnf(&filtered_oneof).unwrap();
+    assert!(g_fo.contains("\"\\\"a\\\"\""));
+    assert!(g_fo.contains("\"\\\"bb\\\"\""));
+    assert_all_gbnf_rules_defined(&g_fo);
+
+    // 7. Discriminator proof must NOT fire when both branches share a non-object type (`null`).
+    let shared_null_oneof = json!({
+        "oneOf": [
+            {"type":["object","null"],"properties":{"kind":{"const":"a"}},"required":["kind"]},
+            {"type":["object","null"],"properties":{"kind":{"const":"b"}},"required":["kind"]}
+        ]
+    });
+    assert!(json_schema_to_gbnf(&shared_null_oneof).is_err());
+
+    // 8. Exponential `$ref` DAG under literal validation must fail fast via complexity budget.
+    let mut defs = serde_json::Map::new();
+    defs.insert("S0".to_string(), json!({"type": "integer"}));
+    for i in 1..=20 {
+        let prev = format!("#/$defs/S{}", i - 1);
+        defs.insert(
+            format!("S{i}"),
+            json!({"allOf": [{"$ref": prev}, {"$ref": prev}]}),
+        );
+    }
+    let exp_const = json!({
+        "$defs": defs.clone(),
+        "const": [0],
+        "items": {"$ref": "#/$defs/S20"}
+    });
+    assert!(
+        json_schema_to_gbnf(&exp_const)
+            .unwrap_err()
+            .to_string()
+            .contains("complexity budget")
+    );
+    let exp_enum = json!({
+        "$defs": defs.clone(),
+        "enum": [[0]],
+        "items": {"$ref": "#/$defs/S20"}
+    });
+    assert!(
+        json_schema_to_gbnf(&exp_enum)
+            .unwrap_err()
+            .to_string()
+            .contains("complexity budget")
+    );
+    let exp_oneof = json!({
+        "$defs": defs,
+        "oneOf": [
+            {"const": [0], "items": {"$ref": "#/$defs/S20"}},
+            {"const": [1]}
+        ]
+    });
+    assert!(
+        json_schema_to_gbnf(&exp_oneof)
+            .unwrap_err()
+            .to_string()
+            .contains("complexity budget")
+    );
+
+    // 9. Cover recursive literal validation branches: `$ref`, `const`, `enum`, `allOf`, `anyOf`,
+    // `oneOf`, `prefixItems`, `items`, `properties`, `additionalProperties`, and invalid nodes.
+    let rich_literals = json!({
+        "$defs": {
+            "SmallStr": {"type": "string", "maxLength": 2}
+        },
+        "enum": [
+            {"ok": ["ab", 1], "extra": "x"},
+            {"ok": ["toolong", 1], "extra": "x"},
+            {"ok": ["ab", 99], "extra": "x"},
+            {"ok": ["ab", 1], "extra": 123}
+        ],
+        "properties": {
+            "ok": {
+                "prefixItems": [{"$ref": "#/$defs/SmallStr"}],
+                "items": {
+                    "allOf": [{"type": "integer"}],
+                    "anyOf": [{"const": 1}, {"enum": [2, 3]}],
+                    "oneOf": [{"const": 1}, {"const": 2}]
+                }
+            }
+        },
+        "additionalProperties": {"type": "string"}
+    });
+    let g_rich = json_schema_to_gbnf(&rich_literals).unwrap();
+    assert!(g_rich.contains("ab"));
+    assert!(!g_rich.contains("toolong"));
+    assert!(!g_rich.contains("99"));
+    assert!(!g_rich.contains("123"));
+    assert_all_gbnf_rules_defined(&g_rich);
+
+    // Mismatched `anyOf` and `oneOf` (count 0 and count 2) reject candidate literals cleanly.
+    let reject_oneof_dup = json!({
+        "const": [1],
+        "items": {"oneOf": [{"type": "integer"}, {"const": 1}]}
+    });
+    assert!(json_schema_to_gbnf(&reject_oneof_dup).is_err());
+
+    let reject_anyof_none = json!({
+        "const": [5],
+        "items": {"anyOf": [{"const": 1}, {"enum": [2, 3]}]}
+    });
+    assert!(json_schema_to_gbnf(&reject_anyof_none).is_err());
+
+    let reject_prop_const = json!({
+        "const": {"a": "x"},
+        "properties": {"a": {"const": "y"}}
+    });
+    assert!(json_schema_to_gbnf(&reject_prop_const).is_err());
+
+    let reject_prop_enum = json!({
+        "const": {"a": "x"},
+        "properties": {"a": {"enum": ["y", "z"]}}
+    });
+    assert!(json_schema_to_gbnf(&reject_prop_enum).is_err());
+
+    let invalid_sub = json!({
+        "const": [1],
+        "items": 42
+    });
+    assert!(json_schema_to_gbnf(&invalid_sub).is_err());
+}

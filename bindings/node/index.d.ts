@@ -247,6 +247,7 @@ export declare class AutoModel implements AsyncDisposable {
 
   generate(prompt: string, opts: GenerateOptions & { stream: true }): Promise<TokenStream>;
   generate(prompt: string, opts?: GenerateOptions & { stream?: false }): Promise<string>;
+  generate(prompt: string, opts?: GenerateOptions): Promise<string | TokenStream>;
 
   chat(
     messages: ChatMessageInput[],
@@ -260,6 +261,14 @@ export declare class AutoModel implements AsyncDisposable {
     messages: ChatMessageInput[],
     opts?: ChatOptions & { stream?: false; parseOutput?: false },
   ): Promise<string>;
+  chat(
+    messages: ChatMessageInput[],
+    opts: ChatOptions & { stream?: boolean; parseOutput?: false },
+  ): Promise<string | TokenStream>;
+  chat(
+    messages: ChatMessageInput[],
+    opts: ChatOptions & { stream?: false; parseOutput?: boolean },
+  ): Promise<string | ParsedAssistantOutput>;
 
   tokenize(text: string, opts?: TokenizeOptions): Promise<number[]>;
   detokenize(tokens: number[]): Promise<string>;
@@ -480,6 +489,10 @@ export declare class OpenAI implements AsyncDisposable {
         params: OpenAIChatCreateParams & { stream?: false },
         callOpts?: { signal?: AbortSignalLike },
       ): Promise<OpenAIChatCompletion>;
+      create(
+        params: OpenAIChatCreateParams,
+        callOpts?: { signal?: AbortSignalLike },
+      ): Promise<OpenAIChatCompletion | ChatCompletionStream>;
       parse<T = Record<string, unknown>>(
         params: Omit<OpenAIChatCreateParams, "stream" | "response_format"> & {
           response_format: ResponseFormatSpec<T>;
@@ -498,6 +511,10 @@ export declare class OpenAI implements AsyncDisposable {
       params: OpenAICompletionsCreateParams & { stream?: false },
       callOpts?: { signal?: AbortSignalLike },
     ): Promise<OpenAICompletion>;
+    create(
+      params: OpenAICompletionsCreateParams,
+      callOpts?: { signal?: AbortSignalLike },
+    ): Promise<OpenAICompletion | CompletionStream>;
   };
 
   readonly models: {

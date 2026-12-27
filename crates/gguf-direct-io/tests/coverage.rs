@@ -5,6 +5,38 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvLockGuard {
+    _lock: MutexGuard<'static, ()>,
+    clear_keys: Vec<&'static str>,
+}
+
+impl EnvLockGuard {
+    fn lock() -> Self {
+        Self {
+            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            clear_keys: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: &str) {
+        self.clear_keys.push(key);
+        // SAFETY: Serialized by `ENV_LOCK` across all tests that read or mutate LAYERSTREAM_* env vars.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
+
+impl Drop for EnvLockGuard {
+    fn drop(&mut self) {
+        for key in self.clear_keys.drain(..) {
+            // SAFETY: Serialized by `ENV_LOCK` across all tests that read or mutate LAYERSTREAM_* env vars.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+}
 
 use gguf_direct_io::{
     AlignedBuf, DIRECT_IO_ALIGN, DirectSpanSlice, GgufIndex, GgufIoError, LayerIoPool, ModelMeta,
@@ -14,6 +46,7 @@ use gguf_direct_io::{
 fn make_synthetic_pool(
     payload_len: usize,
 ) -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>, LayerIoPool) {
+    let _env_guard = EnvLockGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let shard_path = dir.path().join("direct_test.gguf");
     let mut payload = vec![0u8; payload_len];
@@ -190,10 +223,6 @@ fn storage_probes_handle_tiny_missing_and_empty_directories() {
 }
 
 #[test]
-#[expect(
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "serialized test env var batch"
-)]
 fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
     let dir = tempfile::tempdir().unwrap();
     let shard_path = dir.path().join("big_layer.gguf");
@@ -227,6 +256,7 @@ fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
         shard_sizes: vec![payload.len() as u64],
         tensors,
     };
+    let _env_guard = EnvLockGuard::lock();
     let pool = LayerIoPool::new(index, true).unwrap();
     assert!(!pool.load_cached_layer_into(-1, &mut []).unwrap());
 
@@ -254,20 +284,19 @@ fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
         &payload[4096 + 2 * 1024 * 1024..4096 + 2 * 1024 * 1024 + 4096]
     );
 
+    drop(_env_guard);
     // Exercise env-configured parallel O_DIRECT pread fallback (`LAYERSTREAM_IO_URING=0`,
     // `LAYERSTREAM_IO_THREADS=2`), `LAYERSTREAM_MOE_IO_THREADS`, `LAYERSTREAM_SPARSE_DIRECT_IO=1`,
     // `LAYERSTREAM_IO_CHUNK_MB=4`, `LAYERSTREAM_EXPERT_CACHE_MB=4`, and
     // `LAYERSTREAM_PROFILE=1` (drop profile summary).
-    // SAFETY: Tests run with `--test-threads 1` so env mutation is serialized.
-    unsafe {
-        std::env::set_var("LAYERSTREAM_IO_URING", "0");
-        std::env::set_var("LAYERSTREAM_IO_THREADS", "2");
-        std::env::set_var("LAYERSTREAM_MOE_IO_THREADS", "2");
-        std::env::set_var("LAYERSTREAM_SPARSE_DIRECT_IO", "1");
-        std::env::set_var("LAYERSTREAM_IO_CHUNK_MB", "4");
-        std::env::set_var("LAYERSTREAM_EXPERT_CACHE_MB", "4");
-        std::env::set_var("LAYERSTREAM_PROFILE", "1");
-    }
+    let mut env_guard = EnvLockGuard::lock();
+    env_guard.set("LAYERSTREAM_IO_URING", "0");
+    env_guard.set("LAYERSTREAM_IO_THREADS", "2");
+    env_guard.set("LAYERSTREAM_MOE_IO_THREADS", "2");
+    env_guard.set("LAYERSTREAM_SPARSE_DIRECT_IO", "1");
+    env_guard.set("LAYERSTREAM_IO_CHUNK_MB", "4");
+    env_guard.set("LAYERSTREAM_EXPERT_CACHE_MB", "4");
+    env_guard.set("LAYERSTREAM_PROFILE", "1");
     let mut tensors2 = HashMap::new();
     tensors2.insert(
         "blk.0.big".to_string(),
@@ -318,16 +347,7 @@ fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
         assert!(pool2.stats().cache_hits > hits_before);
         // Drop prints `[layerstream-io-profile]` summary.
     }
-    // SAFETY: Tests run with `--test-threads 1` so env mutation is serialized.
-    unsafe {
-        std::env::remove_var("LAYERSTREAM_IO_URING");
-        std::env::remove_var("LAYERSTREAM_IO_THREADS");
-        std::env::remove_var("LAYERSTREAM_MOE_IO_THREADS");
-        std::env::remove_var("LAYERSTREAM_SPARSE_DIRECT_IO");
-        std::env::remove_var("LAYERSTREAM_IO_CHUNK_MB");
-        std::env::remove_var("LAYERSTREAM_EXPERT_CACHE_MB");
-        std::env::remove_var("LAYERSTREAM_PROFILE");
-    }
+    drop(env_guard);
 }
 
 #[test]
@@ -446,6 +466,7 @@ fn gguf_index_scalar_types_overflow_and_vocab_error_paths() {
 
 #[test]
 fn warm_expert_profile_skips_oob_and_oversized_entries() {
+    let _env_guard = EnvLockGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let model_path = dir.path().join("warm_bounds.gguf");
     let mut buf = Vec::new();
@@ -522,6 +543,7 @@ fn load_slices_into_rejects_oob_and_overflow_before_cache_lookup() {
     use gguf_direct_io::{ModelMeta, TensorLocation};
     use std::collections::HashMap;
 
+    let _env_guard = EnvLockGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let shard = dir.path().join("oob.gguf");
     std::fs::write(&shard, vec![0xAAu8; 4096]).unwrap();
@@ -701,4 +723,53 @@ fn fuzz_read_expert_profile_never_panics_or_ooms() {
         std::fs::write(&path, &raw).unwrap();
         let _ = gguf_direct_io::expert_profile::read_expert_profile(&path);
     }
+}
+
+#[test]
+fn gguf_index_validates_shard_index_and_preserves_extension_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let make_min_gguf = || {
+        let mut buf = Vec::new();
+        let mut kv = Vec::new();
+        let k = "general.architecture";
+        kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        kv.extend_from_slice(k.as_bytes());
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        let v = "llama";
+        kv.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        kv.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&kv);
+        buf
+    };
+    let raw = make_min_gguf();
+
+    // Create 2 lowercase shards: opening an out-of-range shard 3 must fail!
+    let s1 = dir.path().join("model-00001-of-00002.gguf");
+    let s2 = dir.path().join("model-00002-of-00002.gguf");
+    let s3 = dir.path().join("model-00003-of-00002.gguf");
+    std::fs::write(&s1, &raw).unwrap();
+    std::fs::write(&s2, &raw).unwrap();
+    assert_eq!(GgufIndex::open(&s1).unwrap().shards.len(), 2);
+    assert_eq!(GgufIndex::open(&s2).unwrap().shards.len(), 2);
+    assert!(GgufIndex::open(&s3).is_err());
+
+    // Uppercase `.GGUF` shards are discovered with matching extension casing.
+    let u1 = dir.path().join("UPPER-00001-of-00002.GGUF");
+    let u2 = dir.path().join("UPPER-00002-of-00002.GGUF");
+    std::fs::write(&u1, &raw).unwrap();
+    std::fs::write(&u2, &raw).unwrap();
+    let idx = GgufIndex::open(&u1).unwrap();
+    assert_eq!(idx.shards.len(), 2);
+    assert_eq!(idx.shards[0], u1);
+    assert_eq!(idx.shards[1], u2);
+
+    // Non-ASCII filename where `len() - 5` falls inside a multibyte char must not panic.
+    let mb = dir.path().join("é.bin");
+    std::fs::write(&mb, &raw).unwrap();
+    let idx_mb = GgufIndex::open(&mb).unwrap();
+    assert_eq!(idx_mb.shards, vec![mb]);
 }

@@ -38,6 +38,7 @@ pub struct ManagedModelPlan {
     pub asset_plan: AssetPlan,
     pub primary_file: String,
     pub draft_source: ManagedDraftSource,
+    pub draft_files: BTreeSet<String>,
     pub lifecycle: ModelLifecycle,
 }
 
@@ -151,11 +152,13 @@ fn plan_managed_model(config: &ManagedModelConfig) -> Result<ManagedModelPlan> {
         }
     };
 
+    let mut draft_files = BTreeSet::new();
     let draft_source = if let Some(draft_file) = opt_draft_file {
         ensure_gguf_filename(&config.model, "options.draft_file", &draft_file)?;
         let expanded = hf::expand_gguf_shard_filename(&draft_file);
         let primary_draft = expanded[0].clone();
         for shard in expanded {
+            draft_files.insert(shard.clone());
             if !files.contains(&shard) {
                 files.push(shard);
             }
@@ -218,6 +221,7 @@ fn plan_managed_model(config: &ManagedModelConfig) -> Result<ManagedModelPlan> {
         asset_plan,
         primary_file,
         draft_source,
+        draft_files,
         lifecycle: config.lifecycle.clone(),
     })
 }
@@ -294,20 +298,19 @@ fn ensure_gguf_filename(model: &str, field: &str, value: &str) -> Result<()> {
 
 fn is_secondary_shard_name(name: &str) -> bool {
     let file_name = name.rsplit('/').next().unwrap_or(name);
-    let Some(stem) = file_name
-        .strip_suffix(".gguf")
-        .or_else(|| file_name.strip_suffix(".GGUF"))
-    else {
+    if file_name.len() <= 5 || !file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf") {
         return false;
-    };
+    }
+    let stem = &file_name[..file_name.len() - 5];
     if let Some((prefix_and_idx, total_str)) = stem.rsplit_once("-of-")
         && total_str.len() == 5
-        && total_str.parse::<u32>().is_ok()
+        && let Ok(total) = total_str.parse::<u32>()
+        && total > 1
         && let Some((_, idx_str)) = prefix_and_idx.rsplit_once('-')
         && idx_str.len() == 5
         && let Ok(idx) = idx_str.parse::<u32>()
     {
-        return idx > 1;
+        return idx > 1 && idx <= total;
     }
     false
 }
@@ -396,6 +399,11 @@ pub async fn prepare_managed_models(
             })?;
 
         let primary_parent = primary_path.parent();
+        let draft_primary_path = match &plan.draft_source {
+            ManagedDraftSource::AssetFile(df) => assets.files.get(df),
+            _ => None,
+        };
+        let draft_primary_parent = draft_primary_path.and_then(|p| p.parent());
         for req_file in &plan.asset_plan.files {
             let shard_path = assets.files.get(req_file).with_context(|| {
                 format!(
@@ -410,10 +418,24 @@ pub async fn prepare_managed_models(
                     shard_path.display()
                 );
             }
-            let is_draft =
-                matches!(&plan.draft_source, ManagedDraftSource::AssetFile(df) if df == req_file);
-            if !is_draft
-                && req_file != &plan.primary_file
+            let is_draft_asset = plan.draft_files.contains(req_file)
+                || matches!(&plan.draft_source, ManagedDraftSource::AssetFile(df) if df == req_file);
+            if is_draft_asset {
+                if let (Some(dp), Some(dp_parent)) = (draft_primary_path, draft_primary_parent)
+                    && shard_path != dp
+                    && shard_path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                    && shard_path.parent() != Some(dp_parent)
+                {
+                    bail!(
+                        "host draft shard '{req_file}' ({}) for '{}' is not colocated with primary draft GGUF {}",
+                        shard_path.display(),
+                        plan.configured_model,
+                        dp.display()
+                    );
+                }
+            } else if req_file != &plan.primary_file
                 && shard_path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
@@ -756,5 +778,28 @@ mod tests {
             select_primary_gguf(&["m-00002-of-00002.gguf".to_string()]).unwrap(),
             "m-00002-of-00002.gguf"
         );
+
+        // Split draft shards in a separate directory are all classified in `draft_files`.
+        let split_draft_cfg = parse_config(json!({
+            "model": "org/split-with-draft",
+            "provider": "layerstream",
+            "options": {
+                "file": "target/model.gguf",
+                "draft_file": "draft/d-00001-of-00002.gguf"
+            }
+        }));
+        let split_plans = build_managed_model_plans(&[split_draft_cfg]).unwrap();
+        assert_eq!(split_plans.len(), 1);
+        assert!(
+            split_plans[0]
+                .draft_files
+                .contains("draft/d-00001-of-00002.gguf")
+        );
+        assert!(
+            split_plans[0]
+                .draft_files
+                .contains("draft/d-00002-of-00002.gguf")
+        );
+        assert!(!split_plans[0].draft_files.contains("target/model.gguf"));
     }
 }
