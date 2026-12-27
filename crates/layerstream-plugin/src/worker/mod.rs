@@ -222,8 +222,10 @@ mod tests {
                 ));
 
             let mut stdout = tokio::io::stdout();
+            // Leading newline prevents libtest's single-threaded prefix (`test ... `) from
+            // sharing a line with `WORKER_READY_PREFIX` under `RUST_TEST_THREADS=1`.
             stdout
-                .write_all(format!("{WORKER_READY_PREFIX}http://{addr}\n").as_bytes())
+                .write_all(format!("\n{WORKER_READY_PREFIX}http://{addr}\n").as_bytes())
                 .await
                 .expect("write ready");
             stdout.flush().await.expect("flush ready");
@@ -516,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn build_worker_registry_rejects_unavailable_default_model() {
+    fn build_worker_registry_rejects_any_unavailable_model() {
         let dir = std::env::temp_dir().join(format!("ls-worker-reg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -544,11 +546,12 @@ mod tests {
         .expect_err("missing default model must bail");
         assert!(err.to_string().contains("default-missing"), "{err:#}");
 
-        // Missing non-default model (index > 0) is skipped while keeping index 0 as default.
-        let reg = build_worker_registry(&[
+        // Missing secondary model must also fail closed so the coordinator and worker registries
+        // can never diverge.
+        let sec_err = build_worker_registry(&[
             WorkerModelSpec {
                 id: "primary".to_string(),
-                path: valid,
+                path: valid.clone(),
                 draft_path: None,
             },
             WorkerModelSpec {
@@ -557,7 +560,19 @@ mod tests {
                 draft_path: None,
             },
         ])
-        .expect("missing secondary model is skipped");
+        .expect_err("missing secondary model must bail");
+        assert!(
+            sec_err.to_string().contains("secondary-missing"),
+            "{sec_err:#}"
+        );
+
+        // Valid configured model registers cleanly.
+        let reg = build_worker_registry(&[WorkerModelSpec {
+            id: "primary".to_string(),
+            path: valid,
+            draft_path: None,
+        }])
+        .expect("valid model registers");
         assert_eq!(reg.first().map(|m| m.id.as_str()), Some("primary"));
         assert_eq!(reg.len(), 1);
 

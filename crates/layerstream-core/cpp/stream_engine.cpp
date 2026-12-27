@@ -1423,6 +1423,7 @@ int ls_engine_load_state(
     }
     *out_n_tokens = 0;
     llama_memory_clear(llama_get_memory(eng->ctx), true);
+    eng->mtp_reset_state();
     size_t loaded_n = 0;
     if (!llama_state_load_file(eng->ctx, path, out_tokens, cap_tokens, &loaded_n)) {
         llama_memory_clear(llama_get_memory(eng->ctx), true);

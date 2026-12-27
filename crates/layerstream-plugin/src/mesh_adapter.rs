@@ -97,17 +97,10 @@ impl BackendHandle {
         }
     }
 
-    fn loading_status(&self) -> Option<String> {
+    fn loading_snapshot(&self) -> (Option<String>, Option<String>) {
         match self {
-            Self::Isolated(c) => c.loading_status(),
-            Self::InProcess(s) => s.loading_status(),
-        }
-    }
-
-    fn loading_error(&self) -> Option<String> {
-        match self {
-            Self::Isolated(c) => c.loading_error(),
-            Self::InProcess(s) => s.loading_error(),
+            Self::Isolated(c) => c.loading_snapshot(),
+            Self::InProcess(s) => s.loading_snapshot(),
         }
     }
 
@@ -199,10 +192,11 @@ pub fn build_plugin(
                 {
                     anyhow::bail!("layerstream HTTP server task exited unexpectedly");
                 }
-                if let Some(err) = health_state.loading_error() {
+                let (loading_status, loading_error) = health_state.loading_snapshot();
+                if let Some(err) = loading_error {
                     anyhow::bail!("background model preparation failed: {err}");
                 }
-                if let Some(status) = health_state.loading_status() {
+                if let Some(status) = loading_status {
                     return Ok(format!(
                         "endpoint={endpoint_base} models={} state=downloading detail={status}",
                         health_state.model_count()

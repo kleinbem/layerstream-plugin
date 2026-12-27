@@ -457,53 +457,67 @@ impl StreamTagParser {
                     }
                 }
                 TagState::InToolCall => {
-                    if cursor < self.pending.len() {
-                        self.tool_buf.push_str(&self.pending[cursor..]);
-                        cursor = self.pending.len();
-                    }
-                    if let Some(end) = self.tool_scan.find_close(&self.tool_buf) {
-                        let raw_body = &self.tool_buf[..end];
-                        let trimmed_body = raw_body.trim();
-                        let decoded =
-                            serde_json::from_str::<Value>(trimmed_body)
-                                .ok()
-                                .and_then(|val| {
-                                    let name = val.get("name").and_then(Value::as_str)?.to_string();
-                                    let args_val = val
-                                        .get("arguments")
-                                        .cloned()
-                                        .unwrap_or_else(|| Value::Object(Default::default()));
-                                    let arguments = match args_val {
-                                        Value::String(s) => s,
-                                        other => other.to_string(),
-                                    };
-                                    Some((name, arguments))
-                                });
-                        if let Some((name, arguments)) = decoded {
-                            let idx = self.tool_call_count;
-                            self.tool_call_count += 1;
-                            out.push(StreamDelta::ToolCall {
-                                index: idx,
-                                id: format!("call_ls_{}", idx + 1),
-                                name,
-                                arguments,
-                            });
+                    // Zero-copy fast path when the tool call started in `self.pending`:
+                    // scan `&self.pending[cursor..]` directly and only buffer if incomplete.
+                    let (raw_body_owned, close_consumed) = if self.tool_buf.is_empty() {
+                        let slice = &self.pending[cursor..];
+                        if let Some(end) = self.tool_scan.find_close(slice) {
+                            (slice[..end].to_string(), end + "</tool_call>".len())
                         } else {
-                            out.push(StreamDelta::Content(format!(
-                                "<tool_call>{raw_body}</tool_call>"
-                            )));
+                            self.tool_buf.push_str(slice);
+                            cursor = self.pending.len();
+                            break;
                         }
-                        let rest = self.tool_buf[end + "</tool_call>".len()..].to_string();
-                        self.tool_buf.clear();
-                        self.tool_scan.reset();
-                        self.pending = rest;
-                        cursor = 0;
-                        cached_think = None;
-                        cached_tool = None;
-                        self.state = TagState::Normal;
                     } else {
-                        break;
+                        let prev_len = self.tool_buf.len();
+                        let slice = &self.pending[cursor..];
+                        if !slice.is_empty() {
+                            self.tool_buf.push_str(slice);
+                        }
+                        if let Some(end) = self.tool_scan.find_close(&self.tool_buf) {
+                            let body = self.tool_buf[..end].to_string();
+                            let consumed = (end + "</tool_call>".len()).saturating_sub(prev_len);
+                            self.tool_buf.clear();
+                            (body, consumed)
+                        } else {
+                            cursor = self.pending.len();
+                            break;
+                        }
+                    };
+
+                    let trimmed_body = raw_body_owned.trim();
+                    let decoded =
+                        serde_json::from_str::<Value>(trimmed_body)
+                            .ok()
+                            .and_then(|val| {
+                                let name = val.get("name").and_then(Value::as_str)?.to_string();
+                                let args_val = val
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| Value::Object(Default::default()));
+                                let arguments = match args_val {
+                                    Value::String(s) => s,
+                                    other => other.to_string(),
+                                };
+                                Some((name, arguments))
+                            });
+                    if let Some((name, arguments)) = decoded {
+                        let idx = self.tool_call_count;
+                        self.tool_call_count += 1;
+                        out.push(StreamDelta::ToolCall {
+                            index: idx,
+                            id: format!("call_ls_{}", idx + 1),
+                            name,
+                            arguments,
+                        });
+                    } else {
+                        out.push(StreamDelta::Content(format!(
+                            "<tool_call>{raw_body_owned}</tool_call>"
+                        )));
                     }
+                    cursor += close_consumed;
+                    self.tool_scan.reset();
+                    self.state = TagState::Normal;
                 }
             }
         }
@@ -765,5 +779,28 @@ mod tests {
         );
         assert!(msgs[0].content.starts_with("You are helpful.\n\n"));
         assert!(msgs[0].content.contains("f"));
+    }
+
+    #[test]
+    fn stream_tag_parser_handles_many_and_split_tool_calls_linearly() {
+        let mut p = StreamTagParser::new();
+        // Split first tool call across the `</tool_call>` boundary, followed by 100 more calls in one push.
+        let mut d1 = p.push("<tool_call>{\"name\":\"t0\",\"arguments\":{}}</tool_");
+        assert!(d1.is_empty());
+        let mut rest = String::from("call>");
+        for i in 1..=100 {
+            rest.push_str(&format!(
+                "<tool_call>{{\"name\":\"t{i}\",\"arguments\":{{\"i\":{i}}}}}</tool_call>"
+            ));
+        }
+        d1.extend(p.push(&rest));
+        d1.extend(p.flush());
+        assert_eq!(d1.len(), 101);
+        for (idx, delta) in d1.iter().enumerate() {
+            match delta {
+                StreamDelta::ToolCall { name, .. } => assert_eq!(name, &format!("t{idx}")),
+                other => panic!("expected ToolCall at {idx}, got {other:?}"),
+            }
+        }
     }
 }

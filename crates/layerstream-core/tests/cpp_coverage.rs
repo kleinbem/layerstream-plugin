@@ -12,6 +12,33 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
 use std::ptr;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
+
+static PROFILE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ProfileEnvGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ProfileEnvGuard {
+    fn enable() -> Self {
+        let lock = PROFILE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("LAYERSTREAM_PROFILE", "1");
+            std::env::set_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK", "1");
+        }
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for ProfileEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("LAYERSTREAM_PROFILE");
+            std::env::remove_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK");
+        }
+    }
+}
 
 use layerstream_core::ffi::{
     LsChatMessage, LsEngineConfig, LsEngineStats, LsSampleParams, LsTensorSliceReq,
@@ -631,12 +658,9 @@ fn engine_kv_types_budgets_chat_template_kv_state_and_profiling() {
         assert_eq!(eng.stats().n_layers, 6);
     }
 
-    // 3. Profiling enabled + MoE split-on-topk env flag
-    unsafe {
-        std::env::set_var("LAYERSTREAM_PROFILE", "1");
-        std::env::set_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK", "1");
-    }
+    // 3. Profiling enabled + MoE split-on-topk env flag (serialized via `PROFILE_ENV_LOCK`).
     {
+        let _profile_guard = ProfileEnvGuard::enable();
         let mut cfg = EngineConfig::streaming(&path);
         cfg.use_gpu = false;
         cfg.n_ctx = 128;
@@ -645,10 +669,6 @@ fn engine_kv_types_budgets_chat_template_kv_state_and_profiling() {
         let mut eng = StreamEngine::open(&cfg).expect("open profiled engine");
         let _ = eng.generate_greedy("a b c d", 4).unwrap();
         // Drop prints profile summary line in ~ls_engine().
-    }
-    unsafe {
-        std::env::remove_var("LAYERSTREAM_PROFILE");
-        std::env::remove_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK");
     }
 
     // 4. Chat template (including tool role mapping) + KV state save/load roundtrip
@@ -1334,11 +1354,7 @@ fn cpp_profile_moe_split_on_topk_and_vram_auto_cpu_paths() {
     let gguf = write_synthetic_mixed_dense_moe_gguf();
 
     // Exercise LAYERSTREAM_PROFILE=1 + LAYERSTREAM_MOE_SPLIT_ON_TOPK=1 + vram_budget_auto=true on CPU.
-    // SAFETY: Tests in this suite run serialized via `--test-threads 1`.
-    unsafe {
-        std::env::set_var("LAYERSTREAM_PROFILE", "1");
-        std::env::set_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK", "1");
-    }
+    let _profile_guard = ProfileEnvGuard::enable();
 
     let mut cfg = EngineConfig::streaming(gguf.path());
     cfg.n_ctx = 128;
@@ -1378,12 +1394,6 @@ fn cpp_profile_moe_split_on_topk_and_vram_auto_cpu_paths() {
     assert!(!sum_cancel.finish_reason.is_empty());
 
     drop(engine);
-
-    // SAFETY: Tests in this suite run serialized via `--test-threads 1`.
-    unsafe {
-        std::env::remove_var("LAYERSTREAM_PROFILE");
-        std::env::remove_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK");
-    }
 }
 
 #[test]

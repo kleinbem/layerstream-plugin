@@ -627,10 +627,25 @@ fn main() -> Result<()> {
             Some(median_f64(watts_vals))
         };
         let net_watts = med_watts.and_then(|w| idle_watts.map(|iw| (w - iw).max(0.0)));
-        let joules_per_tok =
-            med_watts.map(|w| (w * med_total_s) / last.completion_tokens.max(1) as f64);
-        let net_joules_per_tok =
-            net_watts.map(|nw| (nw * med_total_s) / last.completion_tokens.max(1) as f64);
+        let jpt_vals: Vec<f64> = rep_runs
+            .iter()
+            .filter_map(|r| {
+                r.avg_watts
+                    .map(|w| (w * r.total_s) / r.completion_tokens.max(1) as f64)
+            })
+            .collect();
+        let net_jpt_vals: Vec<f64> = rep_runs
+            .iter()
+            .filter_map(|r| {
+                r.avg_watts.and_then(|w| {
+                    idle_watts.map(|iw| {
+                        ((w - iw).max(0.0) * r.total_s) / r.completion_tokens.max(1) as f64
+                    })
+                })
+            })
+            .collect();
+        let joules_per_tok = (!jpt_vals.is_empty()).then(|| median_f64(jpt_vals));
+        let net_joules_per_tok = (!net_jpt_vals.is_empty()).then(|| median_f64(net_jpt_vals));
         let cache_total = last.cache_hits + last.cache_misses;
         let cache_hit_rate = if cache_total > 0 {
             Some(round3(last.cache_hits as f64 / cache_total as f64))

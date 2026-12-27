@@ -706,7 +706,7 @@ fn streaming_matches_stock_llama_cpp_greedy_parity() {
         .expect("auto-budget generate");
     assert_eq!(
         actual_auto,
-        expected[..12],
+        expected[..expected.len().min(12)],
         "auto-budget tokens diverged from stock llama.cpp"
     );
     drop(auto_eng);

@@ -92,8 +92,7 @@ pub struct LoadedPair {
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub registry: Arc<RwLock<ModelRegistry>>,
-    pub loading_status: Arc<RwLock<Option<String>>>,
-    pub loading_error: Arc<RwLock<Option<String>>>,
+    loading: Arc<RwLock<(Option<String>, Option<String>)>>,
     pub residency: Arc<Residency<LoadedPair>>,
     pub shutdown: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -111,8 +110,7 @@ impl AppState {
         Self {
             config: Arc::new(config),
             registry,
-            loading_status: Arc::new(RwLock::new(None)),
-            loading_error: Arc::new(RwLock::new(None)),
+            loading: Arc::new(RwLock::new((None, None))),
             residency,
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
@@ -145,26 +143,32 @@ impl AppState {
     }
 
     pub fn set_loading_status(&self, status: Option<String>) {
-        *self.loading_status.write() = status;
+        self.loading.write().0 = status;
     }
 
     pub fn set_loading_error(&self, err: Option<String>) {
-        *self.loading_error.write() = err;
+        self.loading.write().1 = err;
     }
 
-    /// Atomically publishes a background pull failure before clearing `loading_status`,
-    /// avoiding a transient window where neither status nor error is visible.
+    /// Atomically publishes a background pull failure and clears `loading_status` under
+    /// a single lock so concurrent readers never observe neither status nor error.
     pub fn set_loading_failed(&self, err: String) {
-        self.set_loading_error(Some(err));
-        self.set_loading_status(None);
+        let mut guard = self.loading.write();
+        guard.1 = Some(err);
+        guard.0 = None;
+    }
+
+    /// Reads `(loading_status, loading_error)` as a single atomic snapshot.
+    pub fn loading_snapshot(&self) -> (Option<String>, Option<String>) {
+        self.loading.read().clone()
     }
 
     pub fn loading_status(&self) -> Option<String> {
-        self.loading_status.read().clone()
+        self.loading.read().0.clone()
     }
 
     pub fn loading_error(&self) -> Option<String> {
-        self.loading_error.read().clone()
+        self.loading.read().1.clone()
     }
 
     pub(crate) fn register_active_cancel(&self, flag: Arc<AtomicBool>) -> ActiveCancelGuard {

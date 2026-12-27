@@ -22,10 +22,18 @@ use tokio::time::{sleep, timeout};
 /// Mesh-LLM host default (`DEFAULT_PLUGIN_CONNECT_TIMEOUT_SECS`).
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn test_model() -> Option<PathBuf> {
-    std::env::var_os("LAYERSTREAM_TEST_MODEL")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+fn test_model() -> Result<Option<PathBuf>> {
+    let Some(raw) = std::env::var_os("LAYERSTREAM_TEST_MODEL") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        bail!(
+            "LAYERSTREAM_TEST_MODEL={} does not exist or is not a file",
+            path.display()
+        );
+    }
+    Ok(Some(path))
 }
 
 fn plugin_command(host: &HostListener) -> Command {
@@ -158,7 +166,7 @@ async fn wait_exit(child: &mut Child, limit: Duration) -> Option<Duration> {
 
 #[tokio::test]
 async fn host_eof_during_generation_exits_promptly() -> Result<()> {
-    let Some(model) = test_model() else {
+    let Some(model) = test_model()? else {
         eprintln!("skipped: LAYERSTREAM_TEST_MODEL not set");
         return Ok(());
     };
@@ -186,7 +194,7 @@ async fn host_eof_during_generation_exits_promptly() -> Result<()> {
 
 #[tokio::test]
 async fn sigterm_during_generation_exits_promptly() -> Result<()> {
-    let Some(model) = test_model() else {
+    let Some(model) = test_model()? else {
         eprintln!("skipped: LAYERSTREAM_TEST_MODEL not set");
         return Ok(());
     };
@@ -220,7 +228,7 @@ async fn sigterm_during_generation_exits_promptly() -> Result<()> {
 
 #[tokio::test]
 async fn non_streaming_client_disconnect_cancels_generation() -> Result<()> {
-    let Some(model) = test_model() else {
+    let Some(model) = test_model()? else {
         eprintln!("skipped: LAYERSTREAM_TEST_MODEL not set");
         return Ok(());
     };
@@ -248,18 +256,34 @@ async fn non_streaming_client_disconnect_cancels_generation() -> Result<()> {
 
 #[tokio::test]
 async fn streaming_request_with_full_queue_gets_503() -> Result<()> {
-    let Some(model) = test_model() else {
+    let Some(model) = test_model()? else {
         eprintln!("skipped: LAYERSTREAM_TEST_MODEL not set");
         return Ok(());
     };
     let mut p = start_plugin(&model, &[]).await?;
-    let mut holders = Vec::new();
+    // Launch all 8 streaming holders concurrently so all admission permits saturate together
+    // while request #1 is still prefilling/decoding, rather than waiting sequentially per socket.
+    let body = chat_body(2000, true);
+    let mut holder_tasks = Vec::with_capacity(8);
     for _ in 0..8 {
-        let mut s = post(p.port, "/v1/chat/completions", &chat_body(2000, true)).await?;
-        let _ = read_some(&mut s, 1, Duration::from_millis(250)).await;
-        holders.push(s);
+        let port = p.port;
+        let b = body.clone();
+        holder_tasks.push(tokio::spawn(async move {
+            post(port, "/v1/chat/completions", &b).await
+        }));
     }
-    sleep(Duration::from_secs(1)).await;
+    let mut holders = Vec::with_capacity(8);
+    for h in holder_tasks {
+        holders.push(h.await??);
+    }
+    // Confirm the first holder has started streaming (headers arrived) before probing saturation,
+    // and ensure no holder has prematurely returned EOF.
+    let first_head = read_some(&mut holders[0], 1, Duration::from_secs(10)).await?;
+    assert!(
+        first_head.starts_with("HTTP/1.1 200"),
+        "expected first holder to stream 200 OK, got: {}",
+        first_head.lines().next().unwrap_or("")
+    );
     let mut ninth = post(p.port, "/v1/chat/completions", &chat_body(16, true)).await?;
     let resp = read_to_end(&mut ninth, Duration::from_secs(15)).await?;
     let status = resp.lines().next().unwrap_or("").to_string();

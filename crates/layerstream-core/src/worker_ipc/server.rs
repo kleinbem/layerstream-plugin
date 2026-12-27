@@ -6,7 +6,40 @@ use super::{
     thread,
 };
 
-type CancelState = Arc<Mutex<(HashSet<u64>, HashMap<u64, Arc<AtomicBool>>)>>;
+#[derive(Default)]
+struct CancelRegistry {
+    /// Request IDs currently queued in `work_tx` or executing in `worker_engine_loop`.
+    outstanding: HashSet<u64>,
+    /// Queued/running request IDs that have received a cancellation request.
+    cancelled: HashSet<u64>,
+    /// Live atomic cancel flags for currently executing generation requests.
+    flags: HashMap<u64, Arc<AtomicBool>>,
+}
+
+impl CancelRegistry {
+    fn register_queued(&mut self, req_id: u64) {
+        self.outstanding.insert(req_id);
+    }
+
+    fn request_cancel(&mut self, target_id: u64) {
+        // Ignore late cancels for already-completed operations so state never grows unbounded.
+        if !self.outstanding.contains(&target_id) {
+            return;
+        }
+        self.cancelled.insert(target_id);
+        if let Some(flag) = self.flags.get(&target_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish(&mut self, req_id: u64) {
+        self.outstanding.remove(&req_id);
+        self.cancelled.remove(&req_id);
+        self.flags.remove(&req_id);
+    }
+}
+
+type CancelState = Arc<Mutex<CancelRegistry>>;
 
 /// Child-side entrypoint for an isolated worker subprocess.
 ///
@@ -65,7 +98,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
         send_json_line(&mut w, &json!({"token": token}))?;
     }
 
-    let cancel_state: CancelState = Arc::new(Mutex::new((HashSet::new(), HashMap::new())));
+    let cancel_state: CancelState = Arc::new(Mutex::new(CancelRegistry::default()));
 
     let (work_tx, work_rx) = mpsc::channel::<Option<Value>>();
 
@@ -98,15 +131,14 @@ pub fn run_worker_server(port: u16) -> Result<()> {
                 .and_then(|p| p.get("target_id"))
                 .and_then(Value::as_u64)
             {
-                let mut cs = cancel_state.lock();
-                cs.0.insert(target_id);
-                if let Some(flag) = cs.1.get(&target_id) {
-                    flag.store(true, Ordering::Relaxed);
-                }
+                cancel_state.lock().request_cancel(target_id);
             }
             continue;
         }
+        let req_id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+        cancel_state.lock().register_queued(req_id);
         if work_tx.send(Some(msg)).is_err() {
+            cancel_state.lock().finish(req_id);
             break;
         }
     }
@@ -119,7 +151,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
     }
     {
         let cs = cancel_state.lock();
-        for flag in cs.1.values() {
+        for flag in cs.flags.values() {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -140,8 +172,22 @@ fn worker_engine_loop(
         let _ = send_json_line(&mut w, msg);
     };
 
+    struct RequestCleanupGuard {
+        cancel_state: CancelState,
+        req_id: u64,
+    }
+    impl Drop for RequestCleanupGuard {
+        fn drop(&mut self) {
+            self.cancel_state.lock().finish(self.req_id);
+        }
+    }
+
     while let Ok(Some(cmd)) = work_rx.recv() {
         let req_id = cmd.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let _req_guard = RequestCleanupGuard {
+            cancel_state: Arc::clone(&cancel_state),
+            req_id,
+        };
         let op = cmd
             .get("op")
             .and_then(Value::as_str)
@@ -149,10 +195,7 @@ fn worker_engine_loop(
             .to_string();
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let already_cancelled = {
-            let mut cs = cancel_state.lock();
-            cs.0.remove(&req_id)
-        };
+        let already_cancelled = cancel_state.lock().cancelled.remove(&req_id);
         if already_cancelled {
             if op == "generate_stream" || op == "chat_stream" {
                 send(&json!({"id": req_id, "event": "done", "summary": Value::Null}));
@@ -260,11 +303,13 @@ fn worker_engine_loop(
                             send(&json!({"id": req_id, "ok": true, "result": {}}));
                         }
                         "kv_trim" => {
-                            let pos_min = params
+                            let pos_min_u64 = params
                                 .get("pos_min")
                                 .and_then(Value::as_u64)
-                                .ok_or_else(|| anyhow!("invalid kv_trim 'pos_min'"))?
-                                as i32;
+                                .ok_or_else(|| anyhow!("invalid kv_trim 'pos_min'"))?;
+                            let pos_min = i32::try_from(pos_min_u64).map_err(|_| {
+                                anyhow!("invalid kv_trim 'pos_min' {pos_min_u64} exceeds i32::MAX")
+                            })?;
                             let trimmed = sess.engine.kv_trim(pos_min);
                             send(
                                 &json!({"id": req_id, "ok": true, "result": {"trimmed": trimmed}}),
@@ -307,16 +352,19 @@ fn worker_engine_loop(
                                     .to_string()
                             };
 
+                            // Validate sampling options before registering the cancel flag so
+                            // rejected parameters never allocate or retain cancel state.
+                            let gen_opts = gp.to_generate_options(sess.default_max_draft_tokens)?;
+
                             let cancel_flag = Arc::new(AtomicBool::new(false));
                             {
                                 let mut cs = cancel_state.lock();
-                                if cs.0.remove(&req_id) {
+                                if cs.cancelled.remove(&req_id) {
                                     cancel_flag.store(true, Ordering::Relaxed);
                                 }
-                                cs.1.insert(req_id, Arc::clone(&cancel_flag));
+                                cs.flags.insert(req_id, Arc::clone(&cancel_flag));
                             }
 
-                            let gen_opts = gp.to_generate_options(sess.default_max_draft_tokens)?;
                             let mut collected = String::new();
                             let gen_res = sess.engine.generate_stream_with_cancel(
                                 &prompt,
@@ -337,12 +385,6 @@ fn worker_engine_loop(
                                     true
                                 },
                             );
-
-                            {
-                                let mut cs = cancel_state.lock();
-                                cs.1.remove(&req_id);
-                                cs.0.remove(&req_id);
-                            }
 
                             let summary = gen_res?;
                             sess.last_summary = Some(summary.clone());
@@ -680,7 +722,7 @@ mod tests {
         let srv_handle = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
             let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone")));
-            let cancel_state: CancelState = Arc::new(Mutex::new((HashSet::new(), HashMap::new())));
+            let cancel_state: CancelState = Arc::new(Mutex::new(CancelRegistry::default()));
             let (work_tx, work_rx) = mpsc::channel::<Option<Value>>();
             let eng_w = Arc::clone(&writer);
             let eng_c = Arc::clone(&cancel_state);
@@ -706,15 +748,14 @@ mod tests {
                         .and_then(|p| p.get("target_id"))
                         .and_then(Value::as_u64)
                     {
-                        let mut cs = cancel_state.lock();
-                        cs.0.insert(tid);
-                        if let Some(flag) = cs.1.get(&tid) {
-                            flag.store(true, Ordering::Relaxed);
-                        }
+                        cancel_state.lock().request_cancel(tid);
                     }
                     continue;
                 }
+                let req_id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                cancel_state.lock().register_queued(req_id);
                 if work_tx.send(Some(msg)).is_err() {
+                    cancel_state.lock().finish(req_id);
                     break;
                 }
             }
@@ -906,7 +947,19 @@ mod tests {
             .load_state(&kv_state.to_string_lossy())
             .expect("load_state");
         assert_eq!(loaded, saved);
+        // Oversized kv_trim pos_min exceeding i32::MAX must be rejected rather than truncated.
+        assert!(client.kv_trim(u32::MAX as usize + 1).is_err());
         assert!(client.rpc_internal("bogus_op", json!({}), None).is_err());
+
+        // CancelRegistry ignores cancels for completed/unknown ops and clears state on finish.
+        let mut reg = CancelRegistry::default();
+        reg.request_cancel(77);
+        assert!(reg.cancelled.is_empty());
+        reg.register_queued(77);
+        reg.request_cancel(77);
+        assert!(reg.cancelled.contains(&77));
+        reg.finish(77);
+        assert!(reg.outstanding.is_empty() && reg.cancelled.is_empty() && reg.flags.is_empty());
 
         // Unload cleanly and verify post-unload calls fail.
         client.unload();

@@ -213,6 +213,73 @@ fn download_truncation_progress_callback_and_sha256_mismatch_paths() {
     let err_sha = hf_gguf::ensure_hf_downloaded("hf://Org/BadSha:m.gguf", dir.path()).unwrap_err();
     assert!(format!("{err_sha:#}").contains("SHA-256 mismatch"));
     let _ = h3.join();
+
+    // 4. Empty 0-byte download must be rejected before committing a zero-byte file.
+    let (ep4, h4) = spawn_one_shot_http("200 OK", "");
+    let cache4 = tempfile::tempdir().unwrap();
+    _env.set("HF_ENDPOINT", &ep4);
+    let err4 =
+        hf_gguf::ensure_hf_downloaded("hf://Org/Repo:empty.gguf", cache4.path()).unwrap_err();
+    let _ = h4.join();
+    assert!(format!("{err4:#}").contains("empty download"));
+
+    // 5. `hf://` URIs whose filename contains `=` must not be misparsed as `alias=path`.
+    let cache5 = tempfile::tempdir().unwrap();
+    assert!(
+        hf_gguf::resolve_model_spec_cached_only("hf://Org/Repo:weights=Q4.gguf", cache5.path())
+            .is_none()
+    );
+    let (ep5, h5) = spawn_one_shot_http("200 OK", "GGUF_BYTES");
+    _env.set("HF_ENDPOINT", &ep5);
+    let resolved =
+        hf_gguf::resolve_model_spec("hf://Org/Repo:weights=Q4.gguf", cache5.path()).unwrap();
+    let _ = h5.join();
+    assert!(
+        !resolved.starts_with("hf://"),
+        "expected downloaded local path, got {resolved}"
+    );
+    assert!(
+        hf_gguf::resolve_model_spec_cached_only("hf://Org/Repo:weights=Q4.gguf", cache5.path())
+            .is_some()
+    );
+
+    // 6. Uppercase `.GGUF` shards expand preserving case, and out-of-range indices don't expand.
+    assert_eq!(
+        hf_gguf::expand_gguf_shard_filename("sub/M-00001-of-00002.GGUF"),
+        vec![
+            "sub/M-00001-of-00002.GGUF".to_string(),
+            "sub/M-00002-of-00002.GGUF".to_string(),
+        ]
+    );
+    assert_eq!(
+        hf_gguf::expand_gguf_shard_filename("M-00003-of-00002.gguf"),
+        vec!["M-00003-of-00002.gguf".to_string()]
+    );
+
+    // 7. Pagination exhaustion (>32 pages) returns an explicit error instead of partial candidates.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pag_srv = thread::spawn(move || {
+        for page in 0..32 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = format!(r#"[{{"type":"file","path":"m-{page}.gguf","size":1024}}]"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: <http://{addr}/api/models/Org/Huge/tree/main?cursor={}>; rel=\"next\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                page + 1,
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    _env.set("HF_ENDPOINT", &format!("http://{addr}"));
+    let pag_err = list_hf_gguf_candidates("Org/Huge", "main").unwrap_err();
+    let _ = pag_srv.join();
+    assert!(format!("{pag_err:#}").contains("exceeded"));
 }
 
 #[test]

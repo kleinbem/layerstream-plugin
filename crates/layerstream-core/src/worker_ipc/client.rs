@@ -85,13 +85,25 @@ impl WorkerClient {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn isolated worker '{program}'"))?;
+        struct StartupChildGuard(Option<Child>);
+        impl Drop for StartupChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
 
-        let mut child_stdin = child
-            .stdin
-            .take()
+        let mut child_guard =
+            StartupChildGuard(Some(cmd.spawn().with_context(|| {
+                format!("failed to spawn isolated worker '{program}'")
+            })?));
+
+        let mut child_stdin = child_guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| anyhow!("isolated worker stdin pipe missing"))?;
         writeln!(child_stdin, "{token}").context("failed to write auth token to worker stdin")?;
         child_stdin
@@ -104,12 +116,13 @@ impl WorkerClient {
             match listener.accept() {
                 Ok((s, _addr)) => break s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Ok(Some(status)) = child.try_wait() {
+                    if let Some(child) = child_guard.0.as_mut()
+                        && let Ok(Some(status)) = child.try_wait()
+                    {
+                        child_guard.0 = None;
                         bail!("isolated worker exited during startup (status: {status})");
                     }
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
                         bail!(
                             "timed out waiting for isolated worker to connect on 127.0.0.1:{port}"
                         );
@@ -117,8 +130,6 @@ impl WorkerClient {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Err(e).context("accepting isolated worker connection failed");
                 }
             }
@@ -140,14 +151,13 @@ impl WorkerClient {
         let hello: Value = serde_json::from_str(&hello_line)
             .context("invalid JSON in isolated worker handshake")?;
         if hello.get("token").and_then(Value::as_str) != Some(token.as_str()) {
-            let _ = child.kill();
-            let _ = child.wait();
             bail!("isolated worker auth token mismatch");
         }
         reader.get_ref().set_read_timeout(None)?;
 
+        let child = child_guard.0.take();
         let state = Arc::new(Mutex::new(WorkerState {
-            child: Some(child),
+            child,
             child_stdin: Some(child_stdin),
             sock_writer: Some(stream),
             reader_thread: None,

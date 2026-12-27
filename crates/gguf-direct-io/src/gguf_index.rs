@@ -384,20 +384,23 @@ fn discover_shards(primary: &Path) -> Result<Vec<PathBuf>> {
         return Ok(vec![primary.to_path_buf()]);
     };
 
-    // Detect `prefix-00001-of-0000N.gguf` multi-part naming convention.
-    if let Some(stem) = file_name.strip_suffix(".gguf")
+    // Detect `prefix-00001-of-0000N.gguf` (case-preserving `.gguf` extension) multi-part naming convention.
+    if file_name.len() >= 5
+        && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf")
+        && let (stem, ext) = file_name.split_at(file_name.len() - 5)
         && let Some((prefix_and_idx, total_str)) = stem.rsplit_once("-of-")
         && total_str.len() == 5
         && let Ok(total) = total_str.parse::<u32>()
         && total > 1
         && let Some((prefix, idx_str)) = prefix_and_idx.rsplit_once('-')
         && idx_str.len() == 5
-        && idx_str.parse::<u32>().is_ok()
+        && let Ok(shard_idx) = idx_str.parse::<u32>()
+        && (1..=total).contains(&shard_idx)
     {
         let parent = primary.parent().unwrap_or_else(|| Path::new("."));
         let mut shards = Vec::with_capacity(total as usize);
         for idx in 1..=total {
-            let candidate = parent.join(format!("{prefix}-{idx:05}-of-{total:05}.gguf"));
+            let candidate = parent.join(format!("{prefix}-{idx:05}-of-{total:05}{ext}"));
             if !candidate.is_file() {
                 return Err(GgufIoError::InvalidFormat(format!(
                     "missing multi-part GGUF shard: {}",

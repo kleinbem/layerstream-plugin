@@ -53,7 +53,8 @@ async fn unload_model(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    if let Some(err) = state.loading_error() {
+    let (loading_status, loading_error) = state.loading_snapshot();
+    if let Some(err) = loading_error {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -65,7 +66,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         )
             .into_response();
     }
-    if let Some(status) = state.loading_status() {
+    if let Some(status) = loading_status {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -123,13 +124,14 @@ pub(crate) fn resolve_model(
     state: &AppState,
     requested: Option<&str>,
 ) -> std::result::Result<ModelEntry, Box<Response>> {
-    if let Some(err) = state.loading_error() {
+    let (loading_status, loading_error) = state.loading_snapshot();
+    if let Some(err) = loading_error {
         return Err(Box::new(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("background model download failed: {err}"),
         )));
     }
-    if let Some(status) = state.loading_status() {
+    if let Some(status) = loading_status {
         return Err(Box::new(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("model is still downloading: {status}"),

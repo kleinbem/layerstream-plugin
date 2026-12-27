@@ -256,18 +256,21 @@ pub fn expand_gguf_shard_filename(filename: &str) -> Vec<String> {
         None => (None, filename),
     };
 
-    if let Some(stem) = file_name.strip_suffix(".gguf")
+    if file_name.len() >= 5
+        && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf")
+        && let (stem, ext) = file_name.split_at(file_name.len() - 5)
         && let Some((prefix_and_idx, total_str)) = stem.rsplit_once("-of-")
         && total_str.len() == 5
         && let Ok(total) = total_str.parse::<u32>()
         && total > 1
         && let Some((prefix, idx_str)) = prefix_and_idx.rsplit_once('-')
         && idx_str.len() == 5
-        && idx_str.parse::<u32>().is_ok()
+        && let Ok(shard_idx) = idx_str.parse::<u32>()
+        && (1..=total).contains(&shard_idx)
     {
         return (1..=total)
             .map(|idx| {
-                let shard_file = format!("{prefix}-{idx:05}-of-{total:05}.gguf");
+                let shard_file = format!("{prefix}-{idx:05}-of-{total:05}{ext}");
                 match dir_prefix {
                     Some(d) => format!("{d}/{shard_file}"),
                     None => shard_file,
@@ -463,17 +466,17 @@ pub fn is_path_or_hf_cached(spec: &str, cache_root: &Path) -> bool {
 
 /// Cache-only counterpart to `resolve_model_spec`; returns `None` if an `hf://` target is uncached.
 pub fn resolve_model_spec_cached_only(spec: &str, cache_root: &Path) -> Option<String> {
+    if spec.starts_with(HF_PREFIX) {
+        let local = resolve_hf_cached_only(spec, cache_root)?;
+        return Some(local.to_string_lossy().into_owned());
+    }
+
     if let Some((alias, target)) = spec.split_once('=') {
         if target.starts_with(HF_PREFIX) {
             let local = resolve_hf_cached_only(target, cache_root)?;
             return Some(format!("{alias}={}", local.display()));
         }
         return Some(spec.to_string());
-    }
-
-    if spec.starts_with(HF_PREFIX) {
-        let local = resolve_hf_cached_only(spec, cache_root)?;
-        return Some(local.to_string_lossy().into_owned());
     }
 
     Some(spec.to_string())
@@ -491,17 +494,17 @@ pub fn resolve_path_or_hf_cached_only(spec: &str, cache_root: &Path) -> Option<P
 /// Resolves a `--model` argument (`path`, `alias=path`, `hf://...`, or `alias=hf://...`).
 /// Local paths pass through unchanged; `hf://` URIs are pulled into `cache_root` if missing.
 pub fn resolve_model_spec(spec: &str, cache_root: &Path) -> Result<String> {
+    if spec.starts_with(HF_PREFIX) {
+        let local = ensure_hf_downloaded(spec, cache_root)?;
+        return Ok(local.to_string_lossy().into_owned());
+    }
+
     if let Some((alias, target)) = spec.split_once('=') {
         if target.starts_with(HF_PREFIX) {
             let local = ensure_hf_downloaded(target, cache_root)?;
             return Ok(format!("{alias}={}", local.display()));
         }
         return Ok(spec.to_string());
-    }
-
-    if spec.starts_with(HF_PREFIX) {
-        let local = ensure_hf_downloaded(spec, cache_root)?;
-        return Ok(local.to_string_lossy().into_owned());
     }
 
     Ok(spec.to_string())
@@ -1373,6 +1376,18 @@ fn download_with_resume(
         return Err(HfError::DownloadFailed(format!(
             "truncated download for hf://{}:{} (got {} bytes, expected {})",
             spec.repo_id, spec.filename, downloaded, expected
+        )));
+    }
+
+    if downloaded == 0 {
+        if tty_stderr {
+            eprintln!();
+        }
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&meta_path);
+        return Err(HfError::DownloadFailed(format!(
+            "empty download (0 bytes) for hf://{}:{}",
+            spec.repo_id, spec.filename
         )));
     }
 

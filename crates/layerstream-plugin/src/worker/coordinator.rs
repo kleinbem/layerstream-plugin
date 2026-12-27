@@ -117,8 +117,7 @@ pub struct WorkerCoordinator {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) registry: Arc<RwLock<ModelRegistry>>,
     registry_generation: Arc<AtomicU64>,
-    loading_status: Arc<RwLock<Option<String>>>,
-    loading_error: Arc<RwLock<Option<String>>>,
+    loading: Arc<RwLock<(Option<String>, Option<String>)>>,
     pub(crate) shutdown: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     pub(crate) worker: Arc<AsyncMutex<Option<RunningWorker>>>,
@@ -150,8 +149,7 @@ impl WorkerCoordinator {
             config: Arc::new(config),
             registry,
             registry_generation: Arc::new(AtomicU64::new(0)),
-            loading_status: Arc::new(RwLock::new(None)),
-            loading_error: Arc::new(RwLock::new(None)),
+            loading: Arc::new(RwLock::new((None, None))),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             worker: worker.clone(),
@@ -190,24 +188,17 @@ impl WorkerCoordinator {
     }
 
     pub fn set_loading_status(&self, status: Option<String>) {
-        *self.loading_status.write() = status;
-    }
-
-    pub fn set_loading_error(&self, err: Option<String>) {
-        *self.loading_error.write() = err;
+        self.loading.write().0 = status;
     }
 
     pub fn set_loading_failed(&self, err: String) {
-        self.set_loading_error(Some(err));
-        self.set_loading_status(None);
+        let mut guard = self.loading.write();
+        guard.1 = Some(err);
+        guard.0 = None;
     }
 
-    pub fn loading_status(&self) -> Option<String> {
-        self.loading_status.read().clone()
-    }
-
-    pub fn loading_error(&self) -> Option<String> {
-        self.loading_error.read().clone()
+    pub fn loading_snapshot(&self) -> (Option<String>, Option<String>) {
+        self.loading.read().clone()
     }
 
     pub fn request_shutdown(&self) {
@@ -216,10 +207,10 @@ impl WorkerCoordinator {
     }
 
     pub(crate) async fn wait_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        let mut rx = self.shutdown_tx.subscribe();
         let _ = rx.wait_for(|&shutting_down| shutting_down).await;
     }
 

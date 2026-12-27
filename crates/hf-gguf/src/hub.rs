@@ -391,6 +391,11 @@ pub fn list_hf_gguf_candidates(repo_id: &str, revision: &str) -> Result<Vec<HfGg
             next_url = Some(nu);
         }
     }
+    if next_url.is_some() {
+        return Err(HfError::Http(format!(
+            "Hugging Face tree listing for {repo_id}@{revision} exceeded {MAX_TREE_PAGES} pages"
+        )));
+    }
     Ok(group_gguf_tree_entries(&all_entries))
 }
 
