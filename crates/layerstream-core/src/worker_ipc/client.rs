@@ -117,6 +117,9 @@ impl WorkerClient {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        // Bound blocking socket writes so a wedged worker cannot hold `send_lock`/`WorkerState`
+        // indefinitely and block `unload()` or `cancel()` from reaching the kill deadline.
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut hello_line = String::new();
@@ -265,8 +268,11 @@ impl WorkerClient {
                         if let Some(ref cb) = on_progress
                             && let Some(p_val) = msg.get("progress")
                             && let Ok(p) = serde_json::from_value::<DownloadProgress>(p_val.clone())
+                            && let Err(cb_err) = cb(&p)
                         {
-                            let _ = cb(&p);
+                            let mut st = self.state.lock();
+                            st.pending_rpc.remove(&req_id);
+                            return Err(cb_err.into());
                         }
                         continue;
                     }
@@ -484,6 +490,7 @@ impl WorkerClient {
             let mut st = self.state.lock();
             st.loaded = false;
             if let Some(mut sock) = st.sock_writer.take() {
+                let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ =
                     send_json_line(&mut sock, &json!({"id": 0, "op": "shutdown", "params": {}}));
                 let _ = sock.shutdown(std::net::Shutdown::Both);

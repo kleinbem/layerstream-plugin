@@ -1385,3 +1385,45 @@ fn cpp_profile_moe_split_on_topk_and_vram_auto_cpu_paths() {
         std::env::remove_var("LAYERSTREAM_MOE_SPLIT_ON_TOPK");
     }
 }
+
+#[test]
+fn public_eval_syncs_cached_kv_tokens_and_rejects_gap_save_state() {
+    let gguf = write_synthetic_mixed_dense_moe_gguf();
+    let mut cfg = EngineConfig::streaming(gguf.path());
+    cfg.n_ctx = 128;
+    cfg.n_batch = 32;
+    cfg.n_threads = 1;
+    cfg.use_gpu = false;
+    cfg.prefer_direct_io = false;
+    cfg.resident_layers = Some(0);
+
+    let mut engine = StreamEngine::open(&cfg).expect("open streaming engine");
+    let toks = engine.tokenize("a b c", true, false).expect("tokenize");
+    assert!(toks.len() >= 2);
+
+    let next = engine.eval_greedy(&toks, 0).expect("eval_greedy");
+    assert_eq!(engine.cached_kv_len(), toks.len());
+
+    let state_path =
+        std::env::temp_dir().join(format!("layerstream-eval-sync-{}.bin", std::process::id()));
+    let saved = engine
+        .save_state(&state_path)
+        .expect("save_state after eval_greedy");
+    assert_eq!(saved, toks.len());
+
+    // Contiguous follow-up evaluation extends tracked KV tokens and is preserved by save_state.
+    let _next2 = engine
+        .eval_greedy(&[next], toks.len() as i32)
+        .expect("contiguous eval_greedy");
+    assert_eq!(engine.cached_kv_len(), toks.len() + 1);
+    let saved2 = engine
+        .save_state(&state_path)
+        .expect("save_state after contiguous eval_greedy");
+    assert_eq!(saved2, toks.len() + 1);
+    let _ = std::fs::remove_file(&state_path);
+
+    // Non-contiguous gap is rejected by llama.cpp without corrupting tracked KV length.
+    let gap_pos = (toks.len() + 4) as i32;
+    assert!(engine.eval_greedy(&[toks[0]], gap_pos).is_err());
+    assert_eq!(engine.cached_kv_len(), toks.len() + 1);
+}

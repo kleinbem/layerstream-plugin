@@ -190,6 +190,27 @@ impl<E: Send + 'static> Residency<E> {
         true
     }
 
+    /// Bounded variant of [`Self::evict_now`]: waits at most `timeout` for an in-flight
+    /// model load or request holding the residency slot before returning `Err(Elapsed)`.
+    /// Preserves ownership of any still-loading engine when the deadline expires.
+    pub async fn evict_now_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
+        let mut guard = tokio::time::timeout(timeout, self.slot.clone().lock_owned()).await?;
+        let Some(evicted) = guard.take() else {
+            return Ok(false);
+        };
+        let loaded = self.loaded.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(evicted);
+            loaded.store(false, Ordering::SeqCst);
+            drop(guard);
+        })
+        .await;
+        Ok(true)
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.loaded.load(Ordering::SeqCst)
     }
@@ -280,6 +301,28 @@ mod tests {
         assert!(res.is_loaded());
         assert!(res.evict_idle(Instant::now() + Duration::from_secs(15)));
         tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!res.is_loaded());
+    }
+
+    #[tokio::test]
+    async fn evict_now_with_timeout_bounds_wait_while_lease_is_held() {
+        let res: Residency<u32> = Residency::new(Duration::from_secs(10), 2);
+        {
+            let mut lease = res.acquire().await.unwrap();
+            lease.get_or_load("m1", || Ok(99)).unwrap();
+            assert!(
+                res.evict_now_with_timeout(Duration::from_millis(25))
+                    .await
+                    .is_err(),
+                "evict_now_with_timeout must time out while lease is held"
+            );
+            assert!(res.is_loaded());
+        }
+        assert!(
+            res.evict_now_with_timeout(Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
         assert!(!res.is_loaded());
     }
 }

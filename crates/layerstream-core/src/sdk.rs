@@ -196,11 +196,13 @@ impl LoadedSession {
         cfg.resident_layers = opts.resident_layers;
         cfg.vram_budget_bytes = if opts.vram_budget_bytes > 0
             && let Some(ref dp) = draft_path
-            && let Ok(meta) = std::fs::metadata(dp)
+            && let Ok(draft_bytes) = GgufIndex::open(dp)
+                .map(|idx| idx.meta.total_file_bytes)
+                .or_else(|_| std::fs::metadata(dp).map(|m| m.len()))
         {
-            // Reserve the loaded draft checkpoint size out of an explicit target VRAM budget
-            // so target + draft residency stays within the caller's requested ceiling.
-            opts.vram_budget_bytes.saturating_sub(meta.len())
+            // Reserve the complete draft checkpoint size (all shards) out of an explicit target
+            // VRAM budget so target + draft residency stays within the caller's requested ceiling.
+            opts.vram_budget_bytes.saturating_sub(draft_bytes)
         } else {
             opts.vram_budget_bytes
         };

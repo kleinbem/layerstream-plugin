@@ -8,6 +8,11 @@ impl StreamEngine {
     /// (allowing instant ~20 ms prefix restore on future runs without re-streaming prompt layers).
     /// Returns the number of KV tokens saved.
     pub fn save_state(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        if !self.kv_tokens_known {
+            bail!(
+                "cannot save KV state: committed token sequence is unknown after non-contiguous evaluation"
+            );
+        }
         let path_ref = path.as_ref();
         let parent_dir = path_ref
             .parent()
@@ -121,6 +126,7 @@ impl StreamEngine {
         };
         if rc != 0 {
             self.cached_kv_tokens.clear();
+            self.kv_tokens_known = true;
             // SAFETY: C++ FFI wrote a NUL-terminated string into `err_buf` / `name_buf` or passed a valid C string pointer.
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
@@ -129,6 +135,7 @@ impl StreamEngine {
         }
         tokens_out.truncate(n_loaded.min(cap));
         self.cached_kv_tokens = tokens_out;
+        self.kv_tokens_known = true;
         Ok(self.cached_kv_tokens.len())
     }
 }

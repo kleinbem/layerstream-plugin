@@ -34,6 +34,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_greedy failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok(next)
     }
 
@@ -88,6 +89,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_sample failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok(next)
     }
 
@@ -116,6 +118,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_verify_greedy failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok(out)
     }
 
@@ -174,6 +177,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_verify_sample failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok((accepted.max(0) as usize, next_tok))
     }
 
@@ -228,6 +232,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_with_grammar failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok(next)
     }
 
@@ -277,6 +282,7 @@ impl StreamEngine {
                 .into_owned();
             bail!("eval_verify_with_grammar failed (rc={rc}): {msg}");
         }
+        self.record_evaluated_kv(tokens, pos_start);
         Ok((accepted.max(0) as usize, next_tok))
     }
 
@@ -289,10 +295,14 @@ impl StreamEngine {
         };
         opts.sample.temperature = 0.0;
         let mut out = Vec::with_capacity(max_tokens);
-        self.generate_stream(prompt, &opts, None, |tok, _piece| {
-            out.push(tok);
-            true
-        })?;
+        self.generate_stream_inner(
+            prompt,
+            &opts,
+            None,
+            None,
+            |tok| out.push(tok),
+            |_tok, _piece| true,
+        )?;
         Ok(out)
     }
 
@@ -318,11 +328,27 @@ impl StreamEngine {
         &mut self,
         prompt: &str,
         opts: &GenerateOptions,
+        draft_proposer: Option<&mut DraftModelProposer>,
+        cancel: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<GenerateSummary>
+    where
+        F: FnMut(i32, &str) -> bool,
+    {
+        self.generate_stream_inner(prompt, opts, draft_proposer, cancel, |_| {}, on_token)
+    }
+
+    fn generate_stream_inner<T, F>(
+        &mut self,
+        prompt: &str,
+        opts: &GenerateOptions,
         mut draft_proposer: Option<&mut DraftModelProposer>,
         cancel: Option<&AtomicBool>,
+        mut on_token_id: T,
         mut on_token: F,
     ) -> Result<GenerateSummary>
     where
+        T: FnMut(i32),
         F: FnMut(i32, &str) -> bool,
     {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -498,6 +524,7 @@ impl StreamEngine {
             completion_tokens += 1;
             history.push(next_tok);
             last_emitted_tok = next_tok;
+            on_token_id(next_tok);
             let (safe_emit, hit_stop_seq) = stop_filter.push(&piece);
             if (!safe_emit.is_empty()
                 || (opts.stop.is_empty() && piece.is_empty() && raw_bytes.is_empty()))
@@ -652,6 +679,7 @@ impl StreamEngine {
                         completion_tokens += 1;
                         history.push(d_tok);
                         last_emitted_tok = d_tok;
+                        on_token_id(d_tok);
                         let (safe_emit, hit_stop_seq) = stop_filter.push(&d_piece);
                         if (!safe_emit.is_empty()
                             || (opts.stop.is_empty() && d_piece.is_empty() && d_bytes.is_empty()))

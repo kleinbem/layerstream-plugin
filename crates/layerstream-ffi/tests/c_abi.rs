@@ -431,6 +431,74 @@ fn engine_end_to_end_c_abi_lifecycle() {
     assert_eq!(seen, 1);
     assert!(stream_sum["completion_tokens"].as_u64().unwrap() >= 1);
 
+    // Re-entrant call on the same engine from inside its token callback must return NULL with
+    // a busy error instead of deadlocking.
+    struct ReentryCtx {
+        engine: *mut layerstream_ffi::LayerStreamEngine,
+        reentrant_was_null: bool,
+        err_msg: String,
+        free_err_msg: String,
+    }
+    extern "C" fn reentrant_stats_cb(
+        _chunk: *const c_char,
+        _len: usize,
+        user_data: *mut c_void,
+    ) -> bool {
+        let ctx = unsafe { &mut *(user_data as *mut ReentryCtx) };
+        let stats_ptr = unsafe { layerstream_engine_stats_json(ctx.engine) };
+        ctx.reentrant_was_null = stats_ptr.is_null();
+        if !stats_ptr.is_null() {
+            unsafe { layerstream_string_free(stats_ptr) };
+        }
+        let err_ptr = layerstream_last_error();
+        if !err_ptr.is_null() {
+            ctx.err_msg = unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+        }
+        // Re-entrant free must be refused rather than causing UB/deadlock.
+        unsafe { layerstream_engine_free(ctx.engine) };
+        let free_err_ptr = layerstream_last_error();
+        if !free_err_ptr.is_null() {
+            ctx.free_err_msg = unsafe { CStr::from_ptr(free_err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+        }
+        false
+    }
+    let mut rctx = ReentryCtx {
+        engine,
+        reentrant_was_null: false,
+        err_msg: String::new(),
+        free_err_msg: String::new(),
+    };
+    let reentry_sum: JsonValue = serde_json::from_str(&take_c_string(unsafe {
+        layerstream_engine_generate_stream(
+            engine,
+            prompt.as_ptr(),
+            gen_opts.as_ptr(),
+            ptr::null(),
+            Some(reentrant_stats_cb),
+            (&mut rctx as *mut ReentryCtx).cast::<c_void>(),
+        )
+    }))
+    .unwrap();
+    assert!(reentry_sum["completion_tokens"].as_u64().unwrap() >= 1);
+    assert!(
+        rctx.reentrant_was_null,
+        "re-entrant stats call inside token callback must fail instead of deadlocking"
+    );
+    assert!(
+        rctx.err_msg.contains("busy") || rctx.err_msg.contains("re-entrant"),
+        "unexpected re-entry error message: {}",
+        rctx.err_msg
+    );
+    assert!(
+        rctx.free_err_msg.contains("busy") || rctx.free_err_msg.contains("cannot free"),
+        "unexpected re-entrant free error message: {}",
+        rctx.free_err_msg
+    );
+
     // Pre-cancelled CancelToken returns finish_reason == "cancelled"
     let tok = layerstream_cancel_token_new();
     unsafe { layerstream_cancel_token_cancel(tok) };
@@ -450,18 +518,25 @@ fn engine_end_to_end_c_abi_lifecycle() {
     .unwrap();
     assert!(chat_out["parsed"].is_object());
 
+    let mut chat_rctx = ReentryCtx {
+        engine,
+        reentrant_was_null: false,
+        err_msg: String::new(),
+        free_err_msg: String::new(),
+    };
     let chat_stream_sum: JsonValue = serde_json::from_str(&take_c_string(unsafe {
         layerstream_engine_chat_stream(
             engine,
             msgs.as_ptr(),
             gen_opts.as_ptr(),
             ptr::null(),
-            None,
-            ptr::null_mut(),
+            Some(reentrant_stats_cb),
+            (&mut chat_rctx as *mut ReentryCtx).cast::<c_void>(),
         )
     }))
     .unwrap();
     assert!(chat_stream_sum["prompt_tokens"].as_u64().unwrap() >= 1);
+    assert!(chat_rctx.reentrant_was_null);
 
     // KV trim, save_state, load_state, kv_clear
     let state_path = TempPath(

@@ -1123,3 +1123,64 @@ fn fuzz_random_schema_asts_never_panic() {
         }
     }
 }
+
+#[test]
+fn rejects_unguarded_allof_ref_cycle_and_exponential_union_distribution() {
+    // CWE-674: `{"allOf":[{},{"$ref":"#"}]}` must fail cleanly instead of overflowing stack.
+    let cycle: Value = serde_json::json!({
+        "allOf": [{}, { "$ref": "#" }]
+    });
+    let err = json_schema_to_gbnf(&cycle).unwrap_err();
+    assert!(
+        err.to_string().contains("cycle") || err.to_string().contains("depth"),
+        "unexpected error for allOf cycle: {err}"
+    );
+
+    // CWE-400: 24 copies of `{"anyOf":[{},{}]}` inside `allOf` must hit the intersection
+    // complexity budget rather than allocating 2^24 branches.
+    let mut anyof_items = Vec::with_capacity(24);
+    for _ in 0..24 {
+        anyof_items.push(serde_json::json!({ "anyOf": [{}, {}] }));
+    }
+    let anyof_blowup = serde_json::json!({ "allOf": anyof_items });
+    let err = json_schema_to_gbnf(&anyof_blowup).unwrap_err();
+    assert!(
+        err.to_string().contains("complexity budget"),
+        "unexpected error for anyOf blowup: {err}"
+    );
+
+    // Same for `oneOf` distribution (24 orthogonal boolean-choice keys -> 2^24 branches).
+    let mut oneof_items = Vec::with_capacity(24);
+    for idx in 0..24 {
+        let key = format!("k{idx}");
+        oneof_items.push(serde_json::json!({
+            "oneOf": [
+                { "type": "object", "properties": { &key: { "const": 1 } }, "required": [&key] },
+                { "type": "object", "properties": { &key: { "const": 2 } }, "required": [&key] }
+            ]
+        }));
+    }
+    let oneof_blowup = serde_json::json!({ "allOf": oneof_items });
+    let err = json_schema_to_gbnf(&oneof_blowup).unwrap_err();
+    assert!(
+        err.to_string().contains("complexity budget"),
+        "unexpected error for oneOf blowup: {err}"
+    );
+
+    // Guarded object recursion under `allOf` must still compile cleanly.
+    let guarded: Value = serde_json::json!({
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "val": { "type": "integer" },
+                    "next": { "anyOf": [{ "$ref": "#" }, { "type": "null" }] }
+                },
+                "required": ["val", "next"],
+                "additionalProperties": false
+            }
+        ]
+    });
+    let gbnf = json_schema_to_gbnf(&guarded).expect("guarded recursion must still compile");
+    assert_all_gbnf_rules_defined(&gbnf);
+}

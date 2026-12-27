@@ -90,6 +90,9 @@ fn prepare_llama_source(llama_dir: &Path) -> (PathBuf, String) {
     for patch in &patch_files {
         println!("cargo:rerun-if-changed={}", patch.display());
         let status = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CEILING_DIRECTORIES", &out_dir)
             .arg("apply")
             .arg("--whitespace=nowarn")
             .arg(patch)

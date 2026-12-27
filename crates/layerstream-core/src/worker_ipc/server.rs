@@ -77,6 +77,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    let mut received_shutdown = false;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -88,6 +89,7 @@ pub fn run_worker_server(port: u16) -> Result<()> {
         };
         let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
         if op == "shutdown" {
+            received_shutdown = true;
             break;
         }
         if op == "cancel" {
@@ -109,7 +111,12 @@ pub fn run_worker_server(port: u16) -> Result<()> {
         }
     }
 
-    clean_shutdown.store(true, Ordering::Release);
+    // Only suppress the parent-death watchdog on an explicit `shutdown` request.
+    // Unexpected TCP EOF / read errors during an in-flight `open` must leave the
+    // watchdog active so orphaned workers exit cleanly instead of continuing to load.
+    if received_shutdown {
+        clean_shutdown.store(true, Ordering::Release);
+    }
     {
         let cs = cancel_state.lock();
         for flag in cs.1.values() {

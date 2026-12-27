@@ -102,6 +102,9 @@ char *layerstream_engine_generate(
 /**
  * Run streaming text generation, invoking @p cb for each UTF-8 token piece.
  *
+ * Re-entrant calls on the same @p engine from inside @p cb fail with a busy
+ * error instead of deadlocking.
+ *
  * @return JSON summary object on completion, or NULL on error.
  */
 char *layerstream_engine_generate_stream(
@@ -129,6 +132,9 @@ char *layerstream_engine_chat(
 /**
  * Run streaming chat completion, invoking @p cb for each UTF-8 token piece.
  *
+ * Re-entrant calls on the same @p engine from inside @p cb fail with a busy
+ * error instead of deadlocking.
+ *
  * @return JSON summary object on completion, or NULL on error.
  */
 char *layerstream_engine_chat_stream(
@@ -146,10 +152,10 @@ int layerstream_engine_kv_clear(LayerStreamEngine *engine);
 /** Trim KV cache from pos_min onward. Returns 1 if trimmed, 0 if no-op, -1 on error. */
 int layerstream_engine_kv_trim(LayerStreamEngine *engine, int32_t pos_min);
 
-/** Save KV cache state to @p path. Returns bytes written (>= 0) on success, -1 on error. */
+/** Save KV cache state to @p path. Returns committed token count (>= 0) on success, -1 on error. */
 int64_t layerstream_engine_save_state(LayerStreamEngine *engine, const char *path);
 
-/** Load KV cache state from @p path. Returns bytes read (>= 0) on success, -1 on error. */
+/** Load KV cache state from @p path. Returns restored token count (>= 0) on success, -1 on error. */
 int64_t layerstream_engine_load_state(LayerStreamEngine *engine, const char *path);
 
 #ifdef __cplusplus

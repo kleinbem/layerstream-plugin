@@ -1,7 +1,8 @@
 use super::{
     Arc, BTreeMap, DEFAULT_HF_ENDPOINT, Deserialize, DownloadProgress, Duration, HF_PREFIX,
     HfError, HfSpec, PathBuf, ProgressCallback, Result, Serialize, default_cache_dir,
-    ensure_hf_downloaded_with_progress, fmt, fs, load_hf_token, url_origin,
+    encode_url_path_component, ensure_hf_downloaded_with_progress, fmt, fs, load_hf_token,
+    should_send_auth, url_origin, validate_revision,
 };
 
 /// Parses a Hugging Face repository reference (`org/repo`, `org/repo@rev`,
@@ -19,7 +20,7 @@ pub fn parse_repo_and_revision(
         .trim_matches('/');
 
     let (body, at_rev) = match stripped.rsplit_once('@') {
-        Some((b, r)) if !r.is_empty() && !r.contains('/') => (b, Some(r.to_string())),
+        Some((b, r)) if !r.is_empty() => (b, Some(r.to_string())),
         _ => (stripped, None),
     };
 
@@ -36,6 +37,7 @@ pub fn parse_repo_and_revision(
         .map(str::to_string)
         .or(at_rev)
         .unwrap_or_else(|| "main".to_string());
+    validate_revision(&rev)?;
     Ok((format!("{org}/{repo}"), rev))
 }
 
@@ -325,11 +327,12 @@ pub fn list_hf_gguf_candidates(repo_id: &str, revision: &str) -> Result<Vec<HfGg
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_string());
+    validate_revision(revision)?;
     let initial_url = format!(
         "{}/api/models/{}/tree/{}?recursive=true",
         endpoint.trim_end_matches('/'),
         repo_id,
-        revision
+        encode_url_path_component(revision)
     );
     let initial_origin = url_origin(&initial_url);
 
@@ -354,7 +357,7 @@ pub fn list_hf_gguf_candidates(repo_id: &str, revision: &str) -> Result<Vec<HfGg
         };
         let mut req = agent.get(&url).header("User-Agent", "layerstream-plugin");
         if let Some(ref tok) = token
-            && url_origin(&url) == initial_origin
+            && should_send_auth(&url, &initial_origin)
         {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
