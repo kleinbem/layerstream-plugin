@@ -108,6 +108,25 @@ fn hub_tilde_cache_expansion_auth_header_and_invalid_json_paths() {
     assert_eq!(repo_id, "Org/Repo");
     assert_eq!(slash_rev, "feature/foo");
 
+    // Malformed percent-encoded or traversal revisions must be rejected cleanly.
+    for bad in [
+        "hf://Org/Repo/resolve/refs%2/model.gguf",
+        "hf://Org/Repo/resolve/refs%ZZ/model.gguf",
+        "hf://Org/Repo/resolve/refs%FF/model.gguf",
+        "hf://Org/Repo/resolve/refs%\u{00e9}/model.gguf",
+        "hf://Org/Repo:model.gguf@refs//pr/1",
+        "hf://Org/Repo:model.gguf@/refs/pr/1",
+        "hf://Org/Repo:model.gguf@refs/pr/1/",
+        "hf://Org/Repo:model.gguf@refs/./1",
+        "hf://Org/Repo:model.gguf@refs/../1",
+        "hf://Org/Repo:model.gguf@refs:pr",
+    ] {
+        assert!(
+            HfSpec::parse(bad).is_err(),
+            "expected invalid revision spec to fail: {bad}"
+        );
+    }
+
     let missing = resolve_pretrained_model(
         "/definitely/missing/local-model.gguf",
         &PretrainedResolveOptions::default(),

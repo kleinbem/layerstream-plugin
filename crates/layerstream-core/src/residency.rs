@@ -324,5 +324,10 @@ mod tests {
                 .unwrap()
         );
         assert!(!res.is_loaded());
+        assert!(
+            !res.evict_now_with_timeout(Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
     }
 }
