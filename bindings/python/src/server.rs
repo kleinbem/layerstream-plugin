@@ -7,8 +7,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+
+use crate::LayerStreamError;
 
 use layerstream_core::{KvCacheType, StreamEngine, hf};
 use layerstream_server::{AppState, ModelRegistry, ServerConfig, serve_with_state_until};
@@ -368,8 +370,8 @@ pub(crate) fn start_server(
 
     let (bound_host, bound_port, app_state) = py
         .detach(move || ready_rx.recv())
-        .map_err(|_| PyRuntimeError::new_err("server startup thread exited unexpectedly"))?
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+        .map_err(|_| LayerStreamError::new_err("server startup thread exited unexpectedly"))?
+        .map_err(|e| LayerStreamError::new_err(format!("{e:#}")))?;
 
     Ok(ServerHandle {
         host: bound_host,

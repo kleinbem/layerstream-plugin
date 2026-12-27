@@ -119,11 +119,15 @@ class _FakeBackend:
         self.unloaded = True
 
     def generate(self, prompt: str, **kwargs: Any) -> Any:
+        if kwargs.get("stream") and isinstance(self._gen_reply, str):
+            return _FakeTokenStream([self._gen_reply], summary=self._summary)
         if kwargs.get("return_summary"):
             return self._gen_reply, self._summary
         return self._gen_reply
 
     def chat(self, messages: Sequence[Mapping[str, Any]], **kwargs: Any) -> Any:
+        if kwargs.get("stream") and isinstance(self._chat_reply, str):
+            return _FakeTokenStream([self._chat_reply], summary=self._summary)
         if kwargs.get("return_summary"):
             return self._chat_reply, self._summary
         return self._chat_reply
@@ -553,6 +557,10 @@ async def test_openai_streams_model_manager_and_fallback_engines(
         "from_pretrained",
         classmethod(lambda cls, *a, **kw: _LS.AutoModel(lazy_backend, isolated_worker=False)),
     )
+    # Sync OpenAI.completions.create exercises AutoModel._generate_with_summary
+    sync_comp = ls_openai.OpenAI(model=_LS.AutoModel(lazy_backend, isolated_worker=False))
+    assert sync_comp.completions.create(prompt="hi").choices[0].text == "world"
+
     async with ls_openai.AsyncOpenAI() as aclient:
         c_out = await aclient.chat.completions.create(
             model="lazy-spec",

@@ -8,7 +8,7 @@ High-level crate map, runtime boundaries, and navigation guide for `layerstream-
 flowchart LR
   Clients["OpenAI HTTP Clients / Mesh-LLM v3"] --> Plugin["crates/layerstream-plugin (CLI + WorkerCoordinator)"]
   Plugin -->|"isolated worker child (0 MB idle VRAM)"| Server["crates/layerstream-server (Axum HTTP/SSE)"]
-  PySDK["bindings/python (PyO3 abi3-py315)"] --> Core["crates/layerstream-core (Engine, Sampler, Speculator, Residency)"]
+  PySDK["bindings/python (PyO3 abi3-py312)"] --> Core["crates/layerstream-core (Engine, Sampler, Speculator, Residency)"]
   NodeSDK["bindings/node (napi9 ESM)"] --> Core
   CABI["crates/layerstream-ffi (C11/C++ ABI)"] --> Core
   Server --> Core
@@ -29,7 +29,7 @@ flowchart LR
 | `crates/layerstream-ffi/` | C ABI (`cdylib` + `staticlib`) and C11/C++ header wrapping `layerstream-core`. | `crates/layerstream-ffi/src/lib.rs`, `crates/layerstream-ffi/include/layerstream.h` |
 | `crates/layerstream-server/` | Axum OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/unload`, `/v1/chat/completions`, `/v1/completions`), model registry, and constant-time auth middleware. | `crates/layerstream-server/src/lib.rs`, `crates/layerstream-server/src/routes/`, `crates/layerstream-server/src/registry.rs`, `crates/layerstream-server/src/parse.rs` |
 | `crates/layerstream-plugin/` | Standalone CLI (`serve`, `plugin`, `check`, `pull`, `inspect`, `recommend`, `tune`), Mesh-LLM v3 plugin adapter, and process-isolated `WorkerCoordinator`. | `crates/layerstream-plugin/src/main.rs`, `crates/layerstream-plugin/src/worker/`, `crates/layerstream-plugin/src/mesh_adapter.rs`, `crates/layerstream-plugin/src/config.rs` |
-| `bindings/python/` | PyO3 (`abi3-py315`) Python SDK and OpenAI drop-in client (excluded from root Cargo workspace; synced version). | `bindings/python/src/lib.rs`, `bindings/python/python/layerstream/__init__.py` |
+| `bindings/python/` | PyO3 (`abi3-py312`) Python SDK and OpenAI drop-in client (excluded from root Cargo workspace; synced version). | `bindings/python/src/lib.rs`, `bindings/python/python/layerstream/__init__.py` |
 | `bindings/python-cuda13/` | Companion CUDA 13.5+ runtime library wheel (`libggml-cuda.so`). | `bindings/python-cuda13/python/layerstream_cuda13/__init__.py` |
 | `bindings/node/` | Node-API (`napi9`, ESM) SDK and TypeScript definitions (excluded from root Cargo workspace; synced version). | `bindings/node/src/lib.rs`, `bindings/node/index.js`, `bindings/node/index.d.ts` |
 | `xtask/` | Zero-dependency Rust task runner for preflight, version sync, LoC checks, coverage, wheel auditing, and benchmark runs. | `xtask/src/main.rs`, `xtask/src/wheel_audit.rs`, `xtask/src/bench.rs` |

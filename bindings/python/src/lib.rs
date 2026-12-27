@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use layerstream_core::hf::{DownloadProgress, HfError, ProgressCallback};
 use layerstream_core::sdk::{
-    CheckOptions, LoadedSession, OpenSessionOptions, RecommendOptions, check_model,
-    inspect_gguf_file, pull_model, recommend_repo,
+    CheckOptions, EngineStatsSnapshot, LoadedSession, OpenSessionOptions, RecommendOptions,
+    check_model, inspect_gguf_file, pull_model, recommend_repo,
 };
 use layerstream_core::worker_ipc::{
     WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream, run_worker_server,
@@ -27,6 +27,8 @@ use pyo3::types::{
 };
 use serde::Serialize;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+
+pyo3::create_exception!(layerstream._layerstream, LayerStreamError, PyRuntimeError);
 
 enum StreamEvent {
     Chunk(String),
@@ -76,7 +78,7 @@ fn json_to_py<'py>(py: Python<'py>, val: &JsonValue) -> PyResult<Bound<'py, PyAn
 
 fn serialize_to_py<'py, T: Serialize>(py: Python<'py>, value: &T) -> PyResult<Bound<'py, PyAny>> {
     let val = serde_json::to_value(value)
-        .map_err(|e| PyRuntimeError::new_err(format!("JSON serialization failed: {e}")))?;
+        .map_err(|e| LayerStreamError::new_err(format!("JSON serialization failed: {e}")))?;
     json_to_py(py, &val)
 }
 
@@ -86,7 +88,7 @@ fn serialize_to_pydict<'py, T: Serialize>(
 ) -> PyResult<Bound<'py, PyDict>> {
     serialize_to_py(py, value)?
         .cast_into::<PyDict>()
-        .map_err(|_| PyRuntimeError::new_err("expected serialized object dict"))
+        .map_err(|_| LayerStreamError::new_err("expected serialized object dict"))
 }
 
 /// Streaming token iterator returned by `AutoModel.generate(..., stream=True)` and
@@ -194,7 +196,7 @@ impl TokenStream {
                 Some(Ok(StreamEvent::Chunk(text))) => return Ok(Some(text)),
                 Some(Ok(StreamEvent::Err(msg))) => {
                     self.finish_stream(py);
-                    return Err(PyRuntimeError::new_err(msg));
+                    return Err(LayerStreamError::new_err(msg));
                 }
                 Some(Err(_timeout)) => continue,
             }
@@ -603,7 +605,7 @@ pub(crate) fn map_open_err(err: anyhow::Error) -> PyErr {
     if msg.contains("local GGUF model not found") {
         PyFileNotFoundError::new_err(msg)
     } else {
-        PyRuntimeError::new_err(msg)
+        LayerStreamError::new_err(msg)
     }
 }
 
@@ -613,6 +615,9 @@ pub struct AutoModel {
     inner: Arc<Mutex<Option<LoadedSession>>>,
     loaded: Arc<AtomicBool>,
     active_cancels: Arc<Mutex<Vec<std::sync::Weak<AtomicBool>>>>,
+    model_path_cache: Arc<Mutex<Option<String>>>,
+    last_summary_cache: Arc<Mutex<Option<GenerateSummary>>>,
+    last_stats_cache: Arc<Mutex<Option<EngineStatsSnapshot>>>,
 }
 
 fn send_event_or_cancel(
@@ -724,11 +729,16 @@ impl AutoModel {
             return Err(py_err);
         }
         let loaded = loaded_res.map_err(map_open_err)?;
+        let model_path = loaded.model_path.to_string_lossy().into_owned();
+        let initial_stats = loaded.stats_snapshot();
 
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(loaded))),
             loaded: Arc::new(AtomicBool::new(true)),
             active_cancels: Arc::new(Mutex::new(Vec::new())),
+            model_path_cache: Arc::new(Mutex::new(Some(model_path))),
+            last_summary_cache: Arc::new(Mutex::new(None)),
+            last_stats_cache: Arc::new(Mutex::new(Some(initial_stats))),
         })
     }
 
@@ -943,7 +953,8 @@ impl AutoModel {
     }
 
     fn kv_clear(&self, py: Python<'_>) -> PyResult<()> {
-        with_engine_checking_signals(py, &self.inner, |guard| {
+        let stats_cache = self.last_stats_cache.clone();
+        with_engine_checking_signals(py, &self.inner, move |guard| {
             let loaded = guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("model has been unloaded"))?;
@@ -951,6 +962,7 @@ impl AutoModel {
             if let Some(ref mut d) = loaded.draft {
                 d.reset();
             }
+            *stats_cache.lock() = Some(loaded.stats_snapshot());
             Ok(())
         })
     }
@@ -959,7 +971,8 @@ impl AutoModel {
         if pos_min < 0 {
             return Err(PyValueError::new_err("pos_min must be non-negative"));
         }
-        with_engine_checking_signals(py, &self.inner, |guard| {
+        let stats_cache = self.last_stats_cache.clone();
+        with_engine_checking_signals(py, &self.inner, move |guard| {
             let loaded = guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("model has been unloaded"))?;
@@ -967,6 +980,7 @@ impl AutoModel {
             if ok && let Some(ref mut d) = loaded.draft {
                 d.trim_to(pos_min as usize);
             }
+            *stats_cache.lock() = Some(loaded.stats_snapshot());
             Ok(ok)
         })
     }
@@ -987,7 +1001,8 @@ impl AutoModel {
                 path.display()
             )));
         }
-        with_engine_checking_signals(py, &self.inner, |guard| {
+        let stats_cache = self.last_stats_cache.clone();
+        with_engine_checking_signals(py, &self.inner, move |guard| {
             let loaded = guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("model has been unloaded"))?;
@@ -995,17 +1010,30 @@ impl AutoModel {
             if let Some(ref mut d) = loaded.draft {
                 d.reset();
             }
+            *stats_cache.lock() = Some(loaded.stats_snapshot());
             Ok(n)
         })
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let inner = self.inner.clone();
-        let snapshot = py.detach(move || {
-            let guard = inner.lock();
-            let loaded = guard.as_ref()?;
-            Some(loaded.stats_snapshot())
-        });
+        if !self.loaded.load(Ordering::Acquire) {
+            let dict = PyDict::new(py);
+            dict.set_item("loaded", false)?;
+            return Ok(dict);
+        }
+        // Never block behind an active or backpressured stream holding `self.inner`:
+        // refresh via non-blocking `try_lock()`, falling back to the cached snapshot when busy.
+        let snapshot = if let Some(guard) = self.inner.try_lock() {
+            if let Some(loaded) = guard.as_ref() {
+                let snap = loaded.stats_snapshot();
+                *self.last_stats_cache.lock() = Some(snap.clone());
+                Some(snap)
+            } else {
+                None
+            }
+        } else {
+            self.last_stats_cache.lock().clone()
+        };
         match snapshot {
             Some(snap) => serialize_to_pydict(py, &snap),
             None => {
@@ -1018,8 +1046,10 @@ impl AutoModel {
 
     #[getter]
     fn last_summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let inner = self.inner.clone();
-        let summary = py.detach(move || inner.lock().as_ref().and_then(|l| l.last_summary.clone()));
+        if !self.loaded.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let summary = self.last_summary_cache.lock().clone();
         match summary {
             Some(s) => Ok(Some(serialize_to_pydict(py, &s)?)),
             None => Ok(None),
@@ -1032,18 +1062,18 @@ impl AutoModel {
     }
 
     #[getter]
-    fn model_path(&self, py: Python<'_>) -> Option<String> {
-        let inner = self.inner.clone();
-        py.detach(move || {
-            inner
-                .lock()
-                .as_ref()
-                .map(|l| l.model_path.to_string_lossy().into_owned())
-        })
+    fn model_path(&self) -> Option<String> {
+        if !self.loaded.load(Ordering::Acquire) {
+            return None;
+        }
+        self.model_path_cache.lock().clone()
     }
 
     fn unload(&self, py: Python<'_>) -> PyResult<()> {
         self.loaded.store(false, Ordering::Release);
+        *self.model_path_cache.lock() = None;
+        *self.last_summary_cache.lock() = None;
+        *self.last_stats_cache.lock() = None;
         {
             let mut cancels = self.active_cancels.lock();
             for weak in cancels.drain(..) {
@@ -1076,8 +1106,8 @@ impl AutoModel {
         Ok(false)
     }
 
-    fn __repr__(&self, py: Python<'_>) -> String {
-        match self.model_path(py) {
+    fn __repr__(&self) -> String {
+        match self.model_path() {
             Some(p) => format!("AutoModel(loaded=True, isolated_worker=False, model_path={p:?})"),
             None => "AutoModel(loaded=False)".to_string(),
         }
@@ -1108,7 +1138,9 @@ where
             }
         });
         match step {
-            Step::Ready(res) => return res.map_err(|e| PyRuntimeError::new_err(format!("{e:#}"))),
+            Step::Ready(res) => {
+                return res.map_err(|e| LayerStreamError::new_err(format!("{e:#}")));
+            }
             Step::Busy => continue,
         }
     }
@@ -1140,8 +1172,21 @@ impl AutoModel {
         return_summary: bool,
     ) -> PyResult<Py<PyAny>> {
         if !stream {
+            if !self.loaded.load(Ordering::Acquire) {
+                return Err(LayerStreamError::new_err("model has been unloaded"));
+            }
             let inner = self.inner.clone();
+            let summary_cache = self.last_summary_cache.clone();
+            let stats_cache = self.last_stats_cache.clone();
             let cancel = Arc::new(AtomicBool::new(false));
+            {
+                let mut cancels = self.active_cancels.lock();
+                if !self.loaded.load(Ordering::Acquire) {
+                    return Err(LayerStreamError::new_err("model has been unloaded"));
+                }
+                cancels.retain(|w| w.strong_count() > 0);
+                cancels.push(Arc::downgrade(&cancel));
+            }
             let worker_cancel = cancel.clone();
             let (tx, rx) = mpsc::sync_channel::<anyhow::Result<(String, GenerateSummary)>>(1);
             let rx = Mutex::new(rx);
@@ -1180,6 +1225,8 @@ impl AutoModel {
                         },
                     )?;
                     loaded.last_summary = Some(summary.clone());
+                    *summary_cache.lock() = Some(summary.clone());
+                    *stats_cache.lock() = Some(loaded.stats_snapshot());
                     Ok((out, summary))
                 })();
                 let _ = tx.send(res);
@@ -1210,7 +1257,7 @@ impl AutoModel {
                 }
             };
             let (output, summary) =
-                result.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+                result.map_err(|e| LayerStreamError::new_err(format!("{e:#}")))?;
             let payload_obj = if parse_output {
                 let parsed = parse_assistant_output(&output);
                 serialize_to_py(py, &parsed)?
@@ -1228,7 +1275,7 @@ impl AutoModel {
         }
 
         if !self.loaded.load(Ordering::Acquire) {
-            return Err(PyRuntimeError::new_err("model has been unloaded"));
+            return Err(LayerStreamError::new_err("model has been unloaded"));
         }
 
         let (tx, rx) = mpsc::sync_channel::<StreamEvent>(64);
@@ -1236,13 +1283,15 @@ impl AutoModel {
         {
             let mut cancels = self.active_cancels.lock();
             if !self.loaded.load(Ordering::Acquire) {
-                return Err(PyRuntimeError::new_err("model has been unloaded"));
+                return Err(LayerStreamError::new_err("model has been unloaded"));
             }
             cancels.retain(|w| w.strong_count() > 0);
             cancels.push(Arc::downgrade(&cancel));
         }
         let worker_cancel = cancel.clone();
         let inner = self.inner.clone();
+        let summary_cache = self.last_summary_cache.clone();
+        let stats_cache = self.last_stats_cache.clone();
 
         let worker = std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<Option<GenerateSummary>> {
@@ -1275,6 +1324,8 @@ impl AutoModel {
                     },
                 )?;
                 loaded.last_summary = Some(summary.clone());
+                *summary_cache.lock() = Some(summary.clone());
+                *stats_cache.lock() = Some(loaded.stats_snapshot());
                 Ok(Some(summary))
             })();
 
@@ -1331,7 +1382,7 @@ fn inspect_gguf<'py>(py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyDi
     }
     let info = py
         .detach(move || inspect_gguf_file(&path))
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+        .map_err(|e| LayerStreamError::new_err(format!("{e:#}")))?;
     serialize_to_pydict(py, &info)
 }
 
@@ -1354,7 +1405,7 @@ fn pull(
     if let Some(py_err) = cb_err_slot.lock().take() {
         return Err(py_err);
     }
-    let local = local_res.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+    let local = local_res.map_err(|e| LayerStreamError::new_err(format!("{e:#}")))?;
     Ok(local.to_string_lossy().into_owned())
 }
 
@@ -1401,10 +1452,10 @@ fn recommend<'py>(
     };
     let (_resolved_repo, recs) = py
         .detach(move || recommend_repo(&repo_owned, opts))
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+        .map_err(|e| LayerStreamError::new_err(format!("{e:#}")))?;
     serialize_to_py(py, &recs)?
         .cast_into::<PyList>()
-        .map_err(|_| PyRuntimeError::new_err("expected recommendation list"))
+        .map_err(|_| LayerStreamError::new_err("expected recommendation list"))
 }
 
 #[pyfunction]
@@ -1497,7 +1548,7 @@ fn py_build_chat_completion_dict<'py>(
     );
     json_to_py(py, &val)?
         .cast_into::<PyDict>()
-        .map_err(|_| PyRuntimeError::new_err("expected dict from build_chat_completion_value"))
+        .map_err(|_| LayerStreamError::new_err("expected dict from build_chat_completion_value"))
 }
 
 mod cli;
@@ -1526,6 +1577,7 @@ fn py_run_worker_server(py: Python<'_>, port: u16) -> PyResult<()> {
 fn _layerstream(m: &Bound<'_, PyModule>) -> PyResult<()> {
     StreamEngine::set_log_verbose(false);
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("LayerStreamError", m.py().get_type::<LayerStreamError>())?;
     m.add_class::<AutoModel>()?;
     m.add_class::<TokenStream>()?;
     m.add_class::<PyWorkerClient>()?;

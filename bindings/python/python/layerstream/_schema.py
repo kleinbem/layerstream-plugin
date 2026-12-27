@@ -23,9 +23,10 @@ from ._types import JsonDict
 @functools.cache
 def _get_pydantic() -> Any:
     try:
-        return importlib.import_module("pydantic")
+        mod = importlib.import_module("pydantic")
     except ImportError:
         return None
+    return mod if hasattr(mod, "TypeAdapter") else None
 
 
 def _annotation_to_json_schema(
@@ -173,9 +174,15 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
             if not isinstance(val, str):
                 raise TypeError("expected str")
             return val
+        if cls is types.NoneType:
+            raise TypeError("expected None")
         return val
     origin = get_origin(tp)
     args = get_args(tp)
+    if origin is Literal:
+        if any(type(val) is type(a) and val == a for a in args):
+            return val
+        raise TypeError(f"expected one of {args!r}")
     if origin in (types.UnionType, typing.Union):
         if type(val) in args:
             return val

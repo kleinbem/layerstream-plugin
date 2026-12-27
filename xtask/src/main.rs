@@ -199,8 +199,11 @@ fn extract_workflow_llama_refs(workflow_yaml: &str) -> Vec<(usize, String)> {
                 }
                 j += 1;
             }
-            if is_llama_repo && let Some(entry) = found_ref {
-                out.push(entry);
+            if is_llama_repo {
+                match found_ref {
+                    Some((line_no, val)) if !val.is_empty() => out.push((line_no, val)),
+                    _ => out.push((i + 1, "<missing ref>".to_string())),
+                }
             }
             i = j;
             continue;
@@ -714,7 +717,7 @@ fn main() -> ExitCode {
         Some("coverage-python") => nix_develop(
             &root,
             Some(".#python"),
-            "cd bindings/python && PYTHONPATH=python pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100",
+            "cd bindings/python && if [ -d .wheel-local/layerstream ]; then PYTHONPATH=.wheel-local pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100; else pytest --cov=layerstream --cov-report=term-missing --cov-fail-under=100; fi",
         ),
         Some("coverage-node") => nix_develop(
             &root,

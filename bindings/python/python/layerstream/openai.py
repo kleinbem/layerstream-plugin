@@ -399,6 +399,24 @@ class _ChatCompletionsResource:
             usage=usage_from_summary(summary),
         )
 
+    def open_parse_stream(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        compiled_grammar: str | None,
+        **kwargs: Any,
+    ) -> ChatCompletionStream:
+        resp = self._create_impl(
+            messages=messages,
+            response_format=None,
+            compiled_grammar=compiled_grammar,
+            stream=True,
+            **kwargs,
+        )
+        if not isinstance(resp, ChatCompletionStream):  # pragma: no cover
+            raise TypeError("expected ChatCompletionStream")
+        return resp
+
     @overload
     def parse[T](
         self,
@@ -620,6 +638,92 @@ class OpenAI:
         self.close()
 
 
+async def _collect_chat_stream(stream_obj: ChatCompletionStream) -> ChatCompletion[Any]:
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: list[ChatCompletionMessageToolCall] = []
+    finish_reason = "stop"
+    usage: CompletionUsage | None = None
+    req_id = ""
+    created = 0
+    model_id = ""
+    try:
+        async for chunk in stream_obj:
+            req_id = chunk.id
+            created = chunk.created
+            model_id = chunk.model
+            choice = chunk.choices[0]
+            if choice.delta.content:
+                content_parts.append(choice.delta.content)
+            if choice.delta.reasoning_content:
+                reasoning_parts.append(choice.delta.reasoning_content)
+            if choice.delta.tool_calls:
+                tool_calls.extend(
+                    ChatCompletionMessageToolCall(
+                        id=tc.id or "",
+                        type=tc.type,
+                        function=FunctionCall(
+                            name=tc.function.name or "",
+                            arguments=tc.function.arguments or "",
+                        ),
+                    )
+                    for tc in choice.delta.tool_calls
+                    if tc.function is not None
+                )
+            if choice.finish_reason is not None:
+                finish_reason = choice.finish_reason
+            if chunk.usage is not None:
+                usage = chunk.usage
+    finally:
+        await stream_obj.aclose()
+
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts) or None
+    msg: ChatCompletionMessage[Any] = ChatCompletionMessage(
+        role="assistant",
+        content=content if (content or not tool_calls) else None,
+        reasoning_content=reasoning,
+        tool_calls=tool_calls or None,
+    )
+    return ChatCompletion(
+        id=req_id,
+        created=created,
+        model=model_id,
+        choices=[Choice(index=0, message=msg, finish_reason=finish_reason)],
+        usage=usage,
+    )
+
+
+async def _collect_completion_stream(stream_obj: CompletionStream) -> Completion:
+    parts: list[str] = []
+    finish_reason = "stop"
+    usage: CompletionUsage | None = None
+    req_id = ""
+    created = 0
+    model_id = ""
+    try:
+        async for chunk in stream_obj:
+            req_id = chunk.id
+            created = chunk.created
+            model_id = chunk.model
+            choice = chunk.choices[0]
+            if choice.text:
+                parts.append(choice.text)
+            if choice.finish_reason is not None:
+                finish_reason = choice.finish_reason
+            if chunk.usage is not None:
+                usage = chunk.usage
+    finally:
+        await stream_obj.aclose()
+    return Completion(
+        id=req_id,
+        created=created,
+        model=model_id,
+        choices=[CompletionChoice(text="".join(parts), index=0, finish_reason=finish_reason)],
+        usage=usage,
+    )
+
+
 class _AsyncChatCompletionsResource:
     def __init__(self, sync_res: _ChatCompletionsResource) -> None:
         self._sync = sync_res
@@ -655,7 +759,13 @@ class _AsyncChatCompletionsResource:
     ) -> ChatCompletionStream: ...
 
     async def create(self, **kwargs: Any) -> ChatCompletion[Any] | ChatCompletionStream:
-        return await asyncio.to_thread(self._sync.create, **kwargs)
+        if kwargs.get("stream"):
+            return await asyncio.to_thread(self._sync.create, **kwargs)
+        stream_kwargs: JsonDict = {**kwargs, "stream": True}
+        stream_obj = await asyncio.to_thread(self._sync.create, **stream_kwargs)
+        if not isinstance(stream_obj, ChatCompletionStream):  # pragma: no cover
+            return stream_obj
+        return await _collect_chat_stream(stream_obj)
 
     @overload
     async def parse[T](
@@ -682,12 +792,17 @@ class _AsyncChatCompletionsResource:
         response_format: Any,
         **kwargs: Any,
     ) -> ChatCompletion[Any]:
-        return await asyncio.to_thread(
-            self._sync.parse,
+        grammar, parser_target = compile_response_format(response_format)
+        stream_obj = await asyncio.to_thread(
+            self._sync.open_parse_stream,
             messages=messages,
-            response_format=response_format,
+            compiled_grammar=grammar,
             **kwargs,
         )
+        resp = await _collect_chat_stream(stream_obj)
+        content = resp.choices[0].message.content or ""
+        resp.choices[0].message.parsed = parse_structured_text(content, parser_target)
+        return resp
 
 
 class _AsyncChatNamespace:
@@ -728,7 +843,13 @@ class _AsyncCompletionsResource:
     ) -> CompletionStream: ...
 
     async def create(self, **kwargs: Any) -> Completion | CompletionStream:
-        return await asyncio.to_thread(self._sync.create, **kwargs)
+        if kwargs.get("stream"):
+            return await asyncio.to_thread(self._sync.create, **kwargs)
+        stream_kwargs: JsonDict = {**kwargs, "stream": True}
+        stream_obj = await asyncio.to_thread(self._sync.create, **stream_kwargs)
+        if not isinstance(stream_obj, CompletionStream):  # pragma: no cover
+            return stream_obj
+        return await _collect_completion_stream(stream_obj)
 
 
 class _AsyncModelsResource:

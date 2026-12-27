@@ -6,7 +6,7 @@ pub(crate) fn map_worker_err(err: anyhow::Error) -> PyErr {
             "FileNotFoundError" => PyFileNotFoundError::new_err(we.message.clone()),
             "ValueError" => PyValueError::new_err(we.message.clone()),
             "TypeError" => PyTypeError::new_err(we.message.clone()),
-            _ => PyRuntimeError::new_err(we.message.clone()),
+            _ => LayerStreamError::new_err(we.message.clone()),
         };
     }
     map_open_err(err)

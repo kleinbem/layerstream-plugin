@@ -534,7 +534,11 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
             "--cpu" => cpu = true,
             "--no-direct-io" => no_direct_io = true,
             "--verbose" => verbose = true,
-            "--isolated-worker" => {}
+            "--isolated-worker" => {
+                return Err(PyValueError::new_err(
+                    "--isolated-worker is not supported by `layerstream chat` CLI (use AutoModel(..., isolated_worker=True) or `layerstream serve`)",
+                ));
+            }
             "-p" | "--prompt" => {
                 prompt = Some(
                     next_val(args, &mut i, "--prompt")
@@ -728,14 +732,14 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         let t0 = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
-        let summary = {
-            let LoadedSession {
-                ref mut engine,
-                ref mut draft,
-                ..
-            } = session;
-            engine
-                .generate_stream_with_cancel(
+        let summary = py
+            .detach(|| {
+                let LoadedSession {
+                    ref mut engine,
+                    ref mut draft,
+                    ..
+                } = session;
+                engine.generate_stream_with_cancel(
                     &formatted,
                     &gen_opts,
                     draft.as_mut(),
@@ -747,8 +751,8 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
                         true
                     },
                 )
-                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?
-        };
+            })
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         println!();
         let elapsed = t0.elapsed().as_secs_f64();
         if let Some(ref sp) = save_state {
@@ -860,14 +864,14 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
         let t0 = Instant::now();
         let mut reply = String::new();
         let cancel = Arc::new(AtomicBool::new(false));
-        let summary = {
-            let LoadedSession {
-                ref mut engine,
-                ref mut draft,
-                ..
-            } = session;
-            engine
-                .generate_stream_with_cancel(
+        let summary = py
+            .detach(|| {
+                let LoadedSession {
+                    ref mut engine,
+                    ref mut draft,
+                    ..
+                } = session;
+                engine.generate_stream_with_cancel(
                     &formatted,
                     &gen_opts,
                     draft.as_mut(),
@@ -880,8 +884,8 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
                         true
                     },
                 )
-                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?
-        };
+            })
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         println!();
         messages.push(ChatMessage {
             role: "assistant".to_string(),

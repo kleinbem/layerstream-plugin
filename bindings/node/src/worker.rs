@@ -99,8 +99,12 @@ impl NativeWorkerStream {
     pub fn cancel(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.cancel_handle.cancel();
-        let mut guard = self.inner.lock();
-        if let Some(stream) = guard.as_mut() {
+        // Use non-blocking `try_lock` so synchronous cancellation never stalls the JS thread
+        // while `next_chunk()` holds `self.inner`; `cancel_handle.cancel()` unblocks the reader,
+        // which observes `self.closed` and closes the stream before releasing the lock.
+        if let Some(mut guard) = self.inner.try_lock()
+            && let Some(stream) = guard.as_mut()
+        {
             stream.close();
             if let Some(s) = stream.summary() {
                 *self.last_summary.lock() = Some(s);
@@ -117,11 +121,14 @@ impl NativeWorkerStream {
         let last_summary = Arc::clone(&self.last_summary);
         let closed = Arc::clone(&self.closed);
         run_blocking(move || {
-            let mut stream = {
-                let Some(s) = inner.lock().take() else {
-                    return Ok(None);
-                };
-                s
+            // Hold the mutex across `next_chunk()` so overlapping reads serialize instead of
+            // observing an empty slot and falsely reporting end-of-stream.
+            let mut guard = inner.lock();
+            if closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let Some(stream) = guard.as_mut() else {
+                return Ok(None);
             };
             let res = stream.next_chunk();
             if closed.load(Ordering::SeqCst) {
@@ -130,7 +137,6 @@ impl NativeWorkerStream {
             if let Some(s) = stream.summary() {
                 *last_summary.lock() = Some(s);
             }
-            *inner.lock() = Some(stream);
             if closed.load(Ordering::SeqCst) {
                 return Ok(None);
             }
@@ -146,17 +152,13 @@ impl NativeWorkerStream {
         let inner = Arc::clone(&self.inner);
         let last_summary = Arc::clone(&self.last_summary);
         run_blocking(move || {
-            let mut stream = {
-                let Some(s) = inner.lock().take() else {
-                    return Ok(());
-                };
-                s
-            };
-            stream.close();
-            if let Some(s) = stream.summary() {
-                *last_summary.lock() = Some(s);
+            let mut guard = inner.lock();
+            if let Some(stream) = guard.as_mut() {
+                stream.close();
+                if let Some(s) = stream.summary() {
+                    *last_summary.lock() = Some(s);
+                }
             }
-            *inner.lock() = Some(stream);
             Ok(())
         })
         .await

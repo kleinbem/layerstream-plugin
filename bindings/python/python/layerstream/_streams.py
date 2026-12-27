@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import typing
 from collections import deque
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, override
 
@@ -28,6 +29,24 @@ def usage_from_summary(summary: Mapping[str, Any] | None) -> CompletionUsage | N
     p = int(summary.get("prompt_tokens", 0))
     c = int(summary.get("completion_tokens", 0))
     return CompletionUsage(prompt_tokens=p, completion_tokens=c, total_tokens=p + c)
+
+
+async def _run_close_detached(close_fn: Callable[[], None]) -> None:
+    """Run blocking stream cleanup on an independent daemon thread so a saturated
+    or single-worker default asyncio executor cannot deadlock cancellation."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def _runner() -> None:
+        try:
+            close_fn()
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover
+            loop.call_soon_threadsafe(done.set_exception, exc)
+        else:
+            loop.call_soon_threadsafe(done.set_result, None)
+
+    threading.Thread(target=_runner, daemon=True).start()
+    await done
 
 
 class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
@@ -66,10 +85,7 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
         try:
             has_item, chunk = await asyncio.to_thread(_step)
         except asyncio.CancelledError:
-            try:
-                await asyncio.to_thread(self.close)
-            except asyncio.CancelledError:
-                self.close()
+            await _run_close_detached(self.close)
             raise
         if not has_item or chunk is None:
             raise StopAsyncIteration
@@ -87,7 +103,7 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        await asyncio.to_thread(self.close)
+        await _run_close_detached(self.close)
 
 
 class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
@@ -121,6 +137,7 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
     @override
     def close(self) -> None:
         self._finished = True
+        self._pending.clear()
         self._stream.close()
 
     def _enqueue_deltas(self, deltas: Sequence[Mapping[str, Any]]) -> None:

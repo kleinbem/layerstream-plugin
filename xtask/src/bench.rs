@@ -91,9 +91,205 @@ fn read_zram_stats_mib() -> (f64, f64) {
     (orig_bytes as f64 / mib, phys_bytes as f64 / mib)
 }
 
+/// Strict zero-dependency JSON syntax validator so malformed benchmark objects
+/// (e.g. missing numeric values or missing array commas) fail loudly instead of
+/// silently turning into `None` metrics.
+fn validate_json_syntax(input: &str) -> Result<(), String> {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Scanner<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+        fn parse_value(&mut self, depth: usize) -> Result<(), String> {
+            if depth > 64 {
+                return Err("JSON nesting depth exceeded".to_string());
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b'{') => self.parse_object(depth + 1),
+                Some(b'[') => self.parse_array(depth + 1),
+                Some(b'"') => self.parse_string(),
+                Some(b't') => self.expect_lit(b"true"),
+                Some(b'f') => self.expect_lit(b"false"),
+                Some(b'n') => self.expect_lit(b"null"),
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                Some(c) => Err(format!(
+                    "unexpected JSON token '{}' at byte {}",
+                    c as char, self.pos
+                )),
+                None => Err("unexpected end of JSON input".to_string()),
+            }
+        }
+        fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+            if self.bytes[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err(format!("invalid JSON literal at byte {}", self.pos))
+            }
+        }
+        fn parse_string(&mut self) -> Result<(), String> {
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                if b == b'"' {
+                    return Ok(());
+                }
+                if b == b'\\' {
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err("unterminated JSON string escape".to_string());
+                    };
+                    self.pos += 1;
+                    if esc == b'u' {
+                        if self.pos + 4 > self.bytes.len()
+                            || !self.bytes[self.pos..self.pos + 4]
+                                .iter()
+                                .all(u8::is_ascii_hexdigit)
+                        {
+                            return Err("invalid \\uXXXX escape in JSON string".to_string());
+                        }
+                        self.pos += 4;
+                    } else if !matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')
+                    {
+                        return Err(format!("invalid escape '\\{}' in JSON string", esc as char));
+                    }
+                } else if b < 0x20 {
+                    return Err("unescaped control character in JSON string".to_string());
+                }
+            }
+            Err("unterminated JSON string".to_string())
+        }
+        fn parse_number(&mut self) -> Result<(), String> {
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid JSON number at byte {}", self.pos)),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(format!("invalid JSON fraction at byte {}", self.pos));
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(format!("invalid JSON exponent at byte {}", self.pos));
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            Ok(())
+        }
+        fn parse_array(&mut self, depth: usize) -> Result<(), String> {
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.parse_value(depth)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(format!(
+                            "expected ',' or ']' in JSON array at byte {}",
+                            self.pos
+                        ));
+                    }
+                }
+            }
+        }
+        fn parse_object(&mut self, depth: usize) -> Result<(), String> {
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.skip_ws();
+                if self.peek() != Some(b'"') {
+                    return Err(format!(
+                        "expected string key in JSON object at byte {}",
+                        self.pos
+                    ));
+                }
+                self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' after JSON key at byte {}", self.pos));
+                }
+                self.pos += 1;
+                self.parse_value(depth)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(format!(
+                            "expected ',' or '}}' in JSON object at byte {}",
+                            self.pos
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    scanner.parse_value(0)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return Err(format!(
+            "trailing garbage after JSON value at byte {}",
+            scanner.pos
+        ));
+    }
+    Ok(())
+}
+
 /// Minimal zero-dependency parser for flat JSON benchmark record arrays (`[{...}, ...]`).
 /// Rejects truncated, unclosed, or malformed top-level JSON arrays/objects.
 pub(crate) fn parse_bench_json_array(text: &str) -> Result<Vec<BenchRecord>, String> {
+    validate_json_syntax(text)?;
     let trimmed = text.trim();
     if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
         return Err("expected a complete JSON array '[...]'".to_string());
@@ -404,6 +600,17 @@ fn check_pair(
         ));
     }
 
+    let b_rss = base.and_then(|b| b.peak_rss_mib);
+    let c_rss = cand.peak_rss_mib;
+    if let (Some(br), Some(cr)) = (b_rss, c_rss) {
+        let rss_delta = cr - br;
+        if rss_delta > cfg.max_rss_jump_mib {
+            fails.push(format!(
+                "FAIL [{model} {workload}] peak RSS jumped +{rss_delta:.0} MiB ({br:.0} -> {cr:.0} MiB)"
+            ));
+        }
+    }
+
     if workload == "multi_turn_prefix_reuse" {
         let b_t2 = base
             .and_then(|b| b.turn2_ttft_s)
@@ -414,8 +621,9 @@ fn check_pair(
         let spd = cand
             .ttft_speedup_x
             .map_or_else(|| "—".to_string(), |v| format!("{v:.2}"));
+        let c_rss_s = c_rss.map_or_else(|| "—".to_string(), |v| format!("{v:.0} MiB"));
         let row = format!(
-            "| `{model}` | `{mode}` | `multi_turn` | {b_t2} s | {c_t2} s | {spd}x TTFT | — | — |"
+            "| `{model}` | `{mode}` | `multi_turn` | {b_t2} s | {c_t2} s | {spd}x TTFT | {c_rss_s} | — |"
         );
         return (row, warns, fails);
     }
@@ -424,8 +632,6 @@ fn check_pair(
     let c_tps = cand.decode_tok_per_s;
     let b_ttft = base.and_then(|b| b.ttft_s);
     let c_ttft = cand.ttft_s;
-    let b_rss = base.and_then(|b| b.peak_rss_mib);
-    let c_rss = cand.peak_rss_mib;
     let c_j = cand.joules_per_tok;
 
     let mut delta_str = "new".to_string();
@@ -448,15 +654,6 @@ fn check_pair(
         if ttft_pct > cfg.max_ttft_rise_pct {
             warns.push(format!(
                 "WARN [{model} {workload}] TTFT rose {ttft_pct:+.1}% ({bt:.2}s -> {ct:.2}s)"
-            ));
-        }
-    }
-
-    if let (Some(br), Some(cr)) = (b_rss, c_rss) {
-        let rss_delta = cr - br;
-        if rss_delta > cfg.max_rss_jump_mib {
-            fails.push(format!(
-                "FAIL [{model} {workload}] peak RSS jumped +{rss_delta:.0} MiB ({br:.0} -> {cr:.0} MiB)"
             ));
         }
     }
@@ -937,6 +1134,7 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
 
     apply_round_overrides(&mut cases, allow_dirty_swap);
 
+    let mut completed = 0usize;
     for (name, model, extra) in &cases {
         if !model.is_file() {
             println!("SKIP {name}: missing model {}", model.display());
@@ -950,6 +1148,14 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
             continue;
         }
         run_case(&bench_bin, &out_dir, name, model, extra, cooldown_s)?;
+        completed += 1;
+    }
+
+    if completed == 0 {
+        return Err(format!(
+            "no benchmark cases ran (verify GGUF files exist under {})",
+            m.display()
+        ));
     }
 
     if let Some(base_dir) = baseline {

@@ -4,11 +4,13 @@ from collections.abc import Callable, Sequence
 from os import PathLike
 from typing import Any, Literal, TypedDict
 
+from ._layerstream import LayerStreamError as LayerStreamError
+
 type JsonDict = dict[str, Any]
 
 
-class LayerStreamError(RuntimeError):
-    """Base exception for `layerstream` runtime errors (backwards-compatible with `RuntimeError`)."""
+class UnloadedEngineStatsDict(TypedDict):
+    loaded: Literal[False]
 
 
 class ProgressEventDict(TypedDict):
@@ -34,7 +36,7 @@ class IoStatsDict(TypedDict):
 
 
 class EngineStatsDict(TypedDict):
-    loaded: bool
+    loaded: Literal[True]
     isolated_worker: bool
     worker_pid: int | None
     backend_name: str

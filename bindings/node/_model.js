@@ -427,12 +427,16 @@ class AutoModel {
     const wireJson = JSON.stringify(wire);
 
     if (this._isolated) {
-      if (signal && !wire.parseOutput && typeof this._backend.chatStream === "function") {
+      if (signal && typeof this._backend.chatStream === "function") {
+        const streamWireJson = wire.parseOutput
+          ? JSON.stringify({ ...wire, parseOutput: false })
+          : wireJson;
         const { text, summary } = await this._collectStreamWithCancel(
-          () => this._backend.chatStream(messagesJson, wireJson),
+          () => this._backend.chatStream(messagesJson, streamWireJson),
           signal,
         );
-        return { payload: text, summary };
+        const payload = wire.parseOutput ? native.parseAssistantOutput(text) : text;
+        return { payload, summary };
       }
       try {
         const out = await this._backend.chatWithSummary(messagesJson, wireJson);
@@ -453,7 +457,7 @@ class AutoModel {
 
   async _collectStreamWithCancel(openStream, signal) {
     try {
-      const stream = new TokenStream(openStream(), signal);
+      const stream = new TokenStream(await openStream(), signal);
       const chunks = [];
       for await (const piece of stream) {
         chunks.push(piece);

@@ -247,6 +247,7 @@ export declare class AutoModel implements AsyncDisposable {
 
   generate(prompt: string, opts: GenerateOptions & { stream: true }): Promise<TokenStream>;
   generate(prompt: string, opts?: GenerateOptions & { stream?: false }): Promise<string>;
+  generate(prompt: string, opts?: GenerateOptions): Promise<string | TokenStream>;
 
   chat(
     messages: ChatMessageInput[],
@@ -260,6 +261,14 @@ export declare class AutoModel implements AsyncDisposable {
     messages: ChatMessageInput[],
     opts?: ChatOptions & { stream?: false; parseOutput?: false },
   ): Promise<string>;
+  chat(
+    messages: ChatMessageInput[],
+    opts: ChatOptions & { stream?: boolean; parseOutput?: false },
+  ): Promise<string | TokenStream>;
+  chat(
+    messages: ChatMessageInput[],
+    opts: ChatOptions & { stream?: false; parseOutput?: boolean },
+  ): Promise<string | ParsedAssistantOutput>;
 
   tokenize(text: string, opts?: TokenizeOptions): Promise<number[]>;
   detokenize(tokens: number[]): Promise<string>;
