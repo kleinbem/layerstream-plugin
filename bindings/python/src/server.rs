@@ -173,7 +173,10 @@ impl ServerHandle {
     verbose=false,
     on_progress=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 keyword-argument binding signature"
+)]
 pub(crate) fn start_server(
     py: Python<'_>,
     model: &str,

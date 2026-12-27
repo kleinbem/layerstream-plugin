@@ -6,7 +6,10 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 
 | Path | What lives here |
 |---|---|
-| `crates/layerstream-core/` | Rust core (`O_DIRECT` + `io_uring` I/O, GGUF parser, HF cache, GBNF grammar, residency, Rust sampler) + zero-patch C++20 `llama.cpp` shim (`crates/layerstream-core/cpp/`, with all `llama-model.h` access isolated in `crates/layerstream-core/cpp/llama_compat.hpp`). |
+| `crates/gguf-direct-io/` | Zero-copy `O_DIRECT` + `io_uring` / `pread` GGUF v3 index, parallel span reader, adaptive expert-slice cache, and storage speed probe. |
+| `crates/hf-gguf/` | Hugging Face Hub GGUF resolver, resumable/locked downloader, remote header inspection, quant recommendation, and auto-draft lookup. |
+| `crates/json-schema-gbnf/` | Pure-Rust JSON Schema to `llama.cpp` GBNF grammar compiler supporting OpenAI `response_format` and Pydantic schemas. |
+| `crates/layerstream-core/` | Out-of-core layer-streaming inference engine, residency/eviction manager, Rust sampler, isolated worker IPC, and zero-patch C++23 `llama.cpp` shim (`crates/layerstream-core/cpp/`, with all `llama-model.h` access isolated in `crates/layerstream-core/cpp/llama_compat.hpp`). |
 | `crates/layerstream-ffi/` | C ABI shared/static library (`cdylib` + `staticlib`) and C11/C++ header (`crates/layerstream-ffi/include/layerstream.h`) for Go, C/C++, Swift, C#, and Zig. |
 | `crates/layerstream-server/` | Axum OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/unload`, `/v1/chat/completions`, `/v1/completions`) and constant-time Bearer/worker auth. |
 | `crates/layerstream-plugin/` | Standalone CLI (`serve`, `plugin`, `check`, `pull`, `inspect`, `recommend`, `tune`, `--print-package-manifest`) and `WorkerCoordinator` process-isolated GPU worker for 0 MB idle VRAM. |
@@ -14,6 +17,7 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 | `bindings/python-cuda13/` | `layerstream-cuda13` companion PyPI wheel & standalone tarball (`libggml-cuda.so` for CUDA 13.5+, `sm_80+` on `x86_64` / `sm_87`/`sm_90`/`sm_121a` on `aarch64`, `manylinux_2_34`). |
 | `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=22`, `ES2024`, Vulkan on Linux/Windows, Metal on macOS 15+) SDK and TypeScript definitions. |
 | `xtask/` | Zero-dependency pure-Rust task runner (`cargo xtask ...`). |
+| `patches/` | Opt-in `LAYERSTREAM_PATCHES` A/B benchmark overlay for local `llama.cpp` experiments (never required for default builds). |
 | `docs/` | Architecture map (`docs/architecture.md`), hardware benchmarks (`docs/DETAILS.md`), and upstream `llama.cpp` tracking (`docs/UPSTREAM_LLAMA_CPP.md`). |
 | `flake.nix` | Nix devShells (`default`, `python`, `node`, `cuda`) pinning `llama-cpp-src`. |
 

@@ -1,4 +1,21 @@
-use super::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use layerstream_core::KvCacheType;
+use layerstream_core::worker_ipc::{
+    WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
+};
+use parking_lot::Mutex;
+use pyo3::exceptions::{PyFileNotFoundError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+use super::{
+    LayerStreamError, VramBudgetArg, build_progress_callback, build_sample_params, map_open_err,
+    parse_incoming_chat_messages, parse_stop_sequences, parse_tools_arg, resolve_grammar_arg,
+    serialize_to_pydict,
+};
 
 pub(crate) fn map_worker_err(err: anyhow::Error) -> PyErr {
     if let Some(we) = err.downcast_ref::<WorkerError>() {
@@ -104,7 +121,10 @@ pub(crate) struct PyWorkerClient {
 #[pymethods]
 impl PyWorkerClient {
     #[staticmethod]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword-argument binding signature"
+    )]
     #[pyo3(signature = (
         program,
         args,
@@ -295,7 +315,10 @@ impl PyWorkerClient {
             .map_err(map_worker_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword-argument binding signature"
+    )]
     #[pyo3(signature = (
         prompt,
         *,
@@ -397,7 +420,10 @@ impl PyWorkerClient {
         Ok(text.into_pyobject(py)?.into_any().unbind())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword-argument binding signature"
+    )]
     #[pyo3(signature = (
         messages,
         *,
