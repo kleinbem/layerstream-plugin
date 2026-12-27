@@ -256,9 +256,10 @@ pub fn expand_gguf_shard_filename(filename: &str) -> Vec<String> {
         None => (None, filename),
     };
 
-    if file_name.len() >= 5
-        && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf")
-        && let (stem, ext) = file_name.split_at(file_name.len() - 5)
+    if let Some(ext_start) = file_name.len().checked_sub(5)
+        && let Some(ext) = file_name.get(ext_start..)
+        && ext.eq_ignore_ascii_case(".gguf")
+        && let Some(stem) = file_name.get(..ext_start)
         && let Some((prefix_and_idx, total_str)) = stem.rsplit_once("-of-")
         && total_str.len() == 5
         && let Ok(total) = total_str.parse::<u32>()

@@ -180,8 +180,11 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
     origin = get_origin(tp)
     args = get_args(tp)
     if origin is Literal:
-        if any(type(val) is type(a) and val == a for a in args):
-            return val
+        actual = val.value if isinstance(val, enum.Enum) else val
+        for a in args:
+            expected = a.value if isinstance(a, enum.Enum) else a
+            if type(actual) is type(expected) and actual == expected:
+                return a
         raise TypeError(f"expected one of {args!r}")
     if origin in (types.UnionType, typing.Union):
         if type(val) in args:

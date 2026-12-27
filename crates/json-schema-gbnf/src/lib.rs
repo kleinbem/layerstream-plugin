@@ -36,6 +36,7 @@ const MAX_COMPILE_DEPTH: usize = 64;
 const MAX_GRAMMAR_RULES: usize = 4096;
 const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
 const MAX_INTERSECT_OPS: usize = 2048;
+const MAX_LITERAL_VALIDATE_OPS: usize = 4096;
 
 #[derive(Default)]
 struct IntersectState {
@@ -317,6 +318,7 @@ struct SchemaCompiler<'a> {
     active_refs: BTreeSet<String>,
     counter: usize,
     depth: usize,
+    literal_validate_ops: usize,
 }
 
 impl<'a> SchemaCompiler<'a> {
@@ -331,6 +333,7 @@ impl<'a> SchemaCompiler<'a> {
             active_refs: BTreeSet::new(),
             counter: 0,
             depth: 0,
+            literal_validate_ops: 0,
         })
     }
 
@@ -372,7 +375,18 @@ impl<'a> SchemaCompiler<'a> {
         Ok(name)
     }
 
-    fn value_matches_schema(&self, val: &Value, schema: &Value, depth: usize) -> Result<bool> {
+    fn charge_literal_validate_op(&mut self) -> Result<()> {
+        self.literal_validate_ops += 1;
+        if self.literal_validate_ops > MAX_LITERAL_VALIDATE_OPS {
+            bail!(
+                "JSON Schema literal validation exceeds complexity budget ({MAX_LITERAL_VALIDATE_OPS})"
+            );
+        }
+        Ok(())
+    }
+
+    fn value_matches_schema(&mut self, val: &Value, schema: &Value, depth: usize) -> Result<bool> {
+        self.charge_literal_validate_op()?;
         if depth >= MAX_COMPILE_DEPTH {
             bail!("JSON Schema literal validation depth exceeds maximum ({MAX_COMPILE_DEPTH})");
         }
@@ -433,11 +447,12 @@ impl<'a> SchemaCompiler<'a> {
     }
 
     fn value_matches_object_constraints(
-        &self,
+        &mut self,
         val: &Value,
         obj: &Map<String, Value>,
         depth: usize,
     ) -> Result<bool> {
+        self.charge_literal_validate_op()?;
         if !value_matches_local_constraints(val, obj)? {
             return Ok(false);
         }

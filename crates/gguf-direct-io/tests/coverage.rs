@@ -766,4 +766,10 @@ fn gguf_index_validates_shard_index_and_preserves_extension_case() {
     assert_eq!(idx.shards.len(), 2);
     assert_eq!(idx.shards[0], u1);
     assert_eq!(idx.shards[1], u2);
+
+    // Non-ASCII filename where `len() - 5` falls inside a multibyte char must not panic.
+    let mb = dir.path().join("é.bin");
+    std::fs::write(&mb, &raw).unwrap();
+    let idx_mb = GgufIndex::open(&mb).unwrap();
+    assert_eq!(idx_mb.shards, vec![mb]);
 }

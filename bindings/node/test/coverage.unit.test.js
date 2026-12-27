@@ -853,6 +853,28 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     await assert.rejects(() => racedList, /closed/);
     await listCloseP;
 
+    // close() while an unload() is finishing drains a late listModels() load and propagates prior errors
+    let releaseSlowUnload;
+    let markSlowUnloadEntered;
+    const slowUnloadEntered = new Promise((resolve) => {
+      markSlowUnloadEntered = resolve;
+    });
+    const slowUnloadClient = new OpenAI({ model: "slow-unload-spec" });
+    await slowUnloadClient.completions.create({ prompt: "hi" });
+    const slowEng = slowUnloadClient._mgr._models.get("slow-unload-spec");
+    slowEng.unload = () =>
+      new Promise((_, reject) => {
+        releaseSlowUnload = () => reject(new Error("unload-boom"));
+        markSlowUnloadEntered();
+      });
+    const slowUnloadP = slowUnloadClient.unload();
+    await slowUnloadEntered;
+    const closeDuringUnloadP = slowUnloadClient.close();
+    releaseSlowUnload();
+    await assert.rejects(() => slowUnloadP, /unload-boom/);
+    await assert.rejects(() => closeDuringUnloadP, /unload-boom/);
+    assert.equal(slowUnloadClient._mgr._models.size, 0);
+
     // unload() frees models while leaving the client reusable for subsequent requests
     const reusableClient = new OpenAI({ model: "reusable-spec" });
     await reusableClient.completions.create({ prompt: "hi" });

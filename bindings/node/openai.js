@@ -404,8 +404,17 @@ class ModelManager {
       this._closed = true;
       this._initialModel = null;
     }
-    if (this._cleanupPromise) {
-      return this._cleanupPromise;
+    let priorError = null;
+    while (this._cleanupPromise) {
+      const active = this._cleanupPromise;
+      if (!close) {
+        return active;
+      }
+      try {
+        await active;
+      } catch (err) {
+        priorError ??= err;
+      }
     }
     const run = this._runUnloadAll();
     this._cleanupPromise = run;
@@ -413,6 +422,9 @@ class ModelManager {
       await run;
     } finally {
       this._cleanupPromise = null;
+    }
+    if (priorError) {
+      throw priorError;
     }
   }
 

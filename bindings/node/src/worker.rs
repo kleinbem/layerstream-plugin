@@ -130,7 +130,7 @@ impl NativeWorkerStream {
             let Some(stream) = guard.as_mut() else {
                 return Ok(None);
             };
-            let res = stream.next_chunk();
+            let res = stream.next_chunk_with_cancel(&closed);
             if closed.load(Ordering::SeqCst) {
                 stream.close();
             }

@@ -489,6 +489,10 @@ export declare class OpenAI implements AsyncDisposable {
         params: OpenAIChatCreateParams & { stream?: false },
         callOpts?: { signal?: AbortSignalLike },
       ): Promise<OpenAIChatCompletion>;
+      create(
+        params: OpenAIChatCreateParams,
+        callOpts?: { signal?: AbortSignalLike },
+      ): Promise<OpenAIChatCompletion | ChatCompletionStream>;
       parse<T = Record<string, unknown>>(
         params: Omit<OpenAIChatCreateParams, "stream" | "response_format"> & {
           response_format: ResponseFormatSpec<T>;
@@ -507,6 +511,10 @@ export declare class OpenAI implements AsyncDisposable {
       params: OpenAICompletionsCreateParams & { stream?: false },
       callOpts?: { signal?: AbortSignalLike },
     ): Promise<OpenAICompletion>;
+    create(
+      params: OpenAICompletionsCreateParams,
+      callOpts?: { signal?: AbortSignalLike },
+    ): Promise<OpenAICompletion | CompletionStream>;
   };
 
   readonly models: {

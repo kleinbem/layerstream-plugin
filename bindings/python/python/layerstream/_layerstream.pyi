@@ -31,6 +31,7 @@ class ServerHandle:
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
 
 class TokenStream(Iterator[str]):
@@ -42,6 +43,7 @@ class TokenStream(Iterator[str]):
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
     def close(self) -> None: ...
     @property
@@ -56,6 +58,7 @@ class NativeWorkerStream(Iterator[str]):
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
     def close(self) -> None: ...
     @property
@@ -281,6 +284,7 @@ class NativeAutoModel:
         exc_type: type[BaseException] | None = None,
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
+        /,
     ) -> bool: ...
 
 def probe_gpu_memory(use_gpu: bool = True) -> tuple[int, int] | None: ...

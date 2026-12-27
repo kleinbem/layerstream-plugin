@@ -1095,4 +1095,44 @@ mod tests {
             WorkerStreamEvent::Error(_)
         ));
     }
+
+    #[test]
+    fn worker_stream_next_chunk_with_cancel_unblocks_promptly() {
+        let state = Arc::new(Mutex::new(WorkerState {
+            child: None,
+            child_stdin: None,
+            sock_writer: None,
+            reader_thread: None,
+            loaded: true,
+            model_path: None,
+            last_summary: None,
+            next_id: 1,
+            pending_rpc: HashMap::new(),
+            active_streams: HashMap::new(),
+        }));
+        let (tx, rx) = mpsc::channel();
+        state.lock().active_streams.insert(7, tx.clone());
+        let mut ws = WorkerStream::from_parts(Arc::clone(&state), Arc::new(Mutex::new(())), 7, rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        tx.send(WorkerStreamEvent::Chunk("hi".into())).unwrap();
+        assert_eq!(
+            ws.next_chunk_with_cancel(&cancel).unwrap().as_deref(),
+            Some("hi")
+        );
+
+        let cancel_bg = Arc::clone(&cancel);
+        let waiter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
+        waiter.join().unwrap();
+
+        // Disconnected sender returns Ok(None) and cleans up active_streams.
+        cancel.store(false, Ordering::Release);
+        drop(tx);
+        state.lock().active_streams.remove(&7);
+        assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
+        assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
+    }
 }

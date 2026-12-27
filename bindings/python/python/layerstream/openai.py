@@ -33,6 +33,7 @@ from ._streams import (
     AsyncStreamMixin,
     ChatCompletionStream,
     CompletionStream,
+    run_detached,
     usage_from_summary,
 )
 from ._types import JsonDict, SamplingOptions
@@ -364,58 +365,87 @@ class _ChatCompletionsResource:
 
         if not isinstance(raw, str):
             raise TypeError("expected string chat completion")
-        built = build_chat_completion_dict(
-            req_id, created, model_id, raw, grammar is not None, summary
-        )
-        choice0 = built["choices"][0]
-        msg_d = choice0["message"]
-        raw_tcs = msg_d["tool_calls"]
-        tcs = (
-            [
-                ChatCompletionMessageToolCall(
-                    id=tc["id"],
-                    type=tc["type"],
-                    function=FunctionCall(
-                        name=tc["function"]["name"],
-                        arguments=tc["function"]["arguments"],
-                    ),
-                )
-                for tc in raw_tcs
-            ]
-            if raw_tcs
-            else None
-        )
-        msg: ChatCompletionMessage[Any] = ChatCompletionMessage(
-            role="assistant",
-            content=msg_d["content"],
-            reasoning_content=msg_d["reasoning_content"],
-            tool_calls=tcs,
-        )
-        return ChatCompletion(
-            id=req_id,
-            created=created,
-            model=model_id,
-            choices=[Choice(index=0, message=msg, finish_reason=choice0["finish_reason"])],
-            usage=usage_from_summary(summary),
-        )
+        return _build_chat_completion(req_id, created, model_id, raw, grammar is not None, summary)
 
-    def open_parse_stream(
-        self,
-        *,
-        messages: Sequence[Mapping[str, Any]],
-        compiled_grammar: str | None,
-        **kwargs: Any,
-    ) -> ChatCompletionStream:
-        resp = self._create_impl(
-            messages=messages,
-            response_format=None,
-            compiled_grammar=compiled_grammar,
-            stream=True,
-            **kwargs,
-        )
+    def open_chat_stream(self, **kwargs: Any) -> ChatCompletionStream:
+        resp = self._create_impl(stream=True, **kwargs)
         if not isinstance(resp, ChatCompletionStream):  # pragma: no cover
             raise TypeError("expected ChatCompletionStream")
         return resp
+
+    def open_raw_chat_stream(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        model: str | None = None,
+        max_tokens: int | None = None,
+        max_completion_tokens: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        min_p: float = 0.0,
+        top_k: int = 40,
+        repeat_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        penalty_last_n: int = 64,
+        seed: int = 42,
+        stop: str | Sequence[str] | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        response_format: Any = None,
+        compiled_grammar: str | None = None,
+        ngram_speculation: bool = True,
+        max_draft_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> tuple[CompletionStream, bool]:
+        (
+            min_p,
+            top_k,
+            repeat_penalty,
+            penalty_last_n,
+            ngram_speculation,
+            max_draft_tokens,
+        ) = _merge_extra_body(
+            extra_body,
+            min_p=min_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+            penalty_last_n=penalty_last_n,
+            ngram_speculation=ngram_speculation,
+            max_draft_tokens=max_draft_tokens,
+        )
+        model_id, eng = self._mgr.resolve(model)
+        eff_max = (
+            max_completion_tokens
+            if max_completion_tokens is not None
+            else (max_tokens if max_tokens is not None else 512)
+        )
+        grammar = (
+            compiled_grammar
+            if compiled_grammar is not None
+            else compile_response_format(response_format)[0]
+        )
+        req_id = f"chatcmpl-ls-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+        tok_stream = eng.chat(
+            messages,
+            max_tokens=eff_max,
+            stop=stop,
+            stream=True,
+            tools=tools,
+            grammar=grammar,
+            ngram_speculation=ngram_speculation,
+            max_draft_tokens=max_draft_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            min_p=min_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            penalty_last_n=penalty_last_n,
+            seed=seed,
+        )
+        return CompletionStream(tok_stream, req_id, created, model_id), grammar is not None
 
     @overload
     def parse[T](
@@ -589,6 +619,9 @@ class _CompletionsResource:
             usage=usage_from_summary(summary),
         )
 
+    def open_completion_stream(self, **kwargs: Any) -> CompletionStream:
+        return self.create(stream=True, **kwargs)
+
 
 class _ModelsResource:
     def __init__(self, mgr: _ModelManager) -> None:
@@ -638,59 +671,63 @@ class OpenAI:
         self.close()
 
 
-async def _collect_chat_stream(stream_obj: ChatCompletionStream) -> ChatCompletion[Any]:
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tool_calls: list[ChatCompletionMessageToolCall] = []
-    finish_reason = "stop"
-    usage: CompletionUsage | None = None
-    req_id = ""
-    created = 0
-    model_id = ""
-    try:
-        async for chunk in stream_obj:
-            req_id = chunk.id
-            created = chunk.created
-            model_id = chunk.model
-            choice = chunk.choices[0]
-            if choice.delta.content:
-                content_parts.append(choice.delta.content)
-            if choice.delta.reasoning_content:
-                reasoning_parts.append(choice.delta.reasoning_content)
-            if choice.delta.tool_calls:
-                tool_calls.extend(
-                    ChatCompletionMessageToolCall(
-                        id=tc.id or "",
-                        type=tc.type,
-                        function=FunctionCall(
-                            name=tc.function.name or "",
-                            arguments=tc.function.arguments or "",
-                        ),
-                    )
-                    for tc in choice.delta.tool_calls
-                    if tc.function is not None
-                )
-            if choice.finish_reason is not None:
-                finish_reason = choice.finish_reason
-            if chunk.usage is not None:
-                usage = chunk.usage
-    finally:
-        await stream_obj.aclose()
-
-    content = "".join(content_parts)
-    reasoning = "".join(reasoning_parts) or None
+def _build_chat_completion(
+    req_id: str,
+    created: int,
+    model_id: str,
+    raw: str,
+    structured_json: bool,
+    summary: Mapping[str, Any] | None,
+) -> ChatCompletion[Any]:
+    built = build_chat_completion_dict(req_id, created, model_id, raw, structured_json, summary)
+    choice0 = built["choices"][0]
+    msg_d = choice0["message"]
+    raw_tcs = msg_d["tool_calls"]
+    tcs = (
+        [
+            ChatCompletionMessageToolCall(
+                id=tc["id"],
+                type=tc["type"],
+                function=FunctionCall(
+                    name=tc["function"]["name"],
+                    arguments=tc["function"]["arguments"],
+                ),
+            )
+            for tc in raw_tcs
+        ]
+        if raw_tcs
+        else None
+    )
     msg: ChatCompletionMessage[Any] = ChatCompletionMessage(
         role="assistant",
-        content=content if (content or not tool_calls) else None,
-        reasoning_content=reasoning,
-        tool_calls=tool_calls or None,
+        content=msg_d["content"],
+        reasoning_content=msg_d["reasoning_content"],
+        tool_calls=tcs,
     )
     return ChatCompletion(
         id=req_id,
         created=created,
         model=model_id,
-        choices=[Choice(index=0, message=msg, finish_reason=finish_reason)],
-        usage=usage,
+        choices=[Choice(index=0, message=msg, finish_reason=choice0["finish_reason"])],
+        usage=usage_from_summary(summary),
+    )
+
+
+async def _collect_raw_chat_stream(
+    raw_stream: CompletionStream,
+    structured_json: bool,
+) -> ChatCompletion[Any]:
+    try:
+        parts = [chunk.choices[0].text async for chunk in raw_stream if chunk.choices[0].text]
+    finally:
+        await raw_stream.aclose()
+    return _build_chat_completion(
+        raw_stream.req_id,
+        raw_stream.created,
+        raw_stream.model_id,
+        "".join(parts),
+        structured_json,
+        raw_stream.raw_summary,
     )
 
 
@@ -725,8 +762,9 @@ async def _collect_completion_stream(stream_obj: CompletionStream) -> Completion
 
 
 class _AsyncChatCompletionsResource:
-    def __init__(self, sync_res: _ChatCompletionsResource) -> None:
+    def __init__(self, sync_res: _ChatCompletionsResource, request_lock: asyncio.Lock) -> None:
         self._sync = sync_res
+        self._request_lock = request_lock
 
     @overload
     async def create(
@@ -760,12 +798,18 @@ class _AsyncChatCompletionsResource:
 
     async def create(self, **kwargs: Any) -> ChatCompletion[Any] | ChatCompletionStream:
         if kwargs.get("stream"):
-            return await asyncio.to_thread(self._sync.create, **kwargs)
-        stream_kwargs: JsonDict = {**kwargs, "stream": True}
-        stream_obj = await asyncio.to_thread(self._sync.create, **stream_kwargs)
-        if not isinstance(stream_obj, ChatCompletionStream):  # pragma: no cover
-            return stream_obj
-        return await _collect_chat_stream(stream_obj)
+            open_kwargs: JsonDict = {k: v for k, v in kwargs.items() if k != "stream"}
+            return await run_detached(
+                lambda: self._sync.open_chat_stream(**open_kwargs),
+                on_cancel=lambda s: s.close(),
+            )
+        open_kwargs = {k: v for k, v in kwargs.items() if k != "stream"}
+        async with self._request_lock:
+            raw_stream, structured_json = await run_detached(
+                lambda: self._sync.open_raw_chat_stream(**open_kwargs),
+                on_cancel=lambda pair: pair[0].close(),
+            )
+            return await _collect_raw_chat_stream(raw_stream, structured_json)
 
     @overload
     async def parse[T](
@@ -793,26 +837,31 @@ class _AsyncChatCompletionsResource:
         **kwargs: Any,
     ) -> ChatCompletion[Any]:
         grammar, parser_target = compile_response_format(response_format)
-        stream_obj = await asyncio.to_thread(
-            self._sync.open_parse_stream,
-            messages=messages,
-            compiled_grammar=grammar,
-            **kwargs,
-        )
-        resp = await _collect_chat_stream(stream_obj)
+        async with self._request_lock:
+            raw_stream, structured_json = await run_detached(
+                lambda: self._sync.open_raw_chat_stream(
+                    messages=messages,
+                    response_format=None,
+                    compiled_grammar=grammar,
+                    **kwargs,
+                ),
+                on_cancel=lambda pair: pair[0].close(),
+            )
+            resp = await _collect_raw_chat_stream(raw_stream, structured_json)
         content = resp.choices[0].message.content or ""
         resp.choices[0].message.parsed = parse_structured_text(content, parser_target)
         return resp
 
 
 class _AsyncChatNamespace:
-    def __init__(self, sync_res: _ChatCompletionsResource) -> None:
-        self.completions = _AsyncChatCompletionsResource(sync_res)
+    def __init__(self, sync_res: _ChatCompletionsResource, request_lock: asyncio.Lock) -> None:
+        self.completions = _AsyncChatCompletionsResource(sync_res, request_lock)
 
 
 class _AsyncCompletionsResource:
-    def __init__(self, sync_res: _CompletionsResource) -> None:
+    def __init__(self, sync_res: _CompletionsResource, request_lock: asyncio.Lock) -> None:
         self._sync = sync_res
+        self._request_lock = request_lock
 
     @overload
     async def create(
@@ -843,13 +892,18 @@ class _AsyncCompletionsResource:
     ) -> CompletionStream: ...
 
     async def create(self, **kwargs: Any) -> Completion | CompletionStream:
+        open_kwargs: JsonDict = {k: v for k, v in kwargs.items() if k != "stream"}
         if kwargs.get("stream"):
-            return await asyncio.to_thread(self._sync.create, **kwargs)
-        stream_kwargs: JsonDict = {**kwargs, "stream": True}
-        stream_obj = await asyncio.to_thread(self._sync.create, **stream_kwargs)
-        if not isinstance(stream_obj, CompletionStream):  # pragma: no cover
-            return stream_obj
-        return await _collect_completion_stream(stream_obj)
+            return await run_detached(
+                lambda: self._sync.open_completion_stream(**open_kwargs),
+                on_cancel=lambda s: s.close(),
+            )
+        async with self._request_lock:
+            stream_obj = await run_detached(
+                lambda: self._sync.open_completion_stream(**open_kwargs),
+                on_cancel=lambda s: s.close(),
+            )
+            return await _collect_completion_stream(stream_obj)
 
 
 class _AsyncModelsResource:
@@ -876,8 +930,11 @@ class AsyncOpenAI:
             _lazy_init=isinstance(model, str),
             **model_kwargs,
         )
-        self.chat = _AsyncChatNamespace(self._sync_client.chat.completions)
-        self.completions = _AsyncCompletionsResource(self._sync_client.completions)
+        self._request_lock = asyncio.Lock()
+        self.chat = _AsyncChatNamespace(self._sync_client.chat.completions, self._request_lock)
+        self.completions = _AsyncCompletionsResource(
+            self._sync_client.completions, self._request_lock
+        )
         self.models = _AsyncModelsResource(self._sync_client.models)
 
     async def unload(self) -> None:

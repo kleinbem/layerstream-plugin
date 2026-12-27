@@ -255,6 +255,93 @@ fn download_truncation_progress_callback_and_sha256_mismatch_paths() {
         hf_gguf::expand_gguf_shard_filename("M-00003-of-00002.gguf"),
         vec!["M-00003-of-00002.gguf".to_string()]
     );
+    // Multibyte UTF-8 filename where `len() - 5` lands inside `é` must not panic.
+    assert_eq!(
+        hf_gguf::expand_gguf_shard_filename("é.bin"),
+        vec!["é.bin".to_string()]
+    );
+
+    // 6b. Resume when upstream ETag changed must restart cleanly from byte 0 instead of splicing.
+    let cache_etag = tempfile::tempdir().unwrap();
+    let etag_spec = hf_gguf::HfSpec::parse("hf://Org/EtagChange:m.gguf").unwrap();
+    let etag_dest = etag_spec.cache_path(cache_etag.path());
+    std::fs::create_dir_all(etag_dest.parent().unwrap()).unwrap();
+    std::fs::write(etag_dest.with_extension("gguf.part"), b"OLD_PREFIX").unwrap();
+    std::fs::write(
+        etag_dest.with_extension("gguf.part.meta"),
+        "etag=\"etag-old\"\n",
+    )
+    .unwrap();
+    let etag_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let etag_addr = etag_listener.local_addr().unwrap();
+    let etag_srv = thread::spawn(move || {
+        // Request 1: ranged resume returns 206 with a *new* ETag -> client must restart from 0.
+        if let Ok((mut s1, _)) = etag_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            let r1 = "HTTP/1.1 206 Partial Content\r\nETag: \"etag-new\"\r\nContent-Range: bytes 10-15/16\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSUFFIX";
+            let _ = s1.write_all(r1.as_bytes());
+        }
+        // Request 2: fresh byte-0 GET returns 200 OK with full payload.
+        if let Ok((mut s2, _)) = etag_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s2.read(&mut buf);
+            let body = "FRESH_FULL_GGUF!";
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"etag-new\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s2.write_all(r2.as_bytes());
+        }
+    });
+    _env.set("HF_ENDPOINT", &format!("http://{etag_addr}"));
+    let restarted =
+        hf_gguf::ensure_hf_downloaded("hf://Org/EtagChange:m.gguf", cache_etag.path()).unwrap();
+    let _ = etag_srv.join();
+    assert_eq!(std::fs::read(&restarted).unwrap(), b"FRESH_FULL_GGUF!");
+
+    // 6c. Truncated GGUF metadata headers across every recognized KV key return incomplete metadata.
+    let mut full_hdr = Vec::new();
+    let write_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut kvs = Vec::new();
+    let kv_entries: [(&str, u32, &[u8]); 10] = [
+        (
+            "general.architecture",
+            8,
+            &[5, 0, 0, 0, 0, 0, 0, 0, b'l', b'l', b'a', b'm', b'a'],
+        ),
+        (
+            "general.name",
+            8,
+            &[4, 0, 0, 0, 0, 0, 0, 0, b't', b'e', b's', b't'],
+        ),
+        ("general.file_type", 4, &2u32.to_le_bytes()),
+        ("general.quantization_version", 4, &2u32.to_le_bytes()),
+        ("llama.block_count", 4, &8u32.to_le_bytes()),
+        ("llama.context_length", 4, &4096u32.to_le_bytes()),
+        ("llama.embedding_length", 4, &256u32.to_le_bytes()),
+        ("llama.expert_count", 4, &4u32.to_le_bytes()),
+        ("llama.expert_used_count", 4, &2u32.to_le_bytes()),
+        ("llama.nextn_predict_layers", 4, &1u32.to_le_bytes()),
+    ];
+    for (k, vt, val) in kv_entries {
+        write_str(&mut kvs, k);
+        kvs.extend_from_slice(&vt.to_le_bytes());
+        kvs.extend_from_slice(val);
+    }
+    full_hdr.extend_from_slice(b"GGUF");
+    full_hdr.extend_from_slice(&3u32.to_le_bytes());
+    full_hdr.extend_from_slice(&0u64.to_le_bytes());
+    full_hdr.extend_from_slice(&(kv_entries.len() as u64).to_le_bytes());
+    full_hdr.extend_from_slice(&kvs);
+    let parsed_full = hf_gguf::parse_gguf_header_metadata(&full_hdr).unwrap();
+    assert_eq!(parsed_full.mtp_layers, 1);
+    for cut in 24..full_hdr.len() {
+        let _ = hf_gguf::parse_gguf_header_metadata(&full_hdr[..cut]);
+    }
 
     // 7. Pagination exhaustion (>32 pages) returns an explicit error instead of partial candidates.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

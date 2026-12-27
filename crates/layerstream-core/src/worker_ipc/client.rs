@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{
     Arc, BufRead, BufReader, Child, ChildStdin, Command, Context, DownloadProgress, Duration,
     EngineStatsSnapshot, GenerateSummary, HashMap, IncomingChatMessage, Instant, JoinHandle, Mutex,
@@ -604,6 +606,23 @@ impl WorkerCancelHandle {
 }
 
 impl WorkerStream {
+    #[cfg(test)]
+    pub(super) fn from_parts(
+        state: Arc<Mutex<WorkerState>>,
+        send_lock: Arc<Mutex<()>>,
+        req_id: u64,
+        rx: mpsc::Receiver<WorkerStreamEvent>,
+    ) -> Self {
+        Self {
+            state,
+            send_lock,
+            req_id,
+            rx,
+            done: false,
+            summary: None,
+        }
+    }
+
     /// Returns a lock-free-of-stream handle that can cancel this stream during a pending read.
     pub fn cancel_handle(&self) -> WorkerCancelHandle {
         WorkerCancelHandle {
@@ -621,9 +640,31 @@ impl WorkerStream {
         if self.done {
             return Ok(None);
         }
-        match self.rx.recv() {
-            Ok(WorkerStreamEvent::Chunk(text)) => Ok(Some(text)),
-            Ok(WorkerStreamEvent::Done(summary)) => {
+        self.handle_event(self.rx.recv().ok())
+    }
+
+    /// Reads the next chunk while polling `cancel` so a queued stream's closure
+    /// never blocks indefinitely behind an earlier long-running request.
+    pub fn next_chunk_with_cancel(&mut self, cancel: &AtomicBool) -> Result<Option<String>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            match self.rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(ev) => return self.handle_event(Some(ev)),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return self.handle_event(None),
+            }
+        }
+    }
+
+    fn handle_event(&mut self, ev: Option<WorkerStreamEvent>) -> Result<Option<String>> {
+        match ev {
+            Some(WorkerStreamEvent::Chunk(text)) => Ok(Some(text)),
+            Some(WorkerStreamEvent::Done(summary)) => {
                 self.done = true;
                 self.summary = summary.clone();
                 let mut st = self.state.lock();
@@ -633,13 +674,13 @@ impl WorkerStream {
                 }
                 Ok(None)
             }
-            Ok(WorkerStreamEvent::Error(err)) => {
+            Some(WorkerStreamEvent::Error(err)) => {
                 self.done = true;
                 let mut st = self.state.lock();
                 st.active_streams.remove(&self.req_id);
                 Err(anyhow!(err))
             }
-            Err(_) => {
+            None => {
                 self.done = true;
                 let mut st = self.state.lock();
                 st.active_streams.remove(&self.req_id);

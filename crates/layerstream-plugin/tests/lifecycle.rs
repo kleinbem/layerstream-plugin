@@ -261,11 +261,18 @@ async fn streaming_request_with_full_queue_gets_503() -> Result<()> {
         return Ok(());
     };
     let mut p = start_plugin(&model, &[]).await?;
-    // Launch all 8 streaming holders concurrently so all admission permits saturate together
-    // while request #1 is still prefilling/decoding, rather than waiting sequentially per socket.
+    // Open the first holder and confirm its 200 OK headers so it deterministically owns the
+    // exclusive worker lock, then launch the remaining 7 holders concurrently to fill the queue.
     let body = chat_body(2000, true);
-    let mut holder_tasks = Vec::with_capacity(8);
-    for _ in 0..8 {
+    let mut first_holder = post(p.port, "/v1/chat/completions", &body).await?;
+    let first_head = read_some(&mut first_holder, 1, Duration::from_secs(10)).await?;
+    assert!(
+        first_head.starts_with("HTTP/1.1 200"),
+        "expected first holder to stream 200 OK, got: {}",
+        first_head.lines().next().unwrap_or("")
+    );
+    let mut holder_tasks = Vec::with_capacity(7);
+    for _ in 0..7 {
         let port = p.port;
         let b = body.clone();
         holder_tasks.push(tokio::spawn(async move {
@@ -273,17 +280,10 @@ async fn streaming_request_with_full_queue_gets_503() -> Result<()> {
         }));
     }
     let mut holders = Vec::with_capacity(8);
+    holders.push(first_holder);
     for h in holder_tasks {
         holders.push(h.await??);
     }
-    // Confirm the first holder has started streaming (headers arrived) before probing saturation,
-    // and ensure no holder has prematurely returned EOF.
-    let first_head = read_some(&mut holders[0], 1, Duration::from_secs(10)).await?;
-    assert!(
-        first_head.starts_with("HTTP/1.1 200"),
-        "expected first holder to stream 200 OK, got: {}",
-        first_head.lines().next().unwrap_or("")
-    );
     let mut ninth = post(p.port, "/v1/chat/completions", &chat_body(16, true)).await?;
     let resp = read_to_end(&mut ninth, Duration::from_secs(15)).await?;
     let status = resp.lines().next().unwrap_or("").to_string();

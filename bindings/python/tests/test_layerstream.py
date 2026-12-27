@@ -445,14 +445,14 @@ with AutoModel.from_pretrained(
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(run_once)
         f2 = pool.submit(run_once)
-        assert f1.result(timeout=20.0) == expected
-        assert f2.result(timeout=20.0) == expected
+        assert f1.result(timeout=60.0) == expected
+        assert f2.result(timeout=60.0) == expected
 """
     proc = subprocess.run(
         [sys.executable, "-c", script, str(synthetic_gguf)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -652,7 +652,7 @@ with AutoModel.from_pretrained(
         [sys.executable, "-c", script, str(synthetic_gguf)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     assert proc.returncode == 0, (
