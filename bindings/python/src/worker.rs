@@ -11,8 +11,9 @@ use pyo3::exceptions::{PyFileNotFoundError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use super::{
-    LayerStreamError, VramBudgetArg, build_progress_callback, build_sample_params, map_open_err,
+use crate::LayerStreamError;
+use crate::convert::{
+    VramBudgetArg, build_progress_callback, build_sample_params, map_open_err,
     parse_incoming_chat_messages, parse_stop_sequences, parse_tools_arg, resolve_grammar_arg,
     serialize_to_pydict,
 };

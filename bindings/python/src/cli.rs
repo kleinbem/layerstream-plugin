@@ -21,7 +21,7 @@ use pyo3::exceptions::{PyEOFError, PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use serde_json::Value as JsonValue;
 
-use crate::VramBudgetArg;
+use crate::convert::VramBudgetArg;
 use crate::server::start_server;
 
 fn fmt_gib(n_bytes: Option<u64>) -> String {

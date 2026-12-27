@@ -15,7 +15,7 @@ use crate::LayerStreamError;
 use layerstream_core::{KvCacheType, StreamEngine, hf};
 use layerstream_server::{AppState, ModelRegistry, ServerConfig, serve_with_state_until};
 
-use crate::{VramBudgetArg, build_progress_callback, map_open_err};
+use crate::convert::{VramBudgetArg, build_progress_callback, map_open_err};
 
 struct ServerThreadState {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
