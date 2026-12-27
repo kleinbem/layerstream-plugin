@@ -144,7 +144,12 @@ where
 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(ptr)) => ptr,
+        Ok(Ok(ptr)) => {
+            // Clear any nested callback error (e.g. rejected re-entrant call) when the
+            // outer FFI call succeeds, keeping `layerstream_last_error()` NULL on success.
+            clear_last_error();
+            ptr
+        }
         Ok(Err(err)) => {
             set_last_error(format!("{err:#}"));
             ptr::null_mut()

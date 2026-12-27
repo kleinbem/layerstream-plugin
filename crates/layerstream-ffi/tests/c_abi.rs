@@ -498,6 +498,10 @@ fn engine_end_to_end_c_abi_lifecycle() {
         "unexpected re-entrant free error message: {}",
         rctx.free_err_msg
     );
+    assert!(
+        layerstream_last_error().is_null(),
+        "successful outer generate_stream must clear nested callback errors"
+    );
 
     // Pre-cancelled CancelToken returns finish_reason == "cancelled"
     let tok = layerstream_cancel_token_new();
@@ -537,6 +541,10 @@ fn engine_end_to_end_c_abi_lifecycle() {
     .unwrap();
     assert!(chat_stream_sum["prompt_tokens"].as_u64().unwrap() >= 1);
     assert!(chat_rctx.reentrant_was_null);
+    assert!(
+        layerstream_last_error().is_null(),
+        "successful outer chat_stream must clear nested callback errors"
+    );
 
     // KV trim, save_state, load_state, kv_clear
     let state_path = TempPath(

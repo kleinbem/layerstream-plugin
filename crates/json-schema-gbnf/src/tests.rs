@@ -1183,4 +1183,25 @@ fn rejects_unguarded_allof_ref_cycle_and_exponential_union_distribution() {
     });
     let gbnf = json_schema_to_gbnf(&guarded).expect("guarded recursion must still compile");
     assert_all_gbnf_rules_defined(&gbnf);
+
+    // Independent conjuncts referencing the same `$defs` entry must NOT be rejected as cycles.
+    let repeated_prop_ref: Value = serde_json::json!({
+        "$defs": { "S": { "type": "string" } },
+        "allOf": [
+            { "type": "object", "properties": { "x": { "$ref": "#/$defs/S" } } },
+            { "type": "object", "properties": { "x": { "$ref": "#/$defs/S" } } }
+        ]
+    });
+    let gbnf_prop = json_schema_to_gbnf(&repeated_prop_ref)
+        .expect("repeated non-recursive prop $ref must compile");
+    assert_all_gbnf_rules_defined(&gbnf_prop);
+
+    let root_ref_with_sibling: Value = serde_json::json!({
+        "$defs": { "S": { "type": "string" } },
+        "$ref": "#/$defs/S",
+        "allOf": [{ "$ref": "#/$defs/S" }]
+    });
+    let gbnf_sib = json_schema_to_gbnf(&root_ref_with_sibling)
+        .expect("root $ref with independent sibling $ref must compile");
+    assert_all_gbnf_rules_defined(&gbnf_sib);
 }

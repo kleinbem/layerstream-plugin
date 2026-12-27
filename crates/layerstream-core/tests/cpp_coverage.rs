@@ -1426,4 +1426,12 @@ fn public_eval_syncs_cached_kv_tokens_and_rejects_gap_save_state() {
     let gap_pos = (toks.len() + 4) as i32;
     assert!(engine.eval_greedy(&[toks[0]], gap_pos).is_err());
     assert_eq!(engine.cached_kv_len(), toks.len() + 1);
+
+    // 1-token generate_greedy must record prompt tokens once (not duplicated by prefill).
+    engine.kv_clear();
+    let generated = engine
+        .generate_greedy("a b c", 1)
+        .expect("1-token generate_greedy");
+    assert_eq!(generated.len(), 1);
+    assert_eq!(engine.cached_kv_len(), toks.len());
 }

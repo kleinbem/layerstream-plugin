@@ -100,6 +100,9 @@ fn hub_tilde_cache_expansion_auth_header_and_invalid_json_paths() {
             .download_url()
             .ends_with("/Org/Repo/resolve/refs%2Fpr%2F1/model.gguf")
     );
+    let resolve_encoded = HfSpec::parse("hf://Org/Repo/resolve/refs%2Fpr%2F1/model.gguf").unwrap();
+    assert_eq!(resolve_encoded, pr_parsed);
+    assert_eq!(resolve_encoded.download_url(), pr_parsed.download_url());
     let (repo_id, slash_rev) =
         hf_gguf::parse_repo_and_revision("Org/Repo@feature/foo", None).unwrap();
     assert_eq!(repo_id, "Org/Repo");

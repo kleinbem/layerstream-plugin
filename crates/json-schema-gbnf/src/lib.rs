@@ -39,20 +39,11 @@ const MAX_INTERSECT_OPS: usize = 2048;
 
 #[derive(Default)]
 struct IntersectState {
-    seen: BTreeSet<String>,
     depth: usize,
     ops: usize,
 }
 
 impl IntersectState {
-    fn from_active_refs(active: &BTreeSet<String>) -> Self {
-        Self {
-            seen: active.clone(),
-            depth: 0,
-            ops: 0,
-        }
-    }
-
     fn charge(&mut self, hint: &str) -> Result<()> {
         self.ops += 1;
         if self.ops > MAX_INTERSECT_OPS {
@@ -381,25 +372,19 @@ impl<'a> SchemaCompiler<'a> {
 
     fn deref_shallow(&self, val: &Value) -> Result<Value> {
         let mut state = IntersectState::default();
-        self.deref_shallow_with_state(val, &mut state)
+        let empty = BTreeSet::new();
+        let (v, _) = self.deref_shallow_with_ancestry(val, &empty, &mut state)?;
+        Ok(v)
     }
 
-    fn deref_shallow_with_state(&self, val: &Value, state: &mut IntersectState) -> Result<Value> {
-        let mut pushed = Vec::new();
-        let res = self.deref_shallow_keeping_seen(val, state, &mut pushed);
-        for r in pushed {
-            state.seen.remove(&r);
-        }
-        res
-    }
-
-    fn deref_shallow_keeping_seen(
+    fn deref_shallow_with_ancestry(
         &self,
         val: &Value,
+        ancestry: &BTreeSet<String>,
         state: &mut IntersectState,
-        pushed: &mut Vec<String>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, BTreeSet<String>)> {
         let mut cur = val.clone();
+        let mut seen = ancestry.clone();
         while let Value::Object(obj) = &cur {
             let Some(ref_val) = obj.get("$ref") else {
                 break;
@@ -407,28 +392,31 @@ impl<'a> SchemaCompiler<'a> {
             let Some(ref_str) = ref_val.as_str() else {
                 bail!("JSON Schema '$ref' must be a string");
             };
-            if !state.seen.insert(ref_str.to_string()) {
+            if !seen.insert(ref_str.to_string()) {
                 bail!("unguarded recursive JSON Schema $ref cycle at '{ref_str}'");
             }
-            pushed.push(ref_str.to_string());
             let target = self.resolve_ref(ref_str)?;
             let mut sib = obj.clone();
             sib.remove("$ref");
             cur = if has_validation_keys(&sib) {
+                // Independent sibling keywords do not inherit the `$ref` target's ancestry,
+                // while still sharing the intersection depth/ops budget.
                 match self.intersect_schemas_with_state(
                     &target,
                     &Value::Object(sib),
                     "ref",
+                    &seen,
+                    ancestry,
                     state,
                 )? {
                     Some(m) => m,
-                    None => return Ok(Value::Bool(false)),
+                    None => return Ok((Value::Bool(false), seen)),
                 }
             } else {
                 target
             };
         }
-        Ok(cur)
+        Ok((cur, seen))
     }
 
     /// Compiles `node`, returning `Ok(None)` when the schema branch is unsatisfiable (`false`).
@@ -488,10 +476,19 @@ impl<'a> SchemaCompiler<'a> {
                 bail!("unguarded recursive JSON Schema $ref cycle at '{ref_str}'");
             }
             let target = self.resolve_ref(ref_str)?;
+            let parent_refs = self.active_refs.clone();
             self.active_refs.insert(ref_str.to_string());
-            let mut state = IntersectState::from_active_refs(&self.active_refs);
-            let merged_opt =
-                self.intersect_schemas_with_state(&target, &Value::Object(sib), hint, &mut state)?;
+            let mut state = IntersectState::default();
+            // `target` inherits `self.active_refs` (including `ref_str`), while independent
+            // sibling constraints inherit only enclosing `parent_refs`.
+            let merged_opt = self.intersect_schemas_with_state(
+                &target,
+                &Value::Object(sib),
+                hint,
+                &self.active_refs,
+                &parent_refs,
+                &mut state,
+            )?;
             let res = match merged_opt {
                 Some(merged) => self.compile_value(&merged, hint),
                 None => Ok(None),
@@ -514,9 +511,16 @@ impl<'a> SchemaCompiler<'a> {
             } else {
                 Value::Bool(true)
             };
-            let mut state = IntersectState::from_active_refs(&self.active_refs);
+            let mut state = IntersectState::default();
             for item in all_of {
-                match self.intersect_schemas_with_state(&acc, item, hint, &mut state)? {
+                match self.intersect_schemas_with_state(
+                    &acc,
+                    item,
+                    hint,
+                    &self.active_refs,
+                    &self.active_refs,
+                    &mut state,
+                )? {
                     Some(next) => acc = next,
                     None => return Ok(None),
                 }
@@ -761,7 +765,8 @@ impl<'a> SchemaCompiler<'a> {
 
     fn intersect_schemas(&self, a: &Value, b: &Value, hint: &str) -> Result<Option<Value>> {
         let mut state = IntersectState::default();
-        self.intersect_schemas_with_state(a, b, hint, &mut state)
+        let empty = BTreeSet::new();
+        self.intersect_schemas_with_state(a, b, hint, &empty, &empty, &mut state)
     }
 
     fn intersect_schemas_with_state(
@@ -769,13 +774,14 @@ impl<'a> SchemaCompiler<'a> {
         a: &Value,
         b: &Value,
         hint: &str,
+        seen_a: &BTreeSet<String>,
+        seen_b: &BTreeSet<String>,
         state: &mut IntersectState,
     ) -> Result<Option<Value>> {
         state.enter(hint)?;
-        let mut pushed = Vec::new();
         let res = (|| -> Result<Option<Value>> {
-            let da = self.deref_shallow_keeping_seen(a, state, &mut pushed)?;
-            let db = self.deref_shallow_keeping_seen(b, state, &mut pushed)?;
+            let (da, next_seen_a) = self.deref_shallow_with_ancestry(a, seen_a, state)?;
+            let (db, next_seen_b) = self.deref_shallow_with_ancestry(b, seen_b, state)?;
             let (oa, ob) = match (&da, &db) {
                 (Value::Bool(false), _) | (_, Value::Bool(false)) => return Ok(None),
                 (Value::Bool(true), other) => return Ok(Some(other.clone())),
@@ -799,13 +805,27 @@ impl<'a> SchemaCompiler<'a> {
                     Value::Bool(true)
                 };
                 for item in arr {
-                    let Some(next) = self.intersect_schemas_with_state(&cur, item, hint, state)?
+                    let Some(next) = self.intersect_schemas_with_state(
+                        &cur,
+                        item,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )?
                     else {
                         return Ok(None);
                     };
                     cur = next;
                 }
-                return self.intersect_schemas_with_state(&cur, &db, hint, state);
+                return self.intersect_schemas_with_state(
+                    &cur,
+                    &db,
+                    hint,
+                    &next_seen_a,
+                    &next_seen_b,
+                    state,
+                );
             }
             if let Some(arr) = ob.get("allOf").and_then(Value::as_array) {
                 if arr.is_empty() {
@@ -819,13 +839,27 @@ impl<'a> SchemaCompiler<'a> {
                     Value::Bool(true)
                 };
                 for item in arr {
-                    let Some(next) = self.intersect_schemas_with_state(&cur, item, hint, state)?
+                    let Some(next) = self.intersect_schemas_with_state(
+                        &cur,
+                        item,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )?
                     else {
                         return Ok(None);
                     };
                     cur = next;
                 }
-                return self.intersect_schemas_with_state(&da, &cur, hint, state);
+                return self.intersect_schemas_with_state(
+                    &da,
+                    &cur,
+                    hint,
+                    &next_seen_a,
+                    &next_seen_b,
+                    state,
+                );
             }
 
             // Distribute over `anyOf`.
@@ -843,11 +877,21 @@ impl<'a> SchemaCompiler<'a> {
                 let mut out_branches = Vec::new();
                 for br in arr {
                     state.charge(hint)?;
-                    if let Some(step1) =
-                        self.intersect_schemas_with_state(&base_val, br, hint, state)?
-                        && let Some(step2) =
-                            self.intersect_schemas_with_state(&step1, &db, hint, state)?
-                    {
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &step1,
+                        &db,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
                         out_branches.push(step2);
                     }
                 }
@@ -872,11 +916,21 @@ impl<'a> SchemaCompiler<'a> {
                 let mut out_branches = Vec::new();
                 for br in arr {
                     state.charge(hint)?;
-                    if let Some(step1) =
-                        self.intersect_schemas_with_state(&base_val, br, hint, state)?
-                        && let Some(step2) =
-                            self.intersect_schemas_with_state(&da, &step1, hint, state)?
-                    {
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &da,
+                        &step1,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
                         out_branches.push(step2);
                     }
                 }
@@ -903,11 +957,21 @@ impl<'a> SchemaCompiler<'a> {
                 let mut out_branches = Vec::new();
                 for br in arr {
                     state.charge(hint)?;
-                    if let Some(step1) =
-                        self.intersect_schemas_with_state(&base_val, br, hint, state)?
-                        && let Some(step2) =
-                            self.intersect_schemas_with_state(&step1, &db, hint, state)?
-                    {
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_a,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &step1,
+                        &db,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
                         out_branches.push(step2);
                     }
                 }
@@ -932,11 +996,21 @@ impl<'a> SchemaCompiler<'a> {
                 let mut out_branches = Vec::new();
                 for br in arr {
                     state.charge(hint)?;
-                    if let Some(step1) =
-                        self.intersect_schemas_with_state(&base_val, br, hint, state)?
-                        && let Some(step2) =
-                            self.intersect_schemas_with_state(&da, &step1, hint, state)?
-                    {
+                    if let Some(step1) = self.intersect_schemas_with_state(
+                        &base_val,
+                        br,
+                        hint,
+                        &next_seen_b,
+                        &next_seen_b,
+                        state,
+                    )? && let Some(step2) = self.intersect_schemas_with_state(
+                        &da,
+                        &step1,
+                        hint,
+                        &next_seen_a,
+                        &next_seen_b,
+                        state,
+                    )? {
                         out_branches.push(step2);
                     }
                 }
@@ -1024,110 +1098,123 @@ impl<'a> SchemaCompiler<'a> {
             let items_b = ob.get("items");
             let max_pfx = pfx_a.map_or(0, Vec::len).max(pfx_b.map_or(0, Vec::len));
             // Structural children (array elements / object properties) guard `$ref` cycles,
-            // so clear `seen` while preserving shared `depth` and `ops` budgets.
-            let saved_seen = std::mem::take(&mut state.seen);
-            let child_res = (|| -> Result<()> {
-                if max_pfx > 0 {
-                    let mut merged_pfx = Vec::with_capacity(max_pfx);
-                    for idx in 0..max_pfx {
-                        let sa = pfx_a
-                            .and_then(|p| p.get(idx))
-                            .or(items_a)
-                            .unwrap_or(&Value::Bool(true));
-                        let sb = pfx_b
-                            .and_then(|p| p.get(idx))
-                            .or(items_b)
-                            .unwrap_or(&Value::Bool(true));
-                        let cell = self
-                            .intersect_schemas_with_state(
-                                sa,
-                                sb,
-                                &format!("{hint}-pfx-{idx}"),
-                                state,
-                            )?
-                            .unwrap_or(Value::Bool(false));
-                        merged_pfx.push(cell);
-                    }
-                    merged.insert("prefixItems".to_string(), Value::Array(merged_pfx));
+            // so pass empty ancestries while preserving shared `depth` and `ops` budgets.
+            let empty_seen = BTreeSet::new();
+            if max_pfx > 0 {
+                let mut merged_pfx = Vec::with_capacity(max_pfx);
+                for idx in 0..max_pfx {
+                    let sa = pfx_a
+                        .and_then(|p| p.get(idx))
+                        .or(items_a)
+                        .unwrap_or(&Value::Bool(true));
+                    let sb = pfx_b
+                        .and_then(|p| p.get(idx))
+                        .or(items_b)
+                        .unwrap_or(&Value::Bool(true));
+                    let cell = self
+                        .intersect_schemas_with_state(
+                            sa,
+                            sb,
+                            &format!("{hint}-pfx-{idx}"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged_pfx.push(cell);
                 }
-                match (items_a, items_b) {
-                    (Some(ia), Some(ib)) => {
-                        let cell = self
-                            .intersect_schemas_with_state(ia, ib, &format!("{hint}-items"), state)?
-                            .unwrap_or(Value::Bool(false));
-                        merged.insert("items".to_string(), cell);
-                    }
-                    (Some(ia), None) => {
-                        merged.insert("items".to_string(), ia.clone());
-                    }
-                    (None, Some(ib)) => {
-                        merged.insert("items".to_string(), ib.clone());
-                    }
-                    (None, None) => {}
+                merged.insert("prefixItems".to_string(), Value::Array(merged_pfx));
+            }
+            match (items_a, items_b) {
+                (Some(ia), Some(ib)) => {
+                    let cell = self
+                        .intersect_schemas_with_state(
+                            ia,
+                            ib,
+                            &format!("{hint}-items"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged.insert("items".to_string(), cell);
                 }
+                (Some(ia), None) => {
+                    merged.insert("items".to_string(), ia.clone());
+                }
+                (None, Some(ib)) => {
+                    merged.insert("items".to_string(), ib.clone());
+                }
+                (None, None) => {}
+            }
 
-                // 5. Intersect object `properties`, `required`, and `additionalProperties`.
-                let props_a = oa.get("properties").and_then(Value::as_object);
-                let props_b = ob.get("properties").and_then(Value::as_object);
-                let addl_a = oa.get("additionalProperties");
-                let addl_b = ob.get("additionalProperties");
+            // 5. Intersect object `properties`, `required`, and `additionalProperties`.
+            let props_a = oa.get("properties").and_then(Value::as_object);
+            let props_b = ob.get("properties").and_then(Value::as_object);
+            let addl_a = oa.get("additionalProperties");
+            let addl_b = ob.get("additionalProperties");
 
-                if props_a.is_some() || props_b.is_some() {
-                    let mut all_keys = Vec::new();
-                    if let Some(pa) = props_a {
-                        for k in pa.keys() {
+            if props_a.is_some() || props_b.is_some() {
+                let mut all_keys = Vec::new();
+                if let Some(pa) = props_a {
+                    for k in pa.keys() {
+                        all_keys.push(k.clone());
+                    }
+                }
+                if let Some(pb) = props_b {
+                    for k in pb.keys() {
+                        if !all_keys.contains(k) {
                             all_keys.push(k.clone());
                         }
                     }
-                    if let Some(pb) = props_b {
-                        for k in pb.keys() {
-                            if !all_keys.contains(k) {
-                                all_keys.push(k.clone());
-                            }
-                        }
-                    }
-                    let mut merged_props = Map::new();
-                    for k in all_keys {
-                        let eff_a = props_a
-                            .and_then(|p| p.get(&k))
-                            .or(addl_a)
-                            .unwrap_or(&Value::Bool(true));
-                        let eff_b = props_b
-                            .and_then(|p| p.get(&k))
-                            .or(addl_b)
-                            .unwrap_or(&Value::Bool(true));
-                        let prop_merged = self
-                            .intersect_schemas_with_state(
-                                eff_a,
-                                eff_b,
-                                &format!("{hint}-{k}"),
-                                state,
-                            )?
-                            .unwrap_or(Value::Bool(false));
-                        merged_props.insert(k, prop_merged);
-                    }
-                    merged.insert("properties".to_string(), Value::Object(merged_props));
                 }
+                let mut merged_props = Map::new();
+                for k in all_keys {
+                    let eff_a = props_a
+                        .and_then(|p| p.get(&k))
+                        .or(addl_a)
+                        .unwrap_or(&Value::Bool(true));
+                    let eff_b = props_b
+                        .and_then(|p| p.get(&k))
+                        .or(addl_b)
+                        .unwrap_or(&Value::Bool(true));
+                    let prop_merged = self
+                        .intersect_schemas_with_state(
+                            eff_a,
+                            eff_b,
+                            &format!("{hint}-{k}"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged_props.insert(k, prop_merged);
+                }
+                merged.insert("properties".to_string(), Value::Object(merged_props));
+            }
 
-                match (addl_a, addl_b) {
-                    (Some(aa), Some(ab)) => {
-                        let addl_merged = self
-                            .intersect_schemas_with_state(aa, ab, &format!("{hint}-addl"), state)?
-                            .unwrap_or(Value::Bool(false));
-                        merged.insert("additionalProperties".to_string(), addl_merged);
-                    }
-                    (Some(aa), None) => {
-                        merged.insert("additionalProperties".to_string(), aa.clone());
-                    }
-                    (None, Some(ab)) => {
-                        merged.insert("additionalProperties".to_string(), ab.clone());
-                    }
-                    (None, None) => {}
+            match (addl_a, addl_b) {
+                (Some(aa), Some(ab)) => {
+                    let addl_merged = self
+                        .intersect_schemas_with_state(
+                            aa,
+                            ab,
+                            &format!("{hint}-addl"),
+                            &empty_seen,
+                            &empty_seen,
+                            state,
+                        )?
+                        .unwrap_or(Value::Bool(false));
+                    merged.insert("additionalProperties".to_string(), addl_merged);
                 }
-                Ok(())
-            })();
-            state.seen = saved_seen;
-            child_res?;
+                (Some(aa), None) => {
+                    merged.insert("additionalProperties".to_string(), aa.clone());
+                }
+                (None, Some(ab)) => {
+                    merged.insert("additionalProperties".to_string(), ab.clone());
+                }
+                (None, None) => {}
+            }
 
             let req_a = extract_required_list(oa, hint)?;
             let req_b = extract_required_list(ob, hint)?;
@@ -1146,9 +1233,6 @@ impl<'a> SchemaCompiler<'a> {
 
             Ok(Some(Value::Object(merged)))
         })();
-        for r in pushed {
-            state.seen.remove(&r);
-        }
         state.exit();
         res
     }

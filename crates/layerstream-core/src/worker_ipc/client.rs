@@ -40,6 +40,17 @@ impl WorkerState {
             None
         }
     }
+
+    /// Tears down a broken/timed-out socket so partial JSON frames can never be reused,
+    /// and wakes all waiting RPCs and streams promptly.
+    fn fail_connection(&mut self) {
+        self.loaded = false;
+        if let Some(sock) = self.sock_writer.take() {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+        self.pending_rpc.clear();
+        self.active_streams.clear();
+    }
 }
 
 /// Parent-side handle to an isolated worker subprocess.
@@ -222,11 +233,15 @@ impl WorkerClient {
                 "model has been unloaded"
             )));
         }
-        let sock = st
-            .sock_writer
-            .as_mut()
-            .ok_or_else(|| WorkerError::new("RuntimeError", "model has been unloaded"))?;
-        send_json_line(sock, msg).map_err(|e| {
+        let send_res = {
+            let sock = st
+                .sock_writer
+                .as_mut()
+                .ok_or_else(|| WorkerError::new("RuntimeError", "model has been unloaded"))?;
+            send_json_line(sock, msg)
+        };
+        send_res.map_err(|e| {
+            st.fail_connection();
             anyhow!(WorkerError::new(
                 "RuntimeError",
                 format!("worker IPC send failed: {e}")
@@ -562,15 +577,19 @@ impl WorkerCancelHandle {
         let _send_guard = self.send_lock.lock();
         let mut st = self.state.lock();
         let cancel_id = st.alloc_id();
-        if let Some(sock) = st.sock_writer.as_mut() {
+        let ok = if let Some(sock) = st.sock_writer.as_mut() {
             send_json_line(
                 sock,
                 &json!({"id": cancel_id, "op": "cancel", "params": {"target_id": self.req_id}}),
             )
             .is_ok()
         } else {
-            false
+            return false;
+        };
+        if !ok {
+            st.fail_connection();
         }
+        ok
     }
 }
 
@@ -629,7 +648,7 @@ impl WorkerStream {
             let _send_guard = self.send_lock.lock();
             let mut st = self.state.lock();
             let cancel_id = st.alloc_id();
-            if let Some(sock) = st.sock_writer.as_mut() {
+            let ok = if let Some(sock) = st.sock_writer.as_mut() {
                 send_json_line(
                     sock,
                     &json!({"id": cancel_id, "op": "cancel", "params": {"target_id": self.req_id}}),
@@ -637,7 +656,11 @@ impl WorkerStream {
                 .is_ok()
             } else {
                 false
+            };
+            if !ok && st.sock_writer.is_some() {
+                st.fail_connection();
             }
+            ok
         };
 
         if cancel_sent {

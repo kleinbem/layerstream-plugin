@@ -443,7 +443,6 @@ impl StreamEngine {
             match eval_res {
                 Ok(tok) => {
                     next_tok = tok;
-                    self.cached_kv_tokens.extend_from_slice(chunk);
                     spec_stats.sweeps += 1;
                     pos += chunk.len() as i32;
                 }

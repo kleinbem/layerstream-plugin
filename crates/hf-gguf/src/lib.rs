@@ -140,7 +140,7 @@ impl HfSpec {
             let clean_file = if let Some(after_resolve) = tail.strip_prefix("resolve/") {
                 if let Some((rev_part, f)) = after_resolve.split_once('/') {
                     if !rev_part.is_empty() && revision == "main" {
-                        revision = rev_part.to_string();
+                        revision = decode_url_path_component(rev_part)?;
                     }
                     f
                 } else {
@@ -739,6 +739,41 @@ pub(crate) fn validate_revision(rev: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(crate) fn decode_url_path_component(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                )));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                ))
+            })?;
+            let val = u8::from_str_radix(hex, 16).map_err(|_| {
+                HfError::InvalidSpec(format!(
+                    "invalid percent-encoding in Hugging Face revision '{s}'"
+                ))
+            })?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        HfError::InvalidSpec(format!(
+            "invalid UTF-8 in percent-encoded Hugging Face revision '{s}'"
+        ))
+    })
 }
 
 pub(crate) fn encode_url_path_component(s: &str) -> String {
