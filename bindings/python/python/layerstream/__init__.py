@@ -583,7 +583,7 @@ class AutoModel:
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
     ) -> None:
-        await run_detached(self.unload)
+        await run_detached(self.unload, daemon=False)
 
     @override
     def __repr__(self) -> str:

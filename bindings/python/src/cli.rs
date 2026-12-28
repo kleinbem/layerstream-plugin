@@ -24,13 +24,37 @@ fn build_cancel_progress_cb(cancel: Arc<AtomicBool>) -> ProgressCallback {
         if cancel.load(Ordering::Acquire) {
             return Err(HfError::DownloadFailed("cancelled by user".into()));
         }
+        let shard_tag = if ev.shard_count > 1 {
+            format!("[{}/{}] ", ev.shard_index, ev.shard_count)
+        } else {
+            String::new()
+        };
+        let done_gib = ev.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         if ev.done && !ev.cached {
             let _ = writeln!(
                 std::io::stderr(),
-                "[layerstream-hf] ready: {} ({:.2} GiB)",
+                "[layerstream-hf] {shard_tag}ready: {} ({done_gib:.2} GiB, {:.1} MiB/s)",
                 ev.filename,
-                ev.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                ev.mib_per_s,
             );
+        } else if !ev.cached && !ev.done && ev.downloaded_bytes > 0 {
+            if let Some(total) = ev.total_bytes.filter(|&t| t > 0) {
+                let pct = (ev.downloaded_bytes as f64 / total as f64) * 100.0;
+                let total_gib = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[layerstream-hf] {shard_tag}{}: {done_gib:.2} / {total_gib:.2} GiB ({pct:.1}%, {:.1} MiB/s)",
+                    ev.filename,
+                    ev.mib_per_s,
+                );
+            } else {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[layerstream-hf] {shard_tag}{}: {done_gib:.2} GiB ({:.1} MiB/s)",
+                    ev.filename,
+                    ev.mib_per_s,
+                );
+            }
         }
         Ok(())
     })
@@ -52,9 +76,20 @@ where
     loop {
         if let Err(err) = py.check_signals() {
             cancel.store(true, Ordering::Release);
-            py.detach(move || {
-                let _ = worker.join();
-            });
+            // Bound post-interrupt wait so a stalled network read or download lock cannot hang
+            // Ctrl-C indefinitely; join cleanly if the worker exits within the grace window.
+            let grace_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < grace_deadline {
+                match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        py.detach(move || {
+                            let _ = worker.join();
+                        });
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
             return Err(err);
         }
         match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {

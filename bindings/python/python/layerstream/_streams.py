@@ -35,16 +35,19 @@ async def run_detached[T](
     fn: Callable[[], T],
     *,
     on_cancel: Callable[[T], None] | None = None,
+    daemon: bool = True,
 ) -> T:
-    """Run blocking work on an independent daemon thread so a saturated or
-    single-worker default asyncio executor cannot deadlock opens or cleanup."""
+    """Run blocking work on an independent thread so a saturated or single-worker
+    default asyncio executor cannot deadlock opens or cleanup. Pass ``daemon=False``
+    for teardown operations that must finish reaping child processes even if the
+    awaiting task is cancelled before process exit."""
     loop = asyncio.get_running_loop()
     done: asyncio.Future[T] = loop.create_future()
 
     def _finish(result: T | None, exc: BaseException | None) -> None:
         if done.done():
             if exc is None and on_cancel is not None and result is not None:
-                threading.Thread(target=on_cancel, args=(result,), daemon=True).start()
+                threading.Thread(target=on_cancel, args=(result,), daemon=daemon).start()
             return
         if exc is not None:
             done.set_exception(exc)
@@ -64,7 +67,7 @@ async def run_detached[T](
             if exc is None and on_cancel is not None and result is not None:
                 on_cancel(result)
 
-    threading.Thread(target=_runner, daemon=True).start()
+    threading.Thread(target=_runner, daemon=daemon).start()
     return await done
 
 

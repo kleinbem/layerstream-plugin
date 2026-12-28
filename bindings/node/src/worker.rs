@@ -138,22 +138,24 @@ impl NativeWorkerStream {
 
     #[napi]
     pub async fn next_chunk(&self) -> Result<Option<String>> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
         let inner = Arc::clone(&self.inner);
         let last_summary = Arc::clone(&self.last_summary);
         let closed = Arc::clone(&self.closed);
         run_blocking(move || {
-            // Hold the mutex across `next_chunk()` so overlapping reads serialize instead of
-            // observing an empty slot and falsely reporting end-of-stream.
+            // Hold the mutex across `next_chunk()` so overlapping reads and background `cancel()`
+            // teardown serialize cleanly, ensuring `stream.close()` completes and captures any
+            // final summary before EOF is reported to JavaScript.
             let mut guard = inner.lock();
-            if closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
             let Some(stream) = guard.as_mut() else {
                 return Ok(None);
             };
+            if closed.load(Ordering::SeqCst) {
+                stream.close();
+                if let Some(s) = stream.summary() {
+                    *last_summary.lock() = Some(s);
+                }
+                return Ok(None);
+            }
             let res = stream.next_chunk_with_cancel(&closed);
             if closed.load(Ordering::SeqCst) {
                 stream.close();

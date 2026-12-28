@@ -663,7 +663,7 @@ with AutoModel.from_pretrained(
 def test_sigint_cancels_isolated_worker_generation(
     synthetic_gguf: Path,
 ) -> None:
-    """SIGINT must interrupt isolated-worker stream=False and stream=True and leave worker usable."""
+    """SIGINT must interrupt blocked isolated-worker stream=False and stream=True calls promptly."""
     script = """
 import signal, sys, threading, time
 from layerstream import AutoModel
@@ -672,63 +672,92 @@ with AutoModel.from_pretrained(
     sys.argv[1],
     isolated_worker=True,
     use_gpu=False,
-    ctx_size=256,
+    ctx_size=1024,
     batch_size=64,
     vram_budget_mb=0,
     prefer_direct_io=False,
 ) as model:
-    # 1. Non-streaming isolated generate honors SIGINT while worker is busy.
-    in_call = False
-    interrupted = False
-    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
-    timer.start()
-    try:
-        for _ in range(64):
-            in_call = True
-            try:
-                model.generate(
-                    "a b c d e f",
-                    max_tokens=192,
-                    temperature=0.0,
-                    ngram_speculation=False,
-                )
-            except KeyboardInterrupt:
-                interrupted = in_call
-                break
-            finally:
-                in_call = False
-    finally:
-        timer.cancel()
-    assert interrupted, "KeyboardInterrupt was not raised inside isolated generate()"
-
+    # Sanity baseline before interruption tests.
     recovered = model.generate("a b c d", max_tokens=4, temperature=0.0)
     assert isinstance(recovered, str) and len(recovered) > 0
 
-    # 2. Streaming isolated generate honors SIGINT and leaves worker usable.
-    in_call = False
-    interrupted = False
-    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
-    timer.start()
+    # 1. Start a long-running isolated stream and verify SIGINT interrupts a queued non-streaming
+    # generate() call within a bounded window (not after normal completion).
+    long_stream = model.generate(
+        "a b c d e f",
+        max_tokens=900,
+        temperature=0.0,
+        stream=True,
+        ngram_speculation=False,
+    )
     try:
-        for _ in range(64):
-            in_call = True
+        # Ensure stream A is actively occupying the worker engine before queueing B.
+        first = next(long_stream)
+        assert isinstance(first, str)
+
+        timer = threading.Timer(0.01, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
+        timer.start()
+        try:
+            got_kbi = False
+            completed_before_kbi = False
             try:
-                for _ in model.generate(
+                model.generate(
                     "a b c d e f",
-                    max_tokens=192,
+                    max_tokens=900,
                     temperature=0.0,
-                    stream=True,
                     ngram_speculation=False,
-                ):
-                    pass
+                )
+                completed_before_kbi = True
             except KeyboardInterrupt:
-                interrupted = in_call
-                break
-            finally:
-                in_call = False
+                got_kbi = True
+            assert got_kbi and not completed_before_kbi, (
+                f"expected KeyboardInterrupt inside isolated generate(), got_kbi={got_kbi} completed={completed_before_kbi}"
+            )
+        finally:
+            timer.cancel()
+        assert time.monotonic() - started < 2.0
     finally:
-        timer.cancel()
-    assert interrupted, "KeyboardInterrupt was not raised inside isolated streaming generate()"
+        long_stream.close()
+
+    # 2. Verify SIGINT interrupts a blocked isolated streaming next() call within a bounded window.
+    long_stream2 = model.generate(
+        "a b c d e f",
+        max_tokens=900,
+        temperature=0.0,
+        stream=True,
+        ngram_speculation=False,
+    )
+    try:
+        assert isinstance(next(long_stream2), str)
+        blocked_stream = model.generate(
+            "a b c d e f",
+            max_tokens=900,
+            temperature=0.0,
+            stream=True,
+            ngram_speculation=False,
+        )
+        timer = threading.Timer(0.01, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
+        timer.start()
+        try:
+            got_kbi = False
+            completed_before_kbi = False
+            try:
+                for _ in blocked_stream:
+                    pass
+                completed_before_kbi = True
+            except KeyboardInterrupt:
+                got_kbi = True
+            assert got_kbi and not completed_before_kbi, (
+                f"expected KeyboardInterrupt inside isolated stream, got_kbi={got_kbi} completed={completed_before_kbi}"
+            )
+        finally:
+            timer.cancel()
+            blocked_stream.close()
+        assert time.monotonic() - started < 2.0
+    finally:
+        long_stream2.close()
 
     recovered2 = model.generate("a b c d", max_tokens=4, temperature=0.0)
     assert recovered2 == recovered

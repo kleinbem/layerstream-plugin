@@ -467,6 +467,13 @@ impl WorkerClient {
             st.pending_rpc.remove(&req_id);
         }
 
+        if cancel_sent_at.is_some() || cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(anyhow!(WorkerError::new(
+                "CancelledError",
+                "generation cancelled"
+            )));
+        }
+
         if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             let kind = resp
                 .get("err_type")
