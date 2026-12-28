@@ -6,10 +6,10 @@ use clap::Args;
 use layerstream_core::{
     HardwareProfile, KvCacheType, ProfileOverride, StreamEngine, hf, probe_storage_mib_per_s,
 };
-use layerstream_server::{ModelRegistry, ServerConfig};
-
-const MIN_STREAMING_STORAGE_MIB_S: f64 = 150.0;
-const OVERSIZE_GUARD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+use layerstream_server::{
+    ModelRegistry, OVERSIZE_GUARD_BYTES, ServerConfig, VRAM_FIT_HEADROOM_BYTES,
+    evaluate_slow_storage_guard,
+};
 
 #[derive(Debug, Clone, Args)]
 #[expect(clippy::struct_excessive_bools, reason = "clap CLI flags struct")]
@@ -297,6 +297,7 @@ impl EngineArgs {
                 vram_budget_auto,
                 kv_cache_type,
                 use_gpu,
+                allow_slow: self.allow_slow,
                 prefer_direct_io,
                 cpu_embeddings,
                 cpu_head: false,
@@ -364,31 +365,25 @@ pub fn run_preflight_checks(
         let size_bytes = entry.meta.total_file_bytes;
         let size_gib = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let fits_in_vram = gpu_mem
-            .map(|(free_b, _)| size_bytes.saturating_add(768 * 1024 * 1024) < free_b)
+            .map(|(free_b, _)| size_bytes.saturating_add(VRAM_FIT_HEADROOM_BYTES) < free_b)
             .unwrap_or(false);
 
         let probe_res = probe_storage_mib_per_s(&entry.path, true).ok();
         let (mib_s, direct_ok) = probe_res.unwrap_or((0.0, false));
         let is_oversize = size_bytes >= OVERSIZE_GUARD_BYTES && !fits_in_vram;
 
-        if is_oversize
-            && use_gpu
-            && probe_res.is_some()
-            && mib_s > 0.0
-            && mib_s < MIN_STREAMING_STORAGE_MIB_S
-        {
-            let msg = format!(
-                "storage for '{}' ({size_gib:.1} GiB) measured only {mib_s:.0} MiB/s \
-                 (minimum recommended {MIN_STREAMING_STORAGE_MIB_S:.0} MiB/s NVMe; \
-                 estimated decode would be <0.02 tok/s). Move the GGUF to local NVMe \
-                 or pass --allow-slow for offline batch use.",
-                entry.id
-            );
-            if allow_slow || gpu_mem.is_none() {
-                tracing::warn!("{msg}");
-            } else {
-                bail!("{msg}");
-            }
+        // In GPU-free parent startup (`print_report == false`, `gpu_mem == None`), emit an early
+        // advisory warning here while deferring VRAM-aware rejection to the inference process
+        // (`AppState::load_pair`) so the idle parent never pins a GPU driver context.
+        if let Some(warn_msg) = evaluate_slow_storage_guard(
+            &entry.id,
+            size_bytes,
+            use_gpu,
+            allow_slow,
+            gpu_mem,
+            probe_res.map(|(m, _)| m),
+        )? {
+            tracing::warn!("{warn_msg}");
         }
 
         if is_oversize && !direct_ok {

@@ -34,6 +34,8 @@ pub(crate) struct WorkerSpec {
     pub(crate) vram_budget_auto: bool,
     pub(crate) kv_cache_type: String,
     pub(crate) use_gpu: bool,
+    #[serde(default)]
+    pub(crate) allow_slow: bool,
     pub(crate) prefer_direct_io: bool,
     pub(crate) cpu_embeddings: bool,
     pub(crate) cpu_head: bool,

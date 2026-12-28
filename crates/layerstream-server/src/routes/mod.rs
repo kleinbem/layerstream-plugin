@@ -12,7 +12,10 @@ pub use auth::{
     WORKER_TOKEN_HEADER, api_error, build_router_with_api_key, build_router_with_token,
     with_api_key_auth,
 };
-pub use state::{AppState, LoadedPair, ServerConfig};
+pub use state::{
+    AppState, LoadedPair, MIN_STREAMING_STORAGE_MIB_S, OVERSIZE_GUARD_BYTES, ServerConfig,
+    VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
+};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -214,6 +217,7 @@ mod tests {
             vram_budget_auto: false,
             kv_cache_type: KvCacheType::F16,
             use_gpu: false,
+            allow_slow: false,
             prefer_direct_io: false,
             cpu_embeddings: false,
             cpu_head: false,
@@ -267,6 +271,7 @@ mod tests {
             vram_budget_auto: false,
             kv_cache_type: KvCacheType::F16,
             use_gpu: false,
+            allow_slow: false,
             prefer_direct_io: false,
             cpu_embeddings: false,
             cpu_head: false,
@@ -334,5 +339,154 @@ mod tests {
         .unwrap();
         assert!(!sent);
         drop(rx);
+    }
+
+    #[test]
+    fn slow_storage_guard_enforces_in_inference_process_and_respects_vram_and_allow_slow() {
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+
+        use layerstream_core::ModelMeta;
+
+        use super::{ModelEntry, OVERSIZE_GUARD_BYTES, evaluate_slow_storage_guard};
+
+        let big_bytes = 14 * 1024 * 1024 * 1024u64;
+        let gpu_8g = Some((8 * 1024 * 1024 * 1024u64, 8 * 1024 * 1024 * 1024u64));
+        let gpu_24g = Some((24 * 1024 * 1024 * 1024u64, 24 * 1024 * 1024 * 1024u64));
+
+        // Direct evaluation: rejects oversize spill on slow storage when GPU memory is known
+        // and `--allow-slow` is false.
+        let err = evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, Some(50.0))
+            .expect_err("slow storage without --allow-slow must fail closed");
+        assert!(err.to_string().contains("--allow-slow"), "{err:#}");
+        assert!(err.to_string().contains("50 MiB/s"), "{err:#}");
+
+        // `--allow-slow` or GPU-free parent (`gpu_mem == None`) downgrades to an advisory warning.
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, true, true, gpu_8g, Some(50.0))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, true, false, None, Some(50.0))
+                .unwrap()
+                .is_some()
+        );
+
+        // Model fits in VRAM, fast storage, small model, or `--no-gpu` all pass silently.
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_24g, Some(50.0))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, Some(500.0))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            evaluate_slow_storage_guard(
+                "small",
+                OVERSIZE_GUARD_BYTES - 1,
+                true,
+                false,
+                gpu_8g,
+                Some(50.0)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, false, false, gpu_8g, Some(50.0))
+                .unwrap()
+                .is_none()
+        );
+
+        let make_state = |use_gpu: bool, allow_slow: bool| {
+            AppState::new(ServerConfig {
+                registry: ModelRegistry::default(),
+                n_ctx: 2048,
+                n_batch: 256,
+                n_threads: 1,
+                resident_layers: None,
+                vram_budget_bytes: 0,
+                vram_budget_auto: false,
+                kv_cache_type: KvCacheType::F16,
+                use_gpu,
+                allow_slow,
+                prefer_direct_io: true,
+                cpu_embeddings: false,
+                cpu_head: false,
+                stream_head: false,
+                moe_active_streaming: false,
+                io_threads: None,
+                expert_cache_bytes: None,
+                idle_timeout: Duration::ZERO,
+                enable_ngram_speculation: false,
+                max_draft_tokens: 0,
+                max_queued_requests: 1,
+            })
+        };
+        let entry = ModelEntry {
+            id: "big-14b".to_string(),
+            path: PathBuf::from("/mnt/slow/big-14b.gguf"),
+            draft_path: None,
+            meta: ModelMeta {
+                architecture: "qwen2".to_string(),
+                name: Some("big-14b".to_string()),
+                n_layers: 48,
+                context_length: Some(32768),
+                total_file_bytes: big_bytes,
+            },
+        };
+
+        // Inference process guard rejects slow storage when `!allow_slow` and model exceeds VRAM.
+        let strict_state = make_state(true, false);
+        let err = strict_state
+            .enforce_slow_storage_for_entry(&entry, |_| gpu_8g, |_, _| Some(50.0))
+            .expect_err("worker load path must reject slow storage without --allow-slow");
+        assert!(err.to_string().contains("big-14b"), "{err:#}");
+
+        // Fast NVMe passes cleanly.
+        assert_eq!(
+            strict_state
+                .enforce_slow_storage_for_entry(&entry, |_| gpu_8g, |_, _| Some(2000.0))
+                .unwrap(),
+            gpu_8g
+        );
+
+        // When model fits in VRAM, storage probe is skipped entirely.
+        let storage_probes = AtomicUsize::new(0);
+        assert_eq!(
+            strict_state
+                .enforce_slow_storage_for_entry(
+                    &entry,
+                    |_| gpu_24g,
+                    |_, _| {
+                        storage_probes.fetch_add(1, Ordering::Relaxed);
+                        Some(50.0)
+                    },
+                )
+                .unwrap(),
+            gpu_24g
+        );
+        assert_eq!(storage_probes.load(Ordering::Relaxed), 0);
+
+        // `--allow-slow` skips storage rejection and avoids probing GPU/storage unnecessarily.
+        let allow_state = make_state(true, true);
+        assert_eq!(
+            allow_state
+                .enforce_slow_storage_for_entry(
+                    &entry,
+                    |_| {
+                        storage_probes.fetch_add(1, Ordering::Relaxed);
+                        gpu_8g
+                    },
+                    |_, _| Some(50.0),
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(storage_probes.load(Ordering::Relaxed), 0);
     }
 }

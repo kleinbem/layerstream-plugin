@@ -43,6 +43,7 @@ pub async fn run_worker_process() -> Result<()> {
         vram_budget_auto: spec.vram_budget_auto,
         kv_cache_type: parse_kv_cache_type(&spec.kv_cache_type)?,
         use_gpu: spec.use_gpu,
+        allow_slow: spec.allow_slow,
         prefer_direct_io: spec.prefer_direct_io,
         cpu_embeddings: spec.cpu_embeddings,
         cpu_head: spec.cpu_head,
