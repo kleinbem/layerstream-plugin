@@ -54,24 +54,25 @@ async fn unload_model(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let (loading_status, loading_error) = state.loading_snapshot();
-    if let Some(err) = loading_error {
+    if loading_error.is_some() {
+        // `/health` is intentionally unauthenticated for liveness probes; keep raw OS/path
+        // details in server logs (recorded once when loading fails) rather than exposing them here.
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
                 "status": "error",
-                "error": err,
+                "error": "model loading failed",
                 "models": state.model_count(),
                 "loaded": state.residency.is_loaded(),
             })),
         )
             .into_response();
     }
-    if let Some(status) = loading_status {
+    if loading_status.is_some() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "status": "loading",
-                "detail": status,
                 "models": state.model_count(),
                 "loaded": false,
             })),

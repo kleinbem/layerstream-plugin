@@ -153,6 +153,7 @@ impl AppState {
     /// Atomically publishes a background pull failure and clears `loading_status` under
     /// a single lock so concurrent readers never observe neither status nor error.
     pub fn set_loading_failed(&self, err: String) {
+        tracing::error!(error = %err, "background model loading failed");
         let mut guard = self.loading.write();
         guard.1 = Some(err);
         guard.0 = None;

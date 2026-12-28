@@ -381,6 +381,14 @@ async fn server_chat_text_streaming_unload_errors_and_graceful_serve() {
         .await
         .unwrap();
     assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(err_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(err_body["status"], "error");
+    assert_eq!(err_body["error"], "model loading failed");
 
     // Clear error and swap registry via snapshot/set_registry.
     state.set_loading_error(None);

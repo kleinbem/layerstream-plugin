@@ -192,6 +192,7 @@ impl WorkerCoordinator {
     }
 
     pub fn set_loading_failed(&self, err: String) {
+        tracing::error!(error = %err, "background model loading failed");
         let mut guard = self.loading.write();
         guard.1 = Some(err);
         guard.0 = None;
