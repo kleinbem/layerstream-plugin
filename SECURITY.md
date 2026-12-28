@@ -45,10 +45,17 @@ reported to the respective upstream project.
   the same trust boundary as `LD_LIBRARY_PATH`; do not run `layerstream-plugin`
   with untrusted environment variables or elevated privileges.
 - **Standalone HTTP server (`serve` / `start_server`):** Binds to `127.0.0.1` by
-  default. When binding to a non-loopback address, configure `--api-key`
-  (`LAYERSTREAM_API_KEY`) and place a TLS-terminating reverse proxy with rate
-  limiting in front if reachable from untrusted networks. `/health` remains
-  intentionally unauthenticated for liveness probes.
+  default. When binding to a non-loopback address, require authentication:
+  - `layerstream-plugin serve` and `python -m layerstream serve` accept
+    `--api-key` or the `LAYERSTREAM_API_KEY` environment variable.
+  - Python `layerstream.start_server(...)` and `layerstream.serve(...)` do not
+    read `LAYERSTREAM_API_KEY`; pass `api_key=...` explicitly.
+  If the server is reachable from untrusted networks, terminate TLS and enforce
+  rate limiting at a reverse proxy, and block direct external access to the
+  listener (via firewall rules or binding only to a loopback/private interface
+  reachable by the proxy) so clients cannot bypass TLS or send Bearer keys over
+  plaintext HTTP. `/health` remains intentionally unauthenticated for liveness
+  probes.
 
 ## What to Expect
 

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::{
     Arc, BufRead, BufReader, Child, ChildStdin, Command, Context, DownloadProgress, Duration,
     EngineStatsSnapshot, GenerateSummary, HashMap, IncomingChatMessage, Instant, JoinHandle, Mutex,
-    ParsedAssistantOutput, ProgressCallback, Read, Result, Stdio, TcpListener, TcpStream, Value,
+    ParsedAssistantOutput, ProgressCallback, Result, Stdio, TcpListener, TcpStream, Value,
     WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStreamEvent, Write, anyhow, bail,
     generate_auth_token, json, mpsc, send_json_line, thread,
 };
@@ -30,37 +30,67 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 fn read_bounded_handshake_line(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
+    conn_deadline: Instant,
 ) -> std::io::Result<Option<String>> {
     let mut buf = Vec::with_capacity(max_bytes.min(512));
-    let limit = (max_bytes as u64).saturating_add(1);
-    let n = reader.take(limit).read_until(b'\n', &mut buf)?;
-    if n == 0 || buf.len() > max_bytes {
-        return Ok(None);
+    loop {
+        let remaining = conn_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                None
+            } else {
+                String::from_utf8(buf).ok()
+            });
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len() + take > max_bytes {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(String::from_utf8(buf).ok());
+        }
+        let chunk_len = available.len();
+        if buf.len() + chunk_len > max_bytes {
+            return Ok(None);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
     }
-    Ok(String::from_utf8(buf).ok())
 }
 
 /// Accepts loopback TCP connections until one presents the expected one-time auth token within
-/// `deadline`, rejecting stray/malformed/oversized local connections without aborting startup.
+/// `deadline`, rejecting stray/malformed/oversized/slowloris local connections without aborting
+/// startup.
 fn accept_authenticated_worker(
     listener: &TcpListener,
     port: u16,
     expected_token: &str,
     deadline: Instant,
+    per_conn_timeout: Duration,
     mut check_child_exit: impl FnMut() -> Result<()>,
 ) -> Result<(TcpStream, BufReader<TcpStream>)> {
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     bail!("timed out waiting for isolated worker to connect on 127.0.0.1:{port}");
                 }
+                let conn_deadline = now + remaining.min(per_conn_timeout);
                 if stream.set_nonblocking(false).is_err()
                     || stream.set_nodelay(true).is_err()
-                    || stream
-                        .set_read_timeout(Some(remaining.min(HANDSHAKE_PER_CONN_TIMEOUT)))
-                        .is_err()
                     || stream
                         .set_write_timeout(Some(Duration::from_secs(5)))
                         .is_err()
@@ -71,9 +101,11 @@ fn accept_authenticated_worker(
                     continue;
                 };
                 let mut reader = BufReader::new(cloned);
-                let Ok(Some(hello_line)) =
-                    read_bounded_handshake_line(&mut reader, MAX_HANDSHAKE_LINE_BYTES)
-                else {
+                let Ok(Some(hello_line)) = read_bounded_handshake_line(
+                    &mut reader,
+                    MAX_HANDSHAKE_LINE_BYTES,
+                    conn_deadline,
+                ) else {
                     check_child_exit()?;
                     continue;
                 };
@@ -213,8 +245,13 @@ impl WorkerClient {
         // Accept TCP connections with a 30s deadline while watching for early child exit,
         // rejecting stray or malformed local connections without aborting worker startup.
         let deadline = Instant::now() + Duration::from_secs(30);
-        let (stream, reader) =
-            accept_authenticated_worker(&listener, port, &token, deadline, || {
+        let (stream, reader) = accept_authenticated_worker(
+            &listener,
+            port,
+            &token,
+            deadline,
+            HANDSHAKE_PER_CONN_TIMEOUT,
+            || {
                 if let Some(child) = child_guard.0.as_mut()
                     && let Ok(Some(status)) = child.try_wait()
                 {
@@ -222,7 +259,8 @@ impl WorkerClient {
                     bail!("isolated worker exited during startup (status: {status})");
                 }
                 Ok(())
-            })?;
+            },
+        )?;
         drop(listener);
 
         let child = child_guard.0.take();
@@ -884,6 +922,8 @@ pub(super) fn reader_loop(mut reader: BufReader<TcpStream>, state: Arc<Mutex<Wor
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::*;
 
     #[test]
@@ -927,9 +967,15 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut accepted, _reader) =
-            accept_authenticated_worker(&listener, port, &expected_token, deadline, || Ok(()))
-                .expect("valid worker must succeed after rogue peers are rejected");
+        let (mut accepted, _reader) = accept_authenticated_worker(
+            &listener,
+            port,
+            &expected_token,
+            deadline,
+            HANDSHAKE_PER_CONN_TIMEOUT,
+            || Ok(()),
+        )
+        .expect("valid worker must succeed after rogue peers are rejected");
 
         let mut peer = peer_thread.join().expect("peer thread");
         accepted.write_all(b"ok\n").expect("write to valid worker");
@@ -940,15 +986,65 @@ mod tests {
     }
 
     #[test]
+    fn handshake_drops_slowloris_peer_on_absolute_deadline_and_accepts_valid_worker() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        listener.set_nonblocking(true).expect("set_nonblocking");
+        let expected_token = "b".repeat(64);
+        let per_conn_timeout = Duration::from_millis(150);
+
+        let token_for_thread = expected_token.clone();
+        let peer_thread = thread::spawn(move || {
+            // Trickle 1 byte every 40ms (faster than per_conn_timeout per read, but exceeds the
+            // total per_conn_timeout budget across reads).
+            if let Ok(mut slow) = TcpStream::connect(("127.0.0.1", port)) {
+                for _ in 0..10 {
+                    if slow.write_all(b"{").is_err() || slow.flush().is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+            let mut valid = TcpStream::connect(("127.0.0.1", port)).expect("connect valid worker");
+            let hello = format!("{{\"token\":\"{token_for_thread}\"}}\n");
+            valid.write_all(hello.as_bytes()).expect("write hello");
+            valid.flush().expect("flush hello");
+            valid
+        });
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        let (_accepted, _reader) = accept_authenticated_worker(
+            &listener,
+            port,
+            &expected_token,
+            deadline,
+            per_conn_timeout,
+            || Ok(()),
+        )
+        .expect("valid worker must succeed after slowloris peer hits absolute deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "slowloris peer must be bounded by absolute per-connection deadline"
+        );
+        let _peer = peer_thread.join().expect("peer thread");
+    }
+
+    #[test]
     fn handshake_aborts_immediately_when_child_exits_early() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
         let port = listener.local_addr().expect("local_addr").port();
         listener.set_nonblocking(true).expect("set_nonblocking");
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let err = accept_authenticated_worker(&listener, port, "expected", deadline, || {
-            bail!("child exited early")
-        })
+        let err = accept_authenticated_worker(
+            &listener,
+            port,
+            "expected",
+            deadline,
+            HANDSHAKE_PER_CONN_TIMEOUT,
+            || bail!("child exited early"),
+        )
         .expect_err("must surface early child exit");
         assert!(err.to_string().contains("child exited early"));
     }

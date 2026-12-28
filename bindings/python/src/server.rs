@@ -356,7 +356,9 @@ pub(crate) fn start_server(
                 }
             };
             if !local_addr.ip().is_loopback() && api_key.is_none() {
-                eprintln!(
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[layerstream] WARNING: listening on non-loopback address {local_addr} without api_key; /v1/* endpoints including /v1/unload are exposed unauthenticated"
                 );
             }
