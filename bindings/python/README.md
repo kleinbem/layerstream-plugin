@@ -45,12 +45,24 @@ Prefill a large system prompt or repository context once, save the quantized (`q
 from layerstream import AutoModel
 
 with AutoModel.from_pretrained("Qwen/Qwen2.5-14B-Instruct") as model:
-    model.chat([{"role": "system", "content": repo_context}, {"role": "user", "content": "Ready?"}], max_tokens=8)
+    model.chat(
+        [{"role": "system", "content": repo_context}, {"role": "user", "content": "Ready?"}],
+        max_tokens=8,
+    )
     model.save_state("repo_context.kv")
 
 with AutoModel.from_pretrained("Qwen/Qwen2.5-14B-Instruct") as model:
     model.load_state("repo_context.kv")
-    print(model.chat([{"role": "system", "content": repo_context}, {"role": "user", "content": "Ready?"}, {"role": "assistant", "content": "Yes."}, {"role": "user", "content": "Summarize module A."}]))
+    print(
+        model.chat(
+            [
+                {"role": "system", "content": repo_context},
+                {"role": "user", "content": "Ready?"},
+                {"role": "assistant", "content": "Yes."},
+                {"role": "user", "content": "Summarize module A."},
+            ]
+        )
+    )
 ```
 
 ## True 0 MB VRAM Handoff (`isolated_worker=True`)
@@ -81,9 +93,11 @@ Use `layerstream.OpenAI` or `layerstream.AsyncOpenAI` in-process (no daemon or p
 from pydantic import BaseModel
 from layerstream import OpenAI
 
+
 class HardwareVerdict(BaseModel):
     quant: str
     fits_edge_gpu: bool
+
 
 with OpenAI("Qwen/Qwen2.5-14B-Instruct", isolated_worker=True) as client:
     resp = client.chat.completions.parse(

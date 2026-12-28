@@ -132,8 +132,7 @@ def _dataclass_to_json_schema(
             param_name != "self"
             and param_name not in init_field_names
             and param.default is inspect.Parameter.empty
-            and param.kind
-            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         ):
             raise ValueError(
                 f"dataclass '{dc_cls.__name__}' has required non-field parameter "
