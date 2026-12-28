@@ -466,31 +466,20 @@ fn read_pinned_commit(spec: &HfSpec, cache_root: &Path) -> Option<String> {
     is_hex_commit_sha(trimmed).then(|| trimmed.to_ascii_lowercase())
 }
 
-fn write_pinned_commit(spec: &HfSpec, cache_root: &Path, commit_sha: &str) -> Result<()> {
-    let pin_path = spec.commit_pin_path(cache_root);
-    if let Some(parent) = pin_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            HfError::io(
-                format!("create commit pin directory {}", parent.display()),
-                e,
-            )
-        })?;
+fn write_commit_file(path: &Path, commit_sha: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let tmp_path = pin_path.with_extension(format!("commit.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, format!("{commit_sha}\n"))
-        .map_err(|e| HfError::io(format!("write commit pin {}", tmp_path.display()), e))?;
-    fs::rename(&tmp_path, &pin_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        HfError::io(
-            format!(
-                "publish commit pin {} -> {}",
-                tmp_path.display(),
-                pin_path.display()
-            ),
-            e,
-        )
+    let tmp = path.with_extension(format!("commit.tmp.{}", std::process::id()));
+    fs::write(&tmp, format!("{commit_sha}\n"))?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
     })?;
     Ok(())
+}
+
+fn write_pinned_commit(spec: &HfSpec, cache_root: &Path, commit_sha: &str) -> Result<()> {
+    write_commit_file(&spec.commit_pin_path(cache_root), commit_sha)
 }
 
 fn shard_commit_path_for(dest: &Path) -> PathBuf {
@@ -506,14 +495,7 @@ fn read_shard_commit(dest: &Path) -> Option<String> {
 }
 
 fn write_shard_commit(dest: &Path, commit_sha: &str) -> Result<()> {
-    let path = shard_commit_path_for(dest);
-    let tmp = path.with_extension(format!("commit.tmp.{}", std::process::id()));
-    fs::write(&tmp, format!("{commit_sha}\n"))
-        .map_err(|e| HfError::io(format!("write shard commit {}", tmp.display()), e))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        HfError::io(format!("publish shard commit {}", path.display()), e)
-    })
+    write_commit_file(&shard_commit_path_for(dest), commit_sha)
 }
 
 fn extract_repo_commit_header(headers: &ureq::http::HeaderMap) -> Option<String> {
