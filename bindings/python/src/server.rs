@@ -355,6 +355,11 @@ pub(crate) fn start_server(
                     return;
                 }
             };
+            if !local_addr.ip().is_loopback() && api_key.is_none() {
+                eprintln!(
+                    "[layerstream] WARNING: listening on non-loopback address {local_addr} without api_key; /v1/* endpoints including /v1/unload are exposed unauthenticated"
+                );
+            }
             let state = AppState::new(server_cfg);
             let run_state = state.clone();
             let _ = ready_tx.send(Ok((

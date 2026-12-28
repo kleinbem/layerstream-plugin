@@ -65,11 +65,14 @@ pub async fn serve_with_coordinator_and_api_key(
 async fn coord_health(State(state): State<WorkerCoordinator>) -> impl IntoResponse {
     let (loading_status, loading_error) = state.loading_snapshot();
     if let Some(err) = loading_error {
+        // `/health` is intentionally unauthenticated for liveness probes; keep raw OS/path
+        // details in server logs rather than exposing them in the public response body.
+        tracing::debug!(error = %err, "coordinator health endpoint reporting model loading error");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
                 "status": "error",
-                "error": err,
+                "error": "model loading failed",
                 "models": state.model_count(),
                 "loaded": state.is_loaded(),
                 "worker_isolated": true,
@@ -77,12 +80,11 @@ async fn coord_health(State(state): State<WorkerCoordinator>) -> impl IntoRespon
         )
             .into_response();
     }
-    if let Some(status) = loading_status {
+    if loading_status.is_some() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "status": "loading",
-                "detail": status,
                 "models": state.model_count(),
                 "loaded": false,
                 "worker_isolated": true,
