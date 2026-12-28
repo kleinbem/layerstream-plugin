@@ -117,38 +117,45 @@ impl NativeWorkerStream {
     #[napi]
     pub fn cancel(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.cancel_handle.cancel();
-        // Use non-blocking `try_lock` so synchronous cancellation never stalls the JS thread
-        // while `next_chunk()` holds `self.inner`; `cancel_handle.cancel()` unblocks the reader,
-        // which observes `self.closed` and closes the stream before releasing the lock.
-        if let Some(mut guard) = self.inner.try_lock()
-            && let Some(stream) = guard.as_mut()
-        {
-            stream.close();
-            if let Some(s) = stream.summary() {
-                *self.last_summary.lock() = Some(s);
-            }
-        }
+        let cancel_handle = self.cancel_handle.clone();
+        let inner = Arc::clone(&self.inner);
+        let last_summary = Arc::clone(&self.last_summary);
+        // Keep all blocking socket writes and stream teardown off the JS event-loop thread.
+        napi::bindgen_prelude::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cancel_handle.cancel();
+                let mut guard = inner.lock();
+                if let Some(stream) = guard.as_mut() {
+                    stream.close();
+                    if let Some(s) = stream.summary() {
+                        *last_summary.lock() = Some(s);
+                    }
+                }
+            })
+            .await;
+        });
     }
 
     #[napi]
     pub async fn next_chunk(&self) -> Result<Option<String>> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
         let inner = Arc::clone(&self.inner);
         let last_summary = Arc::clone(&self.last_summary);
         let closed = Arc::clone(&self.closed);
         run_blocking(move || {
-            // Hold the mutex across `next_chunk()` so overlapping reads serialize instead of
-            // observing an empty slot and falsely reporting end-of-stream.
+            // Hold the mutex across `next_chunk()` so overlapping reads and background `cancel()`
+            // teardown serialize cleanly, ensuring `stream.close()` completes and captures any
+            // final summary before EOF is reported to JavaScript.
             let mut guard = inner.lock();
-            if closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
             let Some(stream) = guard.as_mut() else {
                 return Ok(None);
             };
+            if closed.load(Ordering::SeqCst) {
+                stream.close();
+                if let Some(s) = stream.summary() {
+                    *last_summary.lock() = Some(s);
+                }
+                return Ok(None);
+            }
             let res = stream.next_chunk_with_cancel(&closed);
             if closed.load(Ordering::SeqCst) {
                 stream.close();

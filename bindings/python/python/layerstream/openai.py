@@ -938,7 +938,7 @@ class AsyncOpenAI:
         self.models = _AsyncModelsResource(self._sync_client.models)
 
     async def unload(self) -> None:
-        await asyncio.to_thread(self._sync_client.unload)
+        await run_detached(self._sync_client.unload, daemon=False)
 
     aclose = unload
     close = unload

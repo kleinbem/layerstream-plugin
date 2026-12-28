@@ -660,6 +660,122 @@ with AutoModel.from_pretrained(
     )
 
 
+def test_sigint_cancels_isolated_worker_generation(
+    synthetic_gguf: Path,
+) -> None:
+    """SIGINT must interrupt blocked isolated-worker stream=False and stream=True calls promptly."""
+    script = """
+import signal, sys, threading, time
+from layerstream import AutoModel
+
+with AutoModel.from_pretrained(
+    sys.argv[1],
+    isolated_worker=True,
+    use_gpu=False,
+    ctx_size=256,
+    batch_size=64,
+    vram_budget_mb=0,
+    prefer_direct_io=False,
+) as model:
+    # Sanity baseline before interruption tests.
+    recovered = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert isinstance(recovered, str) and len(recovered) > 0
+
+    # 1. Start a long-running isolated stream and verify SIGINT interrupts a queued non-streaming
+    # generate() call within a bounded window (not after normal completion).
+    long_stream = model.generate(
+        "a b c d e f",
+        max_tokens=240,
+        temperature=0.0,
+        stream=True,
+        ngram_speculation=False,
+    )
+    try:
+        # Ensure stream A is actively occupying the worker engine before queueing B.
+        first = next(long_stream)
+        assert isinstance(first, str)
+
+        timer = threading.Timer(0.005, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
+        timer.start()
+        try:
+            got_kbi = False
+            completed_before_kbi = False
+            try:
+                model.generate(
+                    "a b c d e f",
+                    max_tokens=240,
+                    temperature=0.0,
+                    ngram_speculation=False,
+                )
+                completed_before_kbi = True
+            except KeyboardInterrupt:
+                got_kbi = True
+            assert got_kbi and not completed_before_kbi, (
+                f"expected KeyboardInterrupt inside isolated generate(), got_kbi={got_kbi} completed={completed_before_kbi}"
+            )
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"isolated generate() SIGINT cancel took {elapsed:.3f}s"
+    finally:
+        long_stream.close()
+
+    # 2. Verify SIGINT interrupts a blocked isolated streaming next() call within a bounded window.
+    long_stream2 = model.generate(
+        "a b c d e f",
+        max_tokens=240,
+        temperature=0.0,
+        stream=True,
+        ngram_speculation=False,
+    )
+    try:
+        assert isinstance(next(long_stream2), str)
+        blocked_stream = model.generate(
+            "a b c d e f",
+            max_tokens=240,
+            temperature=0.0,
+            stream=True,
+            ngram_speculation=False,
+        )
+        timer = threading.Timer(0.005, signal.raise_signal, args=(signal.SIGINT,))
+        started = time.monotonic()
+        timer.start()
+        try:
+            got_kbi = False
+            completed_before_kbi = False
+            try:
+                for _ in blocked_stream:
+                    pass
+                completed_before_kbi = True
+            except KeyboardInterrupt:
+                got_kbi = True
+            assert got_kbi and not completed_before_kbi, (
+                f"expected KeyboardInterrupt inside isolated stream, got_kbi={got_kbi} completed={completed_before_kbi}"
+            )
+        finally:
+            timer.cancel()
+            blocked_stream.close()
+        elapsed2 = time.monotonic() - started
+        assert elapsed2 < 5.0, f"isolated stream SIGINT cancel took {elapsed2:.3f}s"
+    finally:
+        long_stream2.close()
+
+    recovered2 = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert recovered2 == recovered
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(synthetic_gguf)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"isolated SIGINT test failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
 def test_interpreter_exit_with_live_model_and_stream(synthetic_gguf: Path) -> None:
     """Exiting Python without calling .close() or .unload() must not crash or hang."""
     script = (

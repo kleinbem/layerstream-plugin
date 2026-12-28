@@ -1,10 +1,11 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use layerstream_core::KvCacheType;
 use layerstream_core::worker_ipc::{
-    WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
+    WorkerChunkPoll, WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
 };
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyFileNotFoundError, PyTypeError, PyValueError};
@@ -51,23 +52,72 @@ impl PyWorkerStream {
             return Ok(None);
         };
 
-        let res = py.detach(move || {
-            let next = stream.next_chunk();
-            (stream, next)
-        });
-        let (mut stream, next) = res;
-        let was_closed = self.closed.load(Ordering::SeqCst);
-        if was_closed {
-            stream = py.detach(move || {
-                stream.close();
-                stream
+        loop {
+            if let Err(err) = py.check_signals() {
+                self.closed.store(true, Ordering::SeqCst);
+                let cancel_handle = self.cancel_handle.clone();
+                stream = py.detach(move || {
+                    let _ = cancel_handle.cancel();
+                    stream.close();
+                    stream
+                });
+                *self.inner.lock() = Some(stream);
+                return Err(err);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                stream = py.detach(move || {
+                    stream.close();
+                    stream
+                });
+                *self.inner.lock() = Some(stream);
+                return Ok(None);
+            }
+
+            let step = py.detach(|| {
+                let res = stream.next_chunk_timeout(Duration::from_millis(25), &self.closed);
+                (stream, res)
             });
+            stream = step.0;
+            match step.1 {
+                Ok(WorkerChunkPoll::TimedOut) => continue,
+                Ok(WorkerChunkPoll::Chunk(text)) => {
+                    let was_closed = self.closed.load(Ordering::SeqCst);
+                    if was_closed {
+                        stream = py.detach(move || {
+                            stream.close();
+                            stream
+                        });
+                        *self.inner.lock() = Some(stream);
+                        return Ok(None);
+                    }
+                    *self.inner.lock() = Some(stream);
+                    return Ok(Some(text));
+                }
+                Ok(WorkerChunkPoll::Done) => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        stream = py.detach(move || {
+                            stream.close();
+                            stream
+                        });
+                    }
+                    *self.inner.lock() = Some(stream);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    let was_closed = self.closed.load(Ordering::SeqCst);
+                    if was_closed {
+                        stream = py.detach(move || {
+                            stream.close();
+                            stream
+                        });
+                        *self.inner.lock() = Some(stream);
+                        return Ok(None);
+                    }
+                    *self.inner.lock() = Some(stream);
+                    return Err(map_worker_err(err));
+                }
+            }
         }
-        *self.inner.lock() = Some(stream);
-        if was_closed {
-            return Ok(None);
-        }
-        next.map_err(map_worker_err)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -411,9 +461,40 @@ impl PyWorkerClient {
             )?;
             return Ok(py_stream.into_any());
         }
-        let (text, sum) = py
-            .detach(move || client.generate(&prompt, &params))
-            .map_err(map_worker_err)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let rx = Mutex::new(rx);
+        let worker = std::thread::spawn(move || {
+            let res = client.generate_with_cancel(&prompt, &params, Some(cancel_bg.as_ref()));
+            let _ = tx.send(res);
+        });
+        let (text, sum) = loop {
+            if let Err(err) = py.check_signals() {
+                cancel.store(true, Ordering::Release);
+                py.detach(move || {
+                    let _ = worker.join();
+                });
+                return Err(err);
+            }
+            match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
+                Ok(res) => {
+                    py.detach(move || {
+                        let _ = worker.join();
+                    });
+                    break res.map_err(map_worker_err)?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    py.detach(move || {
+                        let _ = worker.join();
+                    });
+                    return Err(LayerStreamError::new_err(
+                        "isolated worker RPC thread terminated unexpectedly",
+                    ));
+                }
+            }
+        };
         if return_summary {
             let py_sum = sum.map(|s| serialize_to_pydict(py, &s)).transpose()?;
             return Ok((text, py_sum).into_pyobject(py)?.into_any().unbind());
@@ -529,9 +610,40 @@ impl PyWorkerClient {
             )?;
             return Ok(py_stream.into_any());
         }
-        let (text, parsed, sum) = py
-            .detach(move || client.chat(&msgs, &params))
-            .map_err(map_worker_err)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let rx = Mutex::new(rx);
+        let worker = std::thread::spawn(move || {
+            let res = client.chat_with_cancel(&msgs, &params, Some(cancel_bg.as_ref()));
+            let _ = tx.send(res);
+        });
+        let (text, parsed, sum) = loop {
+            if let Err(err) = py.check_signals() {
+                cancel.store(true, Ordering::Release);
+                py.detach(move || {
+                    let _ = worker.join();
+                });
+                return Err(err);
+            }
+            match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
+                Ok(res) => {
+                    py.detach(move || {
+                        let _ = worker.join();
+                    });
+                    break res.map_err(map_worker_err)?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    py.detach(move || {
+                        let _ = worker.join();
+                    });
+                    return Err(LayerStreamError::new_err(
+                        "isolated worker RPC thread terminated unexpectedly",
+                    ));
+                }
+            }
+        };
         let payload: Py<PyAny> = if parse_output {
             match parsed {
                 Some(p) => serialize_to_pydict(py, &p)?.into_any().unbind(),

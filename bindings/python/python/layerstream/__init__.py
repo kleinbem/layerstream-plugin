@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import atexit
 import contextlib
 import ctypes
@@ -121,7 +120,7 @@ from ._layerstream import (  # noqa: E402
     recommend,
     start_server,
 )
-from ._streams import AsyncStreamMixin as _AsyncStreamMixin  # noqa: E402
+from ._streams import AsyncStreamMixin as _AsyncStreamMixin, run_detached  # noqa: E402
 from ._types import (  # noqa: E402
     CheckReportDict,
     EngineStatsDict,
@@ -584,7 +583,7 @@ class AutoModel:
         exc_val: BaseException | None = None,
         exc_tb: TracebackType | None = None,
     ) -> None:
-        await asyncio.to_thread(self.unload)
+        await run_detached(self.unload, daemon=False)
 
     @override
     def __repr__(self) -> str:
