@@ -790,7 +790,10 @@ impl WorkerStream {
                 self.done = true;
                 let mut st = self.state.lock();
                 st.active_streams.remove(&self.req_id);
-                Ok(None)
+                Err(anyhow!(WorkerError::new(
+                    "RuntimeError",
+                    "isolated worker stream disconnected before completion"
+                )))
             }
         }
     }

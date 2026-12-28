@@ -23,6 +23,63 @@ use crate::speculator::{DraftModelProposer, NgramProposer, SpeculationStats};
 
 const RC_CANCELLED: c_int = -100;
 
+/// Default context window applied by `stream_engine.cpp` when `n_ctx == 0`.
+pub const DEFAULT_N_CTX: u32 = 2048;
+
+/// Estimates the VRAM reserve (weights + compute scratch + KV cache) required by a fully resident
+/// draft model so target + draft allocation stays within explicit or auto VRAM budgets.
+pub fn estimate_draft_vram_reserve_bytes(
+    draft_path: &Path,
+    n_ctx: u32,
+    kv_cache_type: KvCacheType,
+) -> u64 {
+    let draft_bytes = GgufIndex::open(draft_path)
+        .map(|idx| idx.meta.total_file_bytes)
+        .unwrap_or_else(|_| std::fs::metadata(draft_path).map(|m| m.len()).unwrap_or(0));
+    let effective_ctx = if n_ctx == 0 { DEFAULT_N_CTX } else { n_ctx };
+    let kv_scale_num: u64 = match kv_cache_type {
+        KvCacheType::F16 => 4,
+        KvCacheType::Q8_0 => 2,
+        KvCacheType::Q4_0 => 1,
+    };
+    // ~16 KiB/token at Q4_0 -> ~32 KiB/tok at Q8_0 -> ~64 KiB/tok at F16 (conservative for 0.5B-1.5B).
+    let draft_kv_bytes = (effective_ctx as u64)
+        .saturating_mul(16 * 1024)
+        .saturating_mul(kv_scale_num);
+    draft_bytes
+        .saturating_add(64 * 1024 * 1024)
+        .saturating_add(draft_kv_bytes)
+}
+
+/// Computes the target engine's `vram_budget_bytes` after accounting for `draft_reserve`.
+///
+/// - In auto mode (`vram_budget_auto == true`), passes `draft_reserve` so C++ subtracts it from the
+///   probed safe GPU cap.
+/// - With an explicit non-zero ceiling (`vram_budget_bytes > 0`), fails closed if the draft alone
+///   would exhaust or exceed the requested ceiling instead of saturating to 0 and loading anyway.
+/// - With an unset ceiling (`vram_budget_bytes == 0`), returns `0` (unchanged).
+pub fn resolve_target_vram_budget(
+    vram_budget_bytes: u64,
+    vram_budget_auto: bool,
+    draft_reserve: u64,
+) -> Result<u64> {
+    if vram_budget_auto {
+        return Ok(draft_reserve);
+    }
+    if vram_budget_bytes > 0 {
+        if draft_reserve >= vram_budget_bytes {
+            const MIB: u64 = 1024 * 1024;
+            bail!(
+                "explicit VRAM budget ({} MiB) cannot accommodate draft model reserve ({} MiB); increase VRAM budget or disable draft_model",
+                vram_budget_bytes / MIB,
+                draft_reserve.div_ceil(MIB),
+            );
+        }
+        return Ok(vram_budget_bytes - draft_reserve);
+    }
+    Ok(0)
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptTooLongError {
     pub prompt_tokens: usize,
@@ -785,5 +842,22 @@ mod mtp_guard_tests {
         assert!(cfg.expert_cache_bytes.is_none());
         let ref_cfg = EngineConfig::reference("demo.gguf");
         assert!(ref_cfg.full_resident_reference);
+    }
+
+    #[test]
+    fn resolve_target_vram_budget_enforces_explicit_ceiling_for_draft() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Auto mode passes draft_reserve through for C++ subtraction.
+        assert_eq!(resolve_target_vram_budget(0, true, GIB).unwrap(), GIB);
+        // Unset explicit ceiling (0) stays 0 regardless of draft reserve.
+        assert_eq!(resolve_target_vram_budget(0, false, 2 * GIB).unwrap(), 0);
+        // Explicit ceiling larger than draft reserve subtracts draft reserve cleanly.
+        assert_eq!(
+            resolve_target_vram_budget(4 * GIB, false, GIB).unwrap(),
+            3 * GIB
+        );
+        // Explicit ceiling that cannot accommodate the draft fails closed.
+        assert!(resolve_target_vram_budget(GIB, false, 2 * GIB).is_err());
+        assert!(resolve_target_vram_budget(GIB, false, GIB).is_err());
     }
 }

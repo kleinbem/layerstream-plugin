@@ -140,7 +140,10 @@ impl LoadedSession {
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
 
-        let (mut draft_proposer, mut draft_path) = if let Some(draft_spec) = opts.draft_model {
+        let vram_budget_auto = opts.vram_budget_auto && opts.resident_layers.is_none();
+        let (mut draft_proposer, mut draft_path, mut draft_reserve) = if let Some(draft_spec) =
+            opts.draft_model
+        {
             if is_auto_draft {
                 match hf::resolve_auto_draft_model(
                     &resolved_target,
@@ -150,19 +153,38 @@ impl LoadedSession {
                     opts.on_progress,
                 )? {
                     Some(resolved_draft) => {
-                        let mut draft_cfg = EngineConfig::reference(&resolved_draft.local_path);
-                        draft_cfg.n_ctx = ctx_size;
-                        draft_cfg.n_batch = batch_size.clamp(16, 64);
-                        draft_cfg.n_threads = n_threads.max(1);
-                        draft_cfg.kv_cache_type = opts.kv_cache_type;
-                        draft_cfg.use_gpu = opts.use_gpu;
-                        draft_cfg.prefer_direct_io = opts.prefer_direct_io;
-                        match DraftModelProposer::open(draft_cfg, max_draft_tokens) {
-                            Ok(proposer) => (Some(proposer), Some(resolved_draft.local_path)),
-                            Err(_) => (None, None),
+                        let reserve = crate::engine::estimate_draft_vram_reserve_bytes(
+                            &resolved_draft.local_path,
+                            ctx_size,
+                            opts.kv_cache_type,
+                        );
+                        if !vram_budget_auto
+                            && opts.vram_budget_bytes > 0
+                            && reserve >= opts.vram_budget_bytes
+                        {
+                            tracing::warn!(
+                                draft_mib = reserve / (1024 * 1024),
+                                budget_mib = opts.vram_budget_bytes / (1024 * 1024),
+                                "auto draft model exceeds explicit vram_budget_bytes; falling back to n-gram speculation"
+                            );
+                            (None, None, 0)
+                        } else {
+                            let mut draft_cfg = EngineConfig::reference(&resolved_draft.local_path);
+                            draft_cfg.n_ctx = ctx_size;
+                            draft_cfg.n_batch = batch_size.clamp(16, 64);
+                            draft_cfg.n_threads = n_threads.max(1);
+                            draft_cfg.kv_cache_type = opts.kv_cache_type;
+                            draft_cfg.use_gpu = opts.use_gpu;
+                            draft_cfg.prefer_direct_io = opts.prefer_direct_io;
+                            match DraftModelProposer::open(draft_cfg, max_draft_tokens) {
+                                Ok(proposer) => {
+                                    (Some(proposer), Some(resolved_draft.local_path), reserve)
+                                }
+                                Err(_) => (None, None, 0),
+                            }
                         }
                     }
-                    None => (None, None),
+                    None => (None, None, 0),
                 }
             } else {
                 let draft_resolve = PretrainedResolveOptions {
@@ -175,6 +197,17 @@ impl LoadedSession {
                     on_progress: opts.on_progress,
                 };
                 let resolved_draft = resolve_pretrained_model(&draft_spec, &draft_resolve)?;
+                let reserve = crate::engine::estimate_draft_vram_reserve_bytes(
+                    &resolved_draft.local_path,
+                    ctx_size,
+                    opts.kv_cache_type,
+                );
+                // Validate explicit VRAM ceiling BEFORE loading the draft onto GPU.
+                crate::engine::resolve_target_vram_budget(
+                    opts.vram_budget_bytes,
+                    vram_budget_auto,
+                    reserve,
+                )?;
                 let mut draft_cfg = EngineConfig::reference(&resolved_draft.local_path);
                 draft_cfg.n_ctx = ctx_size;
                 draft_cfg.n_batch = batch_size.clamp(16, 64);
@@ -183,10 +216,10 @@ impl LoadedSession {
                 draft_cfg.use_gpu = opts.use_gpu;
                 draft_cfg.prefer_direct_io = opts.prefer_direct_io;
                 let proposer = DraftModelProposer::open(draft_cfg, max_draft_tokens)?;
-                (Some(proposer), Some(resolved_draft.local_path))
+                (Some(proposer), Some(resolved_draft.local_path), reserve)
             }
         } else {
-            (None, None)
+            (None, None, 0)
         };
 
         let mut cfg = EngineConfig::streaming(&resolved_target.local_path);
@@ -194,19 +227,13 @@ impl LoadedSession {
         cfg.n_batch = batch_size;
         cfg.n_threads = n_threads.max(1);
         cfg.resident_layers = opts.resident_layers;
-        cfg.vram_budget_bytes = if opts.vram_budget_bytes > 0
-            && let Some(ref dp) = draft_path
-            && let Ok(draft_bytes) = GgufIndex::open(dp)
-                .map(|idx| idx.meta.total_file_bytes)
-                .or_else(|_| std::fs::metadata(dp).map(|m| m.len()))
-        {
-            // Reserve the complete draft checkpoint size (all shards) out of an explicit target
-            // VRAM budget so target + draft residency stays within the caller's requested ceiling.
-            opts.vram_budget_bytes.saturating_sub(draft_bytes)
-        } else {
-            opts.vram_budget_bytes
-        };
-        cfg.vram_budget_auto = opts.vram_budget_auto && opts.resident_layers.is_none();
+        cfg.vram_budget_auto = vram_budget_auto;
+        cfg.vram_budget_bytes = crate::engine::resolve_target_vram_budget(
+            opts.vram_budget_bytes,
+            vram_budget_auto,
+            draft_reserve,
+        )?;
+        let _ = &mut draft_reserve;
         cfg.kv_cache_type = opts.kv_cache_type;
         cfg.use_gpu = opts.use_gpu;
         cfg.prefer_direct_io = opts.prefer_direct_io;

@@ -37,6 +37,7 @@ const MAX_GRAMMAR_RULES: usize = 4096;
 const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
 const MAX_INTERSECT_OPS: usize = 2048;
 const MAX_LITERAL_VALIDATE_OPS: usize = 4096;
+const MAX_DISJOINT_PAIR_CHECKS: usize = 16_384;
 
 #[derive(Default)]
 struct IntersectState {
@@ -102,6 +103,7 @@ const ANNOTATION_KEYWORDS: &[&str] = &[
 ];
 
 const UNSUPPORTED_VALIDATION_KEYWORDS: &[&str] = &[
+    "$dynamicRef",
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -319,6 +321,7 @@ struct SchemaCompiler<'a> {
     counter: usize,
     depth: usize,
     literal_validate_ops: usize,
+    disjoint_pair_checks: usize,
 }
 
 impl<'a> SchemaCompiler<'a> {
@@ -334,6 +337,7 @@ impl<'a> SchemaCompiler<'a> {
             counter: 0,
             depth: 0,
             literal_validate_ops: 0,
+            disjoint_pair_checks: 0,
         })
     }
 
@@ -373,6 +377,16 @@ impl<'a> SchemaCompiler<'a> {
         let name = self.fresh_rule_name(hint);
         self.insert_rule(name.clone(), expr, hint)?;
         Ok(name)
+    }
+
+    fn charge_disjoint_pair_check(&mut self, hint: &str) -> Result<()> {
+        self.disjoint_pair_checks += 1;
+        if self.disjoint_pair_checks > MAX_DISJOINT_PAIR_CHECKS {
+            bail!(
+                "JSON Schema 'oneOf' at '{hint}' exceeds pairwise disjointness complexity budget ({MAX_DISJOINT_PAIR_CHECKS})"
+            );
+        }
+        Ok(())
     }
 
     fn charge_literal_validate_op(&mut self) -> Result<()> {
@@ -893,6 +907,7 @@ impl<'a> SchemaCompiler<'a> {
                     .collect();
                 for i in 0..rem_schemas.len() {
                     for j in (i + 1)..rem_schemas.len() {
+                        self.charge_disjoint_pair_check(hint)?;
                         if !schemas_provably_disjoint(&rem_schemas[i].1, &rem_schemas[j].1) {
                             bail!(
                                 "JSON Schema 'oneOf' at '{hint}' has overlapping branches that cannot be proven mutually exclusive"
@@ -913,6 +928,7 @@ impl<'a> SchemaCompiler<'a> {
         // Case 3: Verify pairwise disjointness across all branches.
         for i in 0..resolved.len() {
             for j in (i + 1)..resolved.len() {
+                self.charge_disjoint_pair_check(hint)?;
                 if !schemas_provably_disjoint(&resolved[i].1, &resolved[j].1) {
                     bail!(
                         "JSON Schema 'oneOf' at '{hint}' has overlapping branches that cannot be proven mutually exclusive"
@@ -1452,21 +1468,44 @@ impl<'a> SchemaCompiler<'a> {
             }
         }
 
-        if obj.contains_key("properties")
+        let has_obj = obj.contains_key("properties")
             || obj.contains_key("additionalProperties")
-            || obj.contains_key("required")
-        {
-            return self.compile_single_type("object", obj, hint);
-        }
-        if obj.contains_key("items")
+            || obj.contains_key("required");
+        let has_arr = obj.contains_key("items")
             || obj.contains_key("prefixItems")
             || obj.contains_key("minItems")
-            || obj.contains_key("maxItems")
-        {
-            return self.compile_single_type("array", obj, hint);
-        }
-        if obj.contains_key("minLength") || obj.contains_key("maxLength") {
-            return self.compile_single_type("string", obj, hint);
+            || obj.contains_key("maxItems");
+        let has_str = obj.contains_key("minLength") || obj.contains_key("maxLength");
+
+        // When `type` is omitted, type-specific constraints apply only to instances of that type
+        // while all other JSON value types remain permitted.
+        if has_obj || has_arr || has_str {
+            let mut alts = Vec::with_capacity(6);
+            if has_obj {
+                if let Some(r) = self.compile_object(obj, &format!("{hint}-obj"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-object".to_string());
+            }
+            if has_arr {
+                if let Some(r) = self.compile_array(obj, &format!("{hint}-arr"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-array".to_string());
+            }
+            if has_str {
+                if let Some(r) = self.compile_string(obj, &format!("{hint}-str"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-string".to_string());
+            }
+            alts.push("json-number".to_string());
+            alts.push("json-bool".to_string());
+            alts.push("json-null".to_string());
+            return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
         }
 
         Ok(Some("json-value".to_string()))

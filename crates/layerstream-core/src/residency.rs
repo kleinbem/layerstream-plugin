@@ -190,24 +190,26 @@ impl<E: Send + 'static> Residency<E> {
         true
     }
 
-    /// Bounded variant of [`Self::evict_now`]: waits at most `timeout` for an in-flight
-    /// model load or request holding the residency slot before returning `Err(Elapsed)`.
-    /// Preserves ownership of any still-loading engine when the deadline expires.
+    /// Bounded variant of [`Self::evict_now`]: enforces a single `timeout` deadline across both
+    /// slot acquisition and engine destruction before returning `Err(Elapsed)`.
+    /// If destruction exceeds the deadline, the blocking task retains ownership of both the
+    /// engine and the slot guard until drop completes so replacement loading cannot overlap.
     pub async fn evict_now_with_timeout(
         &self,
         timeout: std::time::Duration,
     ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
-        let mut guard = tokio::time::timeout(timeout, self.slot.clone().lock_owned()).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut guard = tokio::time::timeout_at(deadline, self.slot.clone().lock_owned()).await?;
         let Some(evicted) = guard.take() else {
             return Ok(false);
         };
         let loaded = self.loaded.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let drop_task = tokio::task::spawn_blocking(move || {
             drop(evicted);
             loaded.store(false, Ordering::SeqCst);
             drop(guard);
-        })
-        .await;
+        });
+        let _ = tokio::time::timeout_at(deadline, drop_task).await?;
         Ok(true)
     }
 
@@ -329,5 +331,52 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn evict_now_with_timeout_bounds_slow_drop_and_prevents_overlapping_load() {
+        struct SlowDrop {
+            started: Arc<std::sync::atomic::AtomicBool>,
+            finished: Arc<std::sync::atomic::AtomicBool>,
+            delay: Duration,
+        }
+
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                self.started.store(true, Ordering::SeqCst);
+                std::thread::sleep(self.delay);
+                self.finished.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res: Residency<SlowDrop> = Residency::new(Duration::from_secs(60), 2);
+        {
+            let mut lease = res.acquire().await.unwrap();
+            let s = started.clone();
+            let f = finished.clone();
+            lease
+                .get_or_load("slow", move || {
+                    Ok(SlowDrop {
+                        started: s,
+                        finished: f,
+                        delay: Duration::from_millis(120),
+                    })
+                })
+                .unwrap();
+        }
+
+        assert!(
+            res.evict_now_with_timeout(Duration::from_millis(25))
+                .await
+                .is_err(),
+            "evict_now_with_timeout must return Elapsed when drop exceeds deadline"
+        );
+        // A subsequent acquire must block until the blocking drop finishes releasing the slot guard.
+        let _lease = res.acquire().await.unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(!res.is_loaded());
     }
 }

@@ -203,6 +203,16 @@ impl HfSpec {
     }
 
     pub fn cache_path(&self, cache_root: &Path) -> PathBuf {
+        let mut p = cache_root.join(self.cache_dir_name());
+        for seg in self.filename.split('/') {
+            if !seg.is_empty() {
+                p.push(seg);
+            }
+        }
+        p
+    }
+
+    fn cache_dir_name(&self) -> String {
         let repo_dir = self.repo_id.replace('/', "--");
         let rev_dir: String = self
             .revision
@@ -226,13 +236,19 @@ impl HfSpec {
             "{:02x}{:02x}{:02x}{:02x}",
             digest[0], digest[1], digest[2], digest[3]
         );
-        let mut p = cache_root.join(format!("{repo_dir}@{rev_dir}-{disambiguator}"));
-        for seg in self.filename.split('/') {
-            if !seg.is_empty() {
-                p.push(seg);
-            }
+        format!("{repo_dir}@{rev_dir}-{disambiguator}")
+    }
+
+    fn commit_pin_path(&self, cache_root: &Path) -> PathBuf {
+        cache_root.join(format!("{}.commit", self.cache_dir_name()))
+    }
+
+    fn with_revision(&self, revision: String) -> Self {
+        Self {
+            repo_id: self.repo_id.clone(),
+            filename: self.filename.clone(),
+            revision,
         }
-        p
     }
 
     /// Expands multi-part shard specs `*-00001-of-0000N.gguf` into all N shard specs.
@@ -444,12 +460,91 @@ fn find_shards_in_hf_hub_cache(spec: &HfSpec, shards: &[HfSpec]) -> Option<Vec<P
     None
 }
 
+fn read_pinned_commit(spec: &HfSpec, cache_root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(spec.commit_pin_path(cache_root)).ok()?;
+    let trimmed = raw.trim();
+    is_hex_commit_sha(trimmed).then(|| trimmed.to_ascii_lowercase())
+}
+
+fn write_pinned_commit(spec: &HfSpec, cache_root: &Path, commit_sha: &str) {
+    let pin_path = spec.commit_pin_path(cache_root);
+    if let Some(parent) = pin_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_path = pin_path.with_extension(format!("commit.tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, format!("{commit_sha}\n")).is_ok() {
+        let _ = fs::rename(&tmp_path, &pin_path);
+    }
+}
+
+fn extract_repo_commit_header(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let raw = headers.get("x-repo-commit").and_then(|v| v.to_str().ok())?;
+    let trimmed = raw.trim().trim_matches('"').to_ascii_lowercase();
+    is_hex_commit_sha(&trimmed).then_some(trimmed)
+}
+
+/// Resolves a mutable Hugging Face revision (e.g. `main`) to its immutable 40-hex commit SHA via a
+/// lightweight `HEAD` request so multi-part GGUF shards are always downloaded from one atomic commit.
+fn resolve_remote_commit_sha(spec: &HfSpec, token: Option<&str>) -> Option<String> {
+    let url = spec.download_url();
+    let initial_origin = url_origin(&url);
+    let agent = ureq::Agent::config_builder()
+        .tls_config(ring_tls_config())
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+
+    let mut current_url = url;
+    for _hop in 0..10 {
+        let mut req = agent.head(&current_url).header(
+            "User-Agent",
+            concat!("layerstream-plugin/", env!("CARGO_PKG_VERSION")),
+        );
+        if let Some(tok) = token
+            && should_send_auth(&current_url, &initial_origin)
+        {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let Ok(resp) = req.call() else {
+            return None;
+        };
+        if let Some(sha) = extract_repo_commit_header(resp.headers()) {
+            return Some(sha);
+        }
+        let code = resp.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+            && let Ok(next_url) = resolve_redirect_url(&current_url, loc)
+        {
+            current_url = next_url;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 /// Resolves an `hf://` URI from local cache only, returning `None` on any cache miss.
 fn resolve_hf_cached_only(uri: &str, cache_root: &Path) -> Option<PathBuf> {
     let parsed = HfSpec::parse(uri).ok()?;
     let shards = parsed.expand_shards();
     if let Some(hub_paths) = find_shards_in_hf_hub_cache(&parsed, &shards) {
         return hub_paths.into_iter().next();
+    }
+    if shards.len() > 1
+        && !is_hex_commit_sha(&parsed.revision)
+        && let Some(commit_sha) = read_pinned_commit(&parsed, cache_root)
+    {
+        let pinned = parsed.with_revision(commit_sha).expand_shards();
+        if pinned
+            .iter()
+            .all(|shard| is_complete_cached_file(&shard.cache_path(cache_root)))
+        {
+            return pinned.into_iter().next().map(|s| s.cache_path(cache_root));
+        }
     }
     if shards
         .iter()
@@ -565,9 +660,46 @@ pub fn ensure_hf_downloaded_with_progress(
     }
 
     let token = load_hf_token();
-    let mut primary_path = None;
 
-    for (idx, shard) in shards.iter().enumerate() {
+    // For multi-part GGUF checkpoints on a mutable revision (e.g. `main`), pin every shard to a
+    // single immutable commit SHA before downloading so a concurrent branch push cannot splice
+    // shards from two different commits into one cached checkpoint.
+    let mut pinned_commit: Option<String> = None;
+    let effective_shards = if shards.len() > 1 && !is_hex_commit_sha(&spec.revision) {
+        if let Some(cached_sha) = read_pinned_commit(&spec, cache_root) {
+            let candidate = spec.with_revision(cached_sha.clone()).expand_shards();
+            if candidate
+                .iter()
+                .all(|s| is_complete_cached_file(&s.cache_path(cache_root)))
+            {
+                pinned_commit = Some(cached_sha);
+                candidate
+            } else if let Some(remote_sha) = resolve_remote_commit_sha(&shards[0], token.as_deref())
+            {
+                pinned_commit = Some(remote_sha.clone());
+                spec.with_revision(remote_sha).expand_shards()
+            } else {
+                shards
+            }
+        } else if shards
+            .iter()
+            .all(|s| is_complete_cached_file(&s.cache_path(cache_root)))
+        {
+            shards
+        } else if let Some(remote_sha) = resolve_remote_commit_sha(&shards[0], token.as_deref()) {
+            pinned_commit = Some(remote_sha.clone());
+            spec.with_revision(remote_sha).expand_shards()
+        } else {
+            shards
+        }
+    } else {
+        shards
+    };
+
+    let mut primary_path = None;
+    let mut observed_commit: Option<String> = pinned_commit.clone();
+
+    for (idx, shard) in effective_shards.iter().enumerate() {
         let shard_index = (idx + 1) as u32;
         let dest = shard.cache_path(cache_root);
         if idx == 0 {
@@ -595,7 +727,7 @@ pub fn ensure_hf_downloaded_with_progress(
             }
             continue;
         }
-        download_with_resume(
+        let shard_commit = download_with_resume(
             shard,
             &dest,
             token.as_deref(),
@@ -603,6 +735,23 @@ pub fn ensure_hf_downloaded_with_progress(
             shard_count,
             on_progress,
         )?;
+        if let Some(commit) = shard_commit {
+            if let Some(ref prev) = observed_commit {
+                if *prev != commit {
+                    let _ = fs::remove_file(&dest);
+                    return Err(HfError::DownloadFailed(format!(
+                        "Hugging Face revision changed mid-download for hf://{}:{} (expected commit {prev}, got {commit})",
+                        shard.repo_id, shard.filename
+                    )));
+                }
+            } else {
+                observed_commit = Some(commit);
+            }
+        }
+    }
+
+    if let Some(ref commit_sha) = pinned_commit {
+        write_pinned_commit(&spec, cache_root, commit_sha);
     }
 
     primary_path.ok_or_else(|| HfError::DownloadFailed("empty shard expansion".into()))
@@ -1004,7 +1153,7 @@ fn download_with_resume(
     shard_index: u32,
     shard_count: u32,
     on_progress: Option<&ProgressCallback>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| HfError::io(format!("create cache directory {}", parent.display()), e))?;
@@ -1046,7 +1195,7 @@ fn download_with_resume(
                 done: true,
             })?;
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let part_path = part_path_for(dest);
@@ -1094,12 +1243,18 @@ fn download_with_resume(
         .build()
         .new_agent();
 
-    let send_get = |range_from: u64,
-                    if_range: Option<&str>|
-     -> Result<(ureq::http::Response<ureq::Body>, bool, Option<String>)> {
+    struct DownloadGetResponse {
+        resp: ureq::http::Response<ureq::Body>,
+        redirected: bool,
+        hub_sha256: Option<String>,
+        hub_commit: Option<String>,
+    }
+
+    let send_get = |range_from: u64, if_range: Option<&str>| -> Result<DownloadGetResponse> {
         let mut current_url = url.clone();
         let mut redirected = false;
         let mut hub_sha256: Option<String> = None;
+        let mut hub_commit: Option<String> = None;
 
         for _hop in 0..10 {
             let mut req = agent.get(&current_url).header(
@@ -1124,6 +1279,9 @@ fn download_with_resume(
             let resp = req
                 .call()
                 .map_err(|e| HfError::Http(format!("HTTP GET failed for {current_url}: {e}")))?;
+            if hub_commit.is_none() {
+                hub_commit = extract_repo_commit_header(resp.headers());
+            }
             let code = resp.status().as_u16();
             if matches!(code, 301 | 302 | 303 | 307 | 308)
                 && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
@@ -1135,27 +1293,31 @@ fn download_with_resume(
                 current_url = resolve_redirect_url(&current_url, loc)?;
                 continue;
             }
-            return Ok((resp, redirected, hub_sha256));
+            return Ok(DownloadGetResponse {
+                resp,
+                redirected,
+                hub_sha256,
+                hub_commit,
+            });
         }
         Err(HfError::Http(format!(
             "too many redirects downloading {url}"
         )))
     };
 
-    let (mut resp, mut hub_redirected, mut hub_sha256) =
-        send_get(existing_len, resume_etag.as_deref())?;
-    if resp.status().as_u16() == 416 && existing_len > 0 {
+    let mut got = send_get(existing_len, resume_etag.as_deref())?;
+    if got.resp.status().as_u16() == 416 && existing_len > 0 {
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&meta_path);
         existing_len = 0;
         resume_etag = None;
-        (resp, hub_redirected, hub_sha256) = send_get(0, None)?;
+        got = send_get(0, None)?;
     }
 
-    let mut status = resp.status().as_u16();
+    let mut status = got.resp.status().as_u16();
     if status == 206
         && existing_len > 0
-        && !content_range_matches_start(resp.headers(), existing_len)
+        && !content_range_matches_start(got.resp.headers(), existing_len)
     {
         // Server returned a mismatched Content-Range start offset: restart cleanly from byte 0.
         tracing::warn!(
@@ -1165,8 +1327,8 @@ fn download_with_resume(
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&meta_path);
         existing_len = 0;
-        (resp, hub_redirected, hub_sha256) = send_get(0, None)?;
-        status = resp.status().as_u16();
+        got = send_get(0, None)?;
+        status = got.resp.status().as_u16();
     }
 
     if (existing_len == 0 && status != 200) || (existing_len > 0 && status != 200 && status != 206)
@@ -1177,10 +1339,13 @@ fn download_with_resume(
         )));
     }
 
-    let resp_etag = extract_etag(resp.headers());
-    let expected_sha256 =
-        extract_expected_sha256(resp.headers(), hub_redirected, hub_sha256.as_deref())
-            .or(saved_meta.sha256);
+    let resp_etag = extract_etag(got.resp.headers());
+    let expected_sha256 = extract_expected_sha256(
+        got.resp.headers(),
+        got.redirected,
+        got.hub_sha256.as_deref(),
+    )
+    .or(saved_meta.sha256);
 
     // If the server returned 206 with a different ETag (ignoring If-Range), restart from byte 0!
     let mut resuming = status == 206 && existing_len > 0;
@@ -1197,8 +1362,8 @@ fn download_with_resume(
         let _ = fs::remove_file(&meta_path);
         existing_len = 0;
         resuming = false;
-        (resp, hub_redirected, hub_sha256) = send_get(0, None)?;
-        status = resp.status().as_u16();
+        got = send_get(0, None)?;
+        status = got.resp.status().as_u16();
         if status != 200 {
             return Err(HfError::Http(format!(
                 "Hugging Face restart download failed for hf://{}:{} (HTTP {status} from {url})",
@@ -1206,6 +1371,12 @@ fn download_with_resume(
             )));
         }
     }
+    let DownloadGetResponse {
+        resp,
+        redirected: hub_redirected,
+        hub_sha256,
+        hub_commit,
+    } = got;
 
     let final_etag = if resuming {
         extract_etag(resp.headers()).or(resp_etag)
@@ -1446,7 +1617,7 @@ fn download_with_resume(
             downloaded as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
-    Ok(())
+    Ok(hub_commit)
 }
 
 mod hub;
