@@ -151,17 +151,25 @@ static bool load_best_cpu_backend_in_dir(const std::string & dir) {
     namespace fs = std::filesystem;
 #ifdef _WIN32
     constexpr std::string_view kVariantPrefix = "ggml-cpu-";
-    constexpr std::string_view kPlainName = "ggml-cpu.dll";
-    constexpr std::string_view kExt = ".dll";
+    constexpr std::string_view kPlainNames[] = {"ggml-cpu.dll"};
+    constexpr std::string_view kExts[] = {".dll"};
 #elif defined(__APPLE__)
     constexpr std::string_view kVariantPrefix = "libggml-cpu-";
-    constexpr std::string_view kPlainName = "libggml-cpu.dylib";
-    constexpr std::string_view kExt = ".dylib";
+    constexpr std::string_view kPlainNames[] = {"libggml-cpu.dylib", "libggml-cpu.so"};
+    constexpr std::string_view kExts[] = {".dylib", ".so"};
 #else
     constexpr std::string_view kVariantPrefix = "libggml-cpu-";
-    constexpr std::string_view kPlainName = "libggml-cpu.so";
-    constexpr std::string_view kExt = ".so";
+    constexpr std::string_view kPlainNames[] = {"libggml-cpu.so"};
+    constexpr std::string_view kExts[] = {".so"};
 #endif
+    auto has_supported_ext = [&](const std::string & name) {
+        for (const std::string_view ext : kExts) {
+            if (name.ends_with(ext)) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::error_code ec;
     int best_score = 0;
     std::string best_path;
@@ -170,7 +178,7 @@ static bool load_best_cpu_backend_in_dir(const std::string & dir) {
             continue;
         }
         const std::string fname = it->path().filename().string();
-        if (!fname.starts_with(kVariantPrefix) || !fname.ends_with(kExt)) {
+        if (!fname.starts_with(kVariantPrefix) || !has_supported_ext(fname)) {
             continue;
         }
         const std::string full = it->path().string();
@@ -207,9 +215,11 @@ static bool load_best_cpu_backend_in_dir(const std::string & dir) {
     if (best_score > 0 && !best_path.empty()) {
         return ggml_backend_load(best_path.c_str()) != nullptr;
     }
-    const fs::path plain = fs::path(dir) / kPlainName;
-    if (fs::is_regular_file(plain, ec)) {
-        return ggml_backend_load(plain.string().c_str()) != nullptr;
+    for (const std::string_view plain_name : kPlainNames) {
+        const fs::path plain = fs::path(dir) / plain_name;
+        if (fs::is_regular_file(plain, ec) && ggml_backend_load(plain.string().c_str()) != nullptr) {
+            return true;
+        }
     }
     return false;
 }

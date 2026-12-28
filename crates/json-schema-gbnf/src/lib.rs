@@ -486,6 +486,11 @@ impl<'a> SchemaCompiler<'a> {
             _ => bail!("invalid JSON Schema node at '{hint}': expected object or boolean"),
         };
         validate_supported_keywords(obj, hint)?;
+        if self.depth > 1 && obj.contains_key("$id") {
+            bail!(
+                "unsupported nested JSON Schema '$id' at '{hint}' (embedded subschema base URIs are not supported)"
+            );
+        }
 
         if let Some(ref_val) = obj.get("$ref") {
             let Some(ref_str) = ref_val.as_str() else {
@@ -693,6 +698,11 @@ impl<'a> SchemaCompiler<'a> {
             let d = self.deref_shallow(br)?;
             if let Some(obj) = d.as_object() {
                 validate_supported_keywords(obj, hint)?;
+                if self.depth > 1 && obj.contains_key("$id") {
+                    bail!(
+                        "unsupported nested JSON Schema '$id' at '{hint}' (embedded subschema base URIs are not supported)"
+                    );
+                }
             }
             if !matches!(d, Value::Bool(false)) {
                 resolved.push((br.clone(), d));
@@ -1123,9 +1133,15 @@ impl<'a> SchemaCompiler<'a> {
                     merged.insert("enum".to_string(), Value::Array(common));
                 }
                 (Some(la), None) => {
+                    if la.is_empty() {
+                        return Ok(None);
+                    }
                     merged.insert("enum".to_string(), Value::Array(la));
                 }
                 (None, Some(lb)) => {
+                    if lb.is_empty() {
+                        return Ok(None);
+                    }
                     merged.insert("enum".to_string(), Value::Array(lb));
                 }
                 (None, None) => {}

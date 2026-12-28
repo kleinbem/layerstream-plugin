@@ -180,17 +180,19 @@ fn download_truncation_progress_callback_and_sha256_mismatch_paths() {
         }
     });
     _env.set("HF_ENDPOINT", &format!("http://{a2}"));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_cb = calls.clone();
-    let cb: hf_gguf::ProgressCallback = Arc::new(move |_p| {
-        calls_cb.fetch_add(1, Ordering::Relaxed);
+    let periodic_calls = Arc::new(AtomicUsize::new(0));
+    let periodic_cb = periodic_calls.clone();
+    let cb: hf_gguf::ProgressCallback = Arc::new(move |p| {
+        if !p.done && p.downloaded_bytes > 0 {
+            periodic_cb.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     });
     let ok_path =
         hf_gguf::ensure_hf_downloaded_with_progress("hf://Org/Slow:m.gguf", dir.path(), Some(&cb))
             .unwrap();
     assert!(ok_path.is_file());
-    assert!(calls.load(Ordering::Relaxed) >= 2);
+    assert!(periodic_calls.load(Ordering::Relaxed) >= 1);
     let _ = h2.join();
 
     // 3. SHA-256 mismatch via X-Linked-Etag removes corrupt .part file and errors

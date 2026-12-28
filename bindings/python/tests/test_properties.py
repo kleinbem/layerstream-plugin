@@ -40,6 +40,16 @@ def _split_at_offsets(text: str, cuts: list[int]) -> list[str]:
     return [text[pts[i] : pts[i + 1]] for i in range(len(pts) - 1)]
 
 
+def _strip_tags(text: str, *tags: str) -> str:
+    while True:
+        cleaned = text
+        for tag in tags:
+            cleaned = cleaned.replace(tag, "")
+        if cleaned == text:
+            return cleaned
+        text = cleaned
+
+
 @given(
     prefix=st.text(max_size=40),
     thought=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40),
@@ -59,10 +69,10 @@ def test_stream_tag_parser_chunk_split_equivalence(
 ) -> None:
     """Streaming `StreamTagParser` across arbitrary UTF-8 chunk boundaries must match
     one-shot `parse_assistant_output` on visible content, reasoning, and tool calls."""
-    safe_prefix = prefix.replace("<think>", "").replace("<tool_call>", "")
-    safe_thought = thought.replace("</think>", "")
-    safe_middle = middle.replace("<think>", "").replace("<tool_call>", "")
-    safe_suffix = suffix.replace("<think>", "").replace("<tool_call>", "")
+    safe_prefix = _strip_tags(prefix, "<think>", "<tool_call>")
+    safe_thought = _strip_tags(thought, "</think>")
+    safe_middle = _strip_tags(middle, "<think>", "<tool_call>")
+    safe_suffix = _strip_tags(suffix, "<think>", "<tool_call>")
     tool_json = json.dumps({"name": "run_op", "arguments": {"text": arg_val}})
 
     full = (

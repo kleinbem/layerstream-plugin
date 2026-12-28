@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import functools
 import importlib
+import inspect
 import json
 import sys
 import types
@@ -125,6 +126,19 @@ def _dataclass_to_json_schema(
 
     next_seen = _seen | {dc_cls}
     resolved_types = _resolve_dataclass_field_types(dc_cls)
+    init_field_names = {f.name for f in dataclasses.fields(dc_cls) if f.init}
+    for param_name, param in inspect.signature(dc_cls.__init__).parameters.items():
+        if (
+            param_name != "self"
+            and param_name not in init_field_names
+            and param.default is inspect.Parameter.empty
+            and param.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ):
+            raise ValueError(
+                f"dataclass '{dc_cls.__name__}' has required non-field parameter "
+                f"'{param_name}' (e.g. InitVar) which is not supported without pydantic"
+            )
     props: JsonDict = {}
     required: list[str] = []
     for f in dataclasses.fields(dc_cls):
@@ -173,6 +187,14 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         if cls is str:
             if not isinstance(val, str):
                 raise TypeError("expected str")
+            return val
+        if cls is list:
+            if not isinstance(val, list):
+                raise TypeError("expected list")
+            return val
+        if cls is dict:
+            if not isinstance(val, dict):
+                raise TypeError("expected dict")
             return val
         if cls is types.NoneType:
             raise TypeError("expected None")

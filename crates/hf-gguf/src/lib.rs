@@ -193,12 +193,18 @@ impl HfSpec {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_string());
+        let encoded_file = self
+            .filename
+            .split('/')
+            .map(encode_url_path_component)
+            .collect::<Vec<_>>()
+            .join("/");
         format!(
             "{}/{}/resolve/{}/{}",
             endpoint.trim_end_matches('/'),
             self.repo_id,
             encode_url_path_component(&self.revision),
-            self.filename
+            encoded_file
         )
     }
 
@@ -984,6 +990,18 @@ pub(crate) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<Str
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return Ok(loc.to_string());
     }
+    if loc.starts_with("//") {
+        let scheme = base_url
+            .parse::<ureq::http::Uri>()
+            .ok()
+            .and_then(|u| u.scheme_str().map(ToString::to_string))
+            .ok_or_else(|| {
+                HfError::Http(format!(
+                    "cannot resolve protocol-relative redirect '{loc}' against '{base_url}'"
+                ))
+            })?;
+        return Ok(format!("{scheme}:{loc}"));
+    }
     let origin = url_origin(base_url).ok_or_else(|| {
         HfError::Http(format!(
             "cannot resolve relative redirect '{loc}' against '{base_url}'"
@@ -991,6 +1009,13 @@ pub(crate) fn resolve_redirect_url(base_url: &str, location: &str) -> Result<Str
     })?;
     if loc.starts_with('/') {
         Ok(format!("{origin}{loc}"))
+    } else if loc.starts_with('?') {
+        let base_path = base_url
+            .parse::<ureq::http::Uri>()
+            .ok()
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        Ok(format!("{origin}{base_path}{loc}"))
     } else {
         let base_path = base_url
             .parse::<ureq::http::Uri>()

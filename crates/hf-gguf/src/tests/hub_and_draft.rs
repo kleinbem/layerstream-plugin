@@ -148,11 +148,16 @@ fn xet_redirect_uses_hub_x_linked_etag_not_cdn_xet_etag() {
     let tmp = std::env::temp_dir().join(format!("layerstream-xet-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+    let isolated_hub = tmp.join("isolated-hub");
+    let saved_hf_hub = std::env::var_os("HF_HUB_CACHE");
+    let saved_hf_home = std::env::var_os("HF_HOME");
 
     // SAFETY: Serialized by `ENV_LOCK` so no concurrent test thread reads or mutates process env vars.
     unsafe {
         std::env::set_var("HF_ENDPOINT", format!("http://{hub_addr}"));
         std::env::set_var("HF_TOKEN", "hf_test_secret_token");
+        std::env::set_var("HF_HUB_CACHE", &isolated_hub);
+        std::env::set_var("HF_HOME", &isolated_hub);
     }
 
     let res = ensure_hf_downloaded("hf://testorg/xetrepo:model.gguf", &tmp);
@@ -161,6 +166,16 @@ fn xet_redirect_uses_hub_x_linked_etag_not_cdn_xet_etag() {
     unsafe {
         std::env::remove_var("HF_ENDPOINT");
         std::env::remove_var("HF_TOKEN");
+        if let Some(prev) = saved_hf_hub {
+            std::env::set_var("HF_HUB_CACHE", prev);
+        } else {
+            std::env::remove_var("HF_HUB_CACHE");
+        }
+        if let Some(prev) = saved_hf_home {
+            std::env::set_var("HF_HOME", prev);
+        } else {
+            std::env::remove_var("HF_HOME");
+        }
     }
     hub_thread.join().unwrap();
     cdn_thread.join().unwrap();

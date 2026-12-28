@@ -42,12 +42,14 @@ export type {
 export declare class ChatCompletionStream
   implements AsyncIterable<OpenAIChatCompletionChunk>, AsyncDisposable
 {
+  private constructor();
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
   [Symbol.asyncIterator](): AsyncIterator<OpenAIChatCompletionChunk>;
 }
 
 export declare class CompletionStream implements AsyncIterable<OpenAICompletion>, AsyncDisposable {
+  private constructor();
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
   [Symbol.asyncIterator](): AsyncIterator<OpenAICompletion>;

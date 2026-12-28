@@ -215,8 +215,7 @@ class TokenStream {
             throw createAbortError(this._signal);
           }
           if (chunk === null || chunk === undefined) {
-            this._detachAbort();
-            this._closed = true;
+            await this.close();
             return { done: true, value: undefined };
           }
           return { done: false, value: chunk };
@@ -352,6 +351,7 @@ class AutoModel {
 
     if (stream) {
       const wire = this._buildGenWire(opts, true);
+      throwIfAborted(signal);
       if (wire.parseOutput) {
         throw new RangeError(
           "parseOutput=true cannot be combined with stream=true (use StreamTagParser or OpenAI)",
@@ -423,6 +423,7 @@ class AutoModel {
     const signal = opts.signal;
     throwIfAborted(signal);
     const wire = this._buildGenWire(opts, true);
+    throwIfAborted(signal);
     const messagesJson = JSON.stringify(cleanMessages);
     const wireJson = JSON.stringify(wire);
 

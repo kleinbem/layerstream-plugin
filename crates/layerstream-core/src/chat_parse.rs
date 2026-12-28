@@ -170,20 +170,38 @@ pub struct ParsedAssistantOutput {
 /// arguments are never stripped or prematurely terminated.
 pub fn parse_assistant_output(raw: &str) -> ParsedAssistantOutput {
     let mut parser = StreamTagParser::new();
-    let mut events = parser.push(raw);
-    events.extend(parser.flush());
+    let push_events = parser.push(raw);
+    let merge_flush_reasoning = parser.open_think_emitted;
+    let flush_events = parser.flush();
 
     let mut visible = String::with_capacity(raw.len());
-    let mut reasoning_parts = Vec::new();
+    let mut raw_reasoning_blocks: Vec<String> = Vec::new();
     let mut tool_calls = Vec::new();
 
-    for ev in events {
+    for ev in push_events {
+        match ev {
+            StreamDelta::Content(s) => visible.push_str(&s),
+            StreamDelta::Reasoning(s) => raw_reasoning_blocks.push(s),
+            StreamDelta::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } => tool_calls.push(OpenAiToolCall {
+                id,
+                kind: "function".to_string(),
+                function: OpenAiFunctionCall { name, arguments },
+            }),
+        }
+    }
+    for ev in flush_events {
         match ev {
             StreamDelta::Content(s) => visible.push_str(&s),
             StreamDelta::Reasoning(s) => {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    reasoning_parts.push(trimmed.to_string());
+                if merge_flush_reasoning && let Some(last) = raw_reasoning_blocks.last_mut() {
+                    last.push_str(&s);
+                } else {
+                    raw_reasoning_blocks.push(s);
                 }
             }
             StreamDelta::ToolCall {
@@ -198,6 +216,12 @@ pub fn parse_assistant_output(raw: &str) -> ParsedAssistantOutput {
             }),
         }
     }
+
+    let reasoning_parts: Vec<&str> = raw_reasoning_blocks
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let reasoning_content = if reasoning_parts.is_empty() {
         None
@@ -341,6 +365,7 @@ impl ToolScanState {
 
 pub struct StreamTagParser {
     state: TagState,
+    open_think_emitted: bool,
     pending: String,
     tool_buf: String,
     tool_scan: ToolScanState,
@@ -357,6 +382,7 @@ impl StreamTagParser {
     pub fn new() -> Self {
         Self {
             state: TagState::Normal,
+            open_think_emitted: false,
             pending: String::new(),
             tool_buf: String::new(),
             tool_scan: ToolScanState::default(),
@@ -410,6 +436,7 @@ impl StreamTagParser {
                             }
                             cursor += t + "<think>".len();
                             self.state = TagState::InThink;
+                            self.open_think_emitted = false;
                         }
                         (Some(t), None) => {
                             if t > 0 {
@@ -417,6 +444,7 @@ impl StreamTagParser {
                             }
                             cursor += t + "<think>".len();
                             self.state = TagState::InThink;
+                            self.open_think_emitted = false;
                         }
                         (_, Some(c)) => {
                             if c > 0 {
@@ -446,12 +474,14 @@ impl StreamTagParser {
                         }
                         cursor += end + "</think>".len();
                         self.state = TagState::Normal;
+                        self.open_think_emitted = false;
                     } else {
                         let hold = partial_tag_suffix(slice, &["</think>"]);
                         let emit_len = slice.len() - hold;
                         if emit_len > 0 {
                             out.push(StreamDelta::Reasoning(slice[..emit_len].to_string()));
                             cursor += emit_len;
+                            self.open_think_emitted = true;
                         }
                         break;
                     }
@@ -559,6 +589,7 @@ impl StreamTagParser {
             }
         }
         self.state = TagState::Normal;
+        self.open_think_emitted = false;
         out
     }
 }
@@ -802,5 +833,27 @@ mod tests {
                 other => panic!("expected ToolCall at {idx}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parse_assistant_output_keeps_unclosed_think_fragments_together() {
+        let p = parse_assistant_output("<think>abc </th");
+        assert_eq!(p.reasoning_content.as_deref(), Some("abc </th"));
+        assert!(p.content.is_empty());
+
+        let distinct = parse_assistant_output("<think>a</think><think>b</think>");
+        assert_eq!(distinct.reasoning_content.as_deref(), Some("a\nb"));
+
+        let closed_then_tail_only = parse_assistant_output("<think>a</think><think></th");
+        assert_eq!(
+            closed_then_tail_only.reasoning_content.as_deref(),
+            Some("a\n</th")
+        );
+
+        let closed_then_open = parse_assistant_output("<think>a </think><think>b </th");
+        assert_eq!(
+            closed_then_open.reasoning_content.as_deref(),
+            Some("a\nb </th")
+        );
     }
 }

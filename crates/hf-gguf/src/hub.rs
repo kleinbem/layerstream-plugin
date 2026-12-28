@@ -27,7 +27,12 @@ pub fn parse_repo_and_revision(
     let mut parts = body.split('/');
     let org = parts.next().unwrap_or("");
     let repo = parts.next().unwrap_or("");
-    if org.is_empty() || repo.is_empty() || org.contains("..") || repo.contains("..") {
+    if org.is_empty()
+        || repo.is_empty()
+        || parts.next().is_some()
+        || org.contains("..")
+        || repo.contains("..")
+    {
         return Err(HfError::InvalidSpec(format!(
             "invalid Hugging Face repo '{input}' (expected org/repo)"
         )));
@@ -222,7 +227,11 @@ pub fn group_gguf_tree_entries(entries: &[HfTreeEntry]) -> Vec<HfGgufCandidate> 
             Some((d, f)) => (Some(d), f),
             None => (None, entry.path.as_str()),
         };
-        let stem = fname.strip_suffix(".gguf").unwrap_or(fname);
+        let stem = if fname.len() >= 5 && fname[fname.len() - 5..].eq_ignore_ascii_case(".gguf") {
+            &fname[..fname.len() - 5]
+        } else {
+            fname
+        };
         if let Some((prefix, idx, total)) = strip_shard_suffix(stem) {
             if idx == 0 || idx > total {
                 continue;
@@ -638,6 +647,7 @@ where
     {
         if let Some(rev) = opts.revision.as_deref().filter(|s| !s.trim().is_empty())
             && !trimmed.contains('@')
+            && !trimmed.contains("/resolve/")
         {
             parsed.revision = rev.to_string();
         }

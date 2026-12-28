@@ -515,11 +515,13 @@ impl StreamEngine {
             if id < 0 || id >= shared {
                 continue;
             }
-            let tp = self.token_to_piece(id).unwrap_or_default();
-            let dp = draft.token_to_piece(id).unwrap_or_default();
+            let tp = self.token_to_piece_bytes(id).unwrap_or_default();
+            let dp = draft.token_to_piece_bytes(id).unwrap_or_default();
             if tp != dp {
                 return Err(format!(
-                    "boundary token {id} mismatch (target={tp:?}, draft={dp:?})"
+                    "boundary token {id} mismatch (target={:?}, draft={:?})",
+                    String::from_utf8_lossy(&tp),
+                    String::from_utf8_lossy(&dp),
                 ));
             }
         }

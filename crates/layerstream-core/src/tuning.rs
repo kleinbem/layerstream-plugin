@@ -16,7 +16,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::io_reader::probe_storage_mib_per_s;
+use crate::gguf_index::{DIRECT_IO_ALIGN, align_down};
+use crate::io_reader::{probe_storage_mib_per_s, probe_storage_range_mib_per_s};
 use crate::profile::{HardwareProfile, StorageStack};
 
 pub const TUNING_SCHEMA_VERSION: u32 = 1;
@@ -130,14 +131,40 @@ pub fn select_best_candidate(
 }
 
 impl TunedProfile {
-    /// Persists the tuned profile JSON to `<dir>/<fingerprint>.json`.
+    /// Persists the tuned profile JSON atomically to `<dir>/<fingerprint>.json`.
     pub fn save(&self, dir: &Path) -> Result<PathBuf> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         fs::create_dir_all(dir)
             .with_context(|| format!("create tuning directory {}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.fingerprint));
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
-            .with_context(|| format!("write tuned profile {}", path.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".{}.{}.{}.json.tmp",
+            self.fingerprint,
+            std::process::id(),
+            seq
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("write tuned profile {}", tmp_path.display()));
+        }
+        fs::rename(&tmp_path, &path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            anyhow::Error::new(err).context(format!(
+                "atomically publish tuned profile {}",
+                path.display()
+            ))
+        })?;
         Ok(path)
     }
 
@@ -242,6 +269,12 @@ pub fn run_storage_sweep(probe_file: &Path, profile: &HardwareProfile) -> Result
 
     let winner = select_best_candidate(&candidates, profile.storage)
         .context("storage sweep produced no candidates")?;
+    if !winner.measured_mib_per_s.is_finite() || winner.measured_mib_per_s <= 0.0 {
+        bail!(
+            "storage sweep produced no positive throughput measurement for {} (probe file may be too small)",
+            probe_file.display()
+        );
+    }
 
     Ok(TunedProfile {
         schema_version: TUNING_SCHEMA_VERSION,
@@ -326,17 +359,29 @@ fn probe_parallel_mib_per_s(
     prefer_direct: bool,
     threads: usize,
 ) -> Result<(f64, bool)> {
+    const MAX_TOTAL_PROBE_BYTES: u64 = 16 * 1024 * 1024;
     let file_len = fs::metadata(path)?.len();
     if file_len < 4096 {
         return Ok((0.0, false));
     }
+    let total_probe_bytes = file_len.min(MAX_TOTAL_PROBE_BYTES);
+    let workers = threads.max(1);
+    let chunk_bytes = align_down(total_probe_bytes / workers as u64, DIRECT_IO_ALIGN);
+    let (effective_workers, slice_bytes) = if chunk_bytes < DIRECT_IO_ALIGN {
+        (1, total_probe_bytes as usize)
+    } else {
+        (workers, chunk_bytes as usize)
+    };
     let t0 = Instant::now();
     let results: Result<Vec<(f64, bool)>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            handles.push(s.spawn(move || probe_storage_mib_per_s(path, prefer_direct)));
+        let mut handles = Vec::with_capacity(effective_workers);
+        for worker_idx in 0..effective_workers {
+            let offset = worker_idx as u64 * slice_bytes as u64;
+            handles.push(s.spawn(move || {
+                probe_storage_range_mib_per_s(path, prefer_direct, offset, slice_bytes)
+            }));
         }
-        let mut out = Vec::with_capacity(threads);
+        let mut out = Vec::with_capacity(effective_workers);
         for h in handles {
             let r = h
                 .join()
@@ -351,9 +396,8 @@ fn probe_parallel_mib_per_s(
         return Ok((0.0, false));
     }
     let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
-    // Each worker calls `probe_storage_mib_per_s`, which reads at most 16 MiB.
-    let file_mib = (file_len.min(16 * 1024 * 1024) as f64) / (1024.0 * 1024.0);
-    let aggregate_mib_s = (file_mib * active_workers as f64) / wall_s;
+    let read_mib = (slice_bytes as f64 * active_workers as f64) / (1024.0 * 1024.0);
+    let aggregate_mib_s = read_mib / wall_s;
     let all_direct = per_thread.iter().all(|&(_, d)| d);
     Ok((aggregate_mib_s, all_direct))
 }

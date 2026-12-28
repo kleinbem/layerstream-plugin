@@ -33,8 +33,10 @@ typedef bool (*layerstream_token_cb)(
 const char *layerstream_version(void);
 
 /**
- * Return the thread-local last error message, or NULL if the last call succeeded.
- * The returned pointer is valid until the next layerstream call on the same thread.
+ * Return the thread-local last error message, or NULL if the last fallible call succeeded.
+ * Non-fallible helpers (`layerstream_version`, cancellation, and `*_free` functions) do not
+ * clear the error slot; call `layerstream_clear_error()` explicitly when needed.
+ * The returned pointer is valid until the next fallible layerstream call on the same thread.
  * Do NOT free the returned pointer.
  */
 const char *layerstream_last_error(void);

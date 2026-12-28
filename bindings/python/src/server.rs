@@ -22,6 +22,7 @@ struct ServerThreadState {
     state: Option<AppState>,
     worker: Option<JoinHandle<()>>,
     finished: Arc<AtomicBool>,
+    serve_error: Arc<Mutex<Option<String>>>,
 }
 
 /// Running handle to `layerstream-server`'s native Rust `axum` + `tokio` OpenAI HTTP/SSE server.
@@ -69,12 +70,13 @@ impl ServerHandle {
     }
 
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
-        let (app_state, tx, worker) = {
+        let (app_state, tx, worker, serve_error) = {
             let mut guard = self.inner.lock();
             (
                 guard.state.take(),
                 guard.shutdown_tx.take(),
                 guard.worker.take(),
+                Arc::clone(&guard.serve_error),
             )
         };
         if let Some(s) = app_state {
@@ -87,6 +89,9 @@ impl ServerHandle {
             py.detach(move || {
                 let _ = h.join();
             });
+        }
+        if let Some(err) = serve_error.lock().take() {
+            return Err(LayerStreamError::new_err(err));
         }
         Ok(())
     }
@@ -319,6 +324,8 @@ pub(crate) fn start_server(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
+    let serve_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let worker_serve_error = Arc::clone(&serve_error);
 
     let worker = std::thread::spawn(move || {
         struct MarkDone(Arc<AtomicBool>);
@@ -370,10 +377,13 @@ pub(crate) fn start_server(
                 state.clone(),
             )));
 
-            let _ = serve_with_state_until(listener, run_state, api_key, async move {
+            if let Err(err) = serve_with_state_until(listener, run_state, api_key, async move {
                 let _ = shutdown_rx.await;
             })
-            .await;
+            .await
+            {
+                *worker_serve_error.lock() = Some(format!("{err:#}"));
+            }
         });
         rt.shutdown_timeout(Duration::from_secs(2));
     });
@@ -391,6 +401,7 @@ pub(crate) fn start_server(
             state: Some(app_state),
             worker: Some(worker),
             finished,
+            serve_error,
         }),
     })
 }

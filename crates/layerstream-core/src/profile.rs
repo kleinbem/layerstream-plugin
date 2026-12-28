@@ -385,6 +385,29 @@ fn detect_total_ram_bytes() -> u64 {
     0
 }
 
+fn decode_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Detects whether `target_path` resides on a Linux device-mapper (`dm-crypt`)
 /// mount using `/proc/self/mountinfo` contents.
 pub fn is_mountinfo_dmcrypt(mountinfo: &str, target_path: &Path) -> bool {
@@ -400,7 +423,7 @@ pub fn is_mountinfo_dmcrypt(mountinfo: &str, target_path: &Path) -> bool {
         if left_fields.len() < 5 || right_fields.len() < 2 {
             continue;
         }
-        let mount_point = left_fields[4];
+        let mount_point = decode_mountinfo_path(left_fields[4]);
         let mount_source = right_fields[1];
         let matches = mount_point == "/"
             || target.as_ref() == mount_point

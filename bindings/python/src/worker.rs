@@ -162,6 +162,12 @@ impl PyWorkerStream {
         self.close(py)?;
         Ok(false)
     }
+
+    fn __del__(&self, py: Python<'_>) {
+        if !self.closed.load(Ordering::SeqCst) {
+            let _ = self.close(py);
+        }
+    }
 }
 
 #[pyclass(name = "NativeWorkerClient")]

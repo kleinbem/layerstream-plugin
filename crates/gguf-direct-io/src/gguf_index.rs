@@ -271,7 +271,13 @@ impl GgufIndex {
 
         let mut items = Vec::with_capacity(requests.len());
         for &(loc, src_off, dst_offset, len, tensor_idx) in requests {
-            let shard_size = self.shard_sizes[loc.shard_idx];
+            let Some(&shard_size) = self.shard_sizes.get(loc.shard_idx) else {
+                return Err(GgufIoError::OutOfBounds(format!(
+                    "tensor slice idx={tensor_idx} shard_idx {} out of range (have {} shard(s))",
+                    loc.shard_idx,
+                    self.shard_sizes.len()
+                )));
+            };
             if let Some(tensor_bytes) = loc.encoded_byte_len {
                 let Some(rel_end) = src_off.checked_add(len as u64) else {
                     return Err(GgufIoError::OutOfBounds(format!(
@@ -446,7 +452,7 @@ impl KvValue {
 struct ParsedHeader {
     kv: HashMap<String, KvValue>,
     tensors: Vec<TensorLocation>,
-    vocab_tokens: Option<Vec<String>>,
+    vocab_tokens: Option<Vec<Vec<u8>>>,
 }
 
 /// Validates at startup (from GGUF metadata headers alone, 0 MB VRAM) that `draft_path`
@@ -459,13 +465,20 @@ pub fn check_gguf_draft_compatible(
 ) -> Result<()> {
     let target_tokens = read_gguf_vocab_tokens(target_path.as_ref())?;
     let draft_tokens = read_gguf_vocab_tokens(draft_path.as_ref())?;
-    check_vocab_lists_compatible(&target_tokens, &draft_tokens)
+    check_vocab_slices_compatible(&target_tokens, &draft_tokens)
         .map_err(GgufIoError::IncompatibleDraft)
 }
 
 pub fn check_vocab_lists_compatible(
     target_tokens: &[String],
     draft_tokens: &[String],
+) -> std::result::Result<(), String> {
+    check_vocab_slices_compatible(target_tokens, draft_tokens)
+}
+
+fn check_vocab_slices_compatible<T: AsRef<[u8]>>(
+    target_tokens: &[T],
+    draft_tokens: &[T],
 ) -> std::result::Result<(), String> {
     if target_tokens.is_empty() || draft_tokens.is_empty() {
         return Err(format!(
@@ -486,17 +499,22 @@ pub fn check_vocab_lists_compatible(
     }
     let shared = target_tokens.len().min(draft_tokens.len());
     for i in 0..shared {
-        if target_tokens[i] != draft_tokens[i] {
+        let t_bytes = target_tokens[i].as_ref();
+        let d_bytes = draft_tokens[i].as_ref();
+        if t_bytes != d_bytes {
             return Err(format!(
-                "vocabulary token mismatch at id {i} (target={:?}, draft={:?})",
-                target_tokens[i], draft_tokens[i]
+                "vocabulary token mismatch at id {i} (target={:?} ({:02x?}), draft={:?} ({:02x?}))",
+                String::from_utf8_lossy(t_bytes),
+                t_bytes,
+                String::from_utf8_lossy(d_bytes),
+                d_bytes
             ));
         }
     }
     Ok(())
 }
 
-fn read_gguf_vocab_tokens(path: &Path) -> Result<Vec<String>> {
+fn read_gguf_vocab_tokens(path: &Path) -> Result<Vec<Vec<u8>>> {
     let shards = discover_shards(path)?;
     let primary = &shards[0];
     let file = File::open(primary).map_err(|e| {
@@ -556,7 +574,7 @@ fn parse_single_header<R: Read + Seek>(
     let kv_count = kv_count_u64 as usize;
 
     let mut kv = HashMap::with_capacity(kv_count.min(1024));
-    let mut vocab_tokens: Option<Vec<String>> = None;
+    let mut vocab_tokens: Option<Vec<Vec<u8>>> = None;
     for _ in 0..kv_count {
         let key = read_string(r, file_len)?;
         let val_type = read_u32(r)?;
@@ -570,7 +588,7 @@ fn parse_single_header<R: Read + Seek>(
             }
             let mut toks = Vec::with_capacity((len as usize).min(262_144));
             for _ in 0..len {
-                toks.push(read_string(r, file_len)?);
+                toks.push(read_bytes(r, file_len)?);
             }
             vocab_tokens = Some(toks);
             kv.insert(key, KvValue::Other);
@@ -745,7 +763,7 @@ fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-fn read_string<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<String> {
+fn read_bytes<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<Vec<u8>> {
     let len_u64 = read_u64(r)?;
     let pos = r.stream_position()?;
     let remaining = file_len.saturating_sub(pos);
@@ -756,6 +774,11 @@ fn read_string<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<String> {
     }
     let mut buf = vec![0u8; len_u64 as usize];
     r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_string<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<String> {
+    let buf = read_bytes(r, file_len)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -1367,5 +1390,26 @@ mod tests {
             GgufIndex::open(&dup1),
             Err(GgufIoError::InvalidFormat(msg)) if msg.contains("duplicate tensor '")
         ));
+
+        // Non-UTF-8 vocabulary token bytes are compared exactly without lossy U+FFFD collisions.
+        let build_vocab_gguf = |tok: &[u8]| {
+            let mut buf = gguf_header(3, 0, 1);
+            write_gguf_string(&mut buf, "tokenizer.ggml.tokens");
+            buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&(tok.len() as u64).to_le_bytes());
+            buf.extend_from_slice(tok);
+            buf
+        };
+        let v1 = dup_dir.path().join("vocab_80.gguf");
+        let v2 = dup_dir.path().join("vocab_81.gguf");
+        std::fs::write(&v1, build_vocab_gguf(&[0x80])).unwrap();
+        std::fs::write(&v2, build_vocab_gguf(&[0x81])).unwrap();
+        assert!(matches!(
+            check_gguf_draft_compatible(&v1, &v2),
+            Err(GgufIoError::IncompatibleDraft(_))
+        ));
+        check_gguf_draft_compatible(&v1, &v1).unwrap();
     }
 }
