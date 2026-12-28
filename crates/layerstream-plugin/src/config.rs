@@ -381,6 +381,7 @@ pub fn run_preflight_checks(
             use_gpu,
             allow_slow,
             gpu_mem,
+            !print_report,
             probe_res.map(|(m, _)| m),
         )? {
             tracing::warn!("{warn_msg}");

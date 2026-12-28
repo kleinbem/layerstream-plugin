@@ -354,33 +354,41 @@ mod tests {
         let gpu_8g = Some((8 * 1024 * 1024 * 1024u64, 8 * 1024 * 1024 * 1024u64));
         let gpu_24g = Some((24 * 1024 * 1024 * 1024u64, 24 * 1024 * 1024 * 1024u64));
 
-        // Direct evaluation: rejects oversize spill on slow storage when GPU memory is known
-        // and `--allow-slow` is false.
-        let err = evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, Some(50.0))
-            .expect_err("slow storage without --allow-slow must fail closed");
+        // Direct evaluation: rejects oversize spill on slow storage when GPU probe ran
+        // (including unknown GPU memory) and `--allow-slow` is false.
+        let err =
+            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, false, Some(50.0))
+                .expect_err("slow storage without --allow-slow must fail closed");
         assert!(err.to_string().contains("--allow-slow"), "{err:#}");
         assert!(err.to_string().contains("50 MiB/s"), "{err:#}");
-
-        // `--allow-slow` or GPU-free parent (`gpu_mem == None`) downgrades to an advisory warning.
+        let err_unknown =
+            evaluate_slow_storage_guard("big", big_bytes, true, false, None, false, Some(50.0))
+                .expect_err("unknown GPU memory in inference process must still fail closed");
         assert!(
-            evaluate_slow_storage_guard("big", big_bytes, true, true, gpu_8g, Some(50.0))
+            err_unknown.to_string().contains("--allow-slow"),
+            "{err_unknown:#}"
+        );
+
+        // `--allow-slow` or GPU-free parent (`gpu_probe_skipped == true`) downgrades to a warning.
+        assert!(
+            evaluate_slow_storage_guard("big", big_bytes, true, true, gpu_8g, false, Some(50.0))
                 .unwrap()
                 .is_some()
         );
         assert!(
-            evaluate_slow_storage_guard("big", big_bytes, true, false, None, Some(50.0))
+            evaluate_slow_storage_guard("big", big_bytes, true, false, None, true, Some(50.0))
                 .unwrap()
                 .is_some()
         );
 
         // Model fits in VRAM, fast storage, small model, or `--no-gpu` all pass silently.
         assert!(
-            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_24g, Some(50.0))
+            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_24g, false, Some(50.0))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, Some(500.0))
+            evaluate_slow_storage_guard("big", big_bytes, true, false, gpu_8g, false, Some(500.0))
                 .unwrap()
                 .is_none()
         );
@@ -391,13 +399,14 @@ mod tests {
                 true,
                 false,
                 gpu_8g,
+                false,
                 Some(50.0)
             )
             .unwrap()
             .is_none()
         );
         assert!(
-            evaluate_slow_storage_guard("big", big_bytes, false, false, gpu_8g, Some(50.0))
+            evaluate_slow_storage_guard("big", big_bytes, false, false, gpu_8g, false, Some(50.0))
                 .unwrap()
                 .is_none()
         );
@@ -440,12 +449,17 @@ mod tests {
             },
         };
 
-        // Inference process guard rejects slow storage when `!allow_slow` and model exceeds VRAM.
+        // Inference process guard rejects slow storage when `!allow_slow` and model exceeds VRAM,
+        // including when `probe_gpu_memory` reports unknown memory (`None`).
         let strict_state = make_state(true, false);
         let err = strict_state
             .enforce_slow_storage_for_entry(&entry, |_| gpu_8g, |_, _| Some(50.0))
             .expect_err("worker load path must reject slow storage without --allow-slow");
         assert!(err.to_string().contains("big-14b"), "{err:#}");
+        let err_none = strict_state
+            .enforce_slow_storage_for_entry(&entry, |_| None, |_, _| Some(50.0))
+            .expect_err("worker load path must not exempt unknown GPU memory");
+        assert!(err_none.to_string().contains("big-14b"), "{err_none:#}");
 
         // Fast NVMe passes cleanly.
         assert_eq!(
@@ -472,21 +486,26 @@ mod tests {
         );
         assert_eq!(storage_probes.load(Ordering::Relaxed), 0);
 
-        // `--allow-slow` skips storage rejection and avoids probing GPU/storage unnecessarily.
+        // `--allow-slow` skips both GPU and storage probes.
+        let gpu_probes = AtomicUsize::new(0);
         let allow_state = make_state(true, true);
         assert_eq!(
             allow_state
                 .enforce_slow_storage_for_entry(
                     &entry,
                     |_| {
-                        storage_probes.fetch_add(1, Ordering::Relaxed);
+                        gpu_probes.fetch_add(1, Ordering::Relaxed);
                         gpu_8g
                     },
-                    |_, _| Some(50.0),
+                    |_, _| {
+                        storage_probes.fetch_add(1, Ordering::Relaxed);
+                        Some(50.0)
+                    },
                 )
                 .unwrap(),
             None
         );
+        assert_eq!(gpu_probes.load(Ordering::Relaxed), 0);
         assert_eq!(storage_probes.load(Ordering::Relaxed), 0);
     }
 }

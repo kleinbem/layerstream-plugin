@@ -63,8 +63,8 @@ pub const VRAM_FIT_HEADROOM_BYTES: u64 = 768 * 1024 * 1024; // 768 MiB
 /// should warn or fail closed on slow storage (`< 150 MiB/s`).
 ///
 /// Returns `Ok(None)` when storage is fast enough or the model fits in VRAM / is not GPU-streamed,
-/// `Ok(Some(warning))` when `allow_slow` is set or `gpu_mem` is unknown (GPU-free parent preflight),
-/// and `Err(...)` when GPU memory is known, the model spills to storage, storage is slow, and
+/// `Ok(Some(warning))` when `allow_slow` is set or `gpu_probe_skipped` is true (GPU-free parent
+/// preflight), and `Err(...)` otherwise when the model does not fit in VRAM, storage is slow, and
 /// `--allow-slow` was not passed.
 pub fn evaluate_slow_storage_guard(
     model_id: &str,
@@ -72,6 +72,7 @@ pub fn evaluate_slow_storage_guard(
     use_gpu: bool,
     allow_slow: bool,
     gpu_mem: Option<(u64, u64)>,
+    gpu_probe_skipped: bool,
     measured_mib_s: Option<f64>,
 ) -> Result<Option<String>> {
     let fits_in_vram = gpu_mem
@@ -91,7 +92,7 @@ pub fn evaluate_slow_storage_guard(
          estimated decode would be <0.02 tok/s). Move the GGUF to local NVMe \
          or pass --allow-slow for offline batch use."
     );
-    if allow_slow || gpu_mem.is_none() {
+    if allow_slow || gpu_probe_skipped {
         Ok(Some(msg))
     } else {
         bail!("{msg}");
@@ -269,14 +270,16 @@ impl AppState {
         } else {
             None
         };
-        if needs_slow_check
-            && let Some((free_b, _)) = gpu_mem
-            && entry
-                .meta
-                .total_file_bytes
-                .saturating_add(VRAM_FIT_HEADROOM_BYTES)
-                >= free_b
-        {
+        let fits_in_vram = gpu_mem
+            .map(|(free_b, _)| {
+                entry
+                    .meta
+                    .total_file_bytes
+                    .saturating_add(VRAM_FIT_HEADROOM_BYTES)
+                    < free_b
+            })
+            .unwrap_or(false);
+        if needs_slow_check && !fits_in_vram {
             let mib_s = probe_storage(&entry.path, self.config.prefer_direct_io);
             evaluate_slow_storage_guard(
                 &entry.id,
@@ -284,6 +287,7 @@ impl AppState {
                 self.config.use_gpu,
                 self.config.allow_slow,
                 gpu_mem,
+                false,
                 mib_s,
             )?;
         }
