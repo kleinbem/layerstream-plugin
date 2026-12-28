@@ -66,5 +66,5 @@ pub use gguf_index::{
 };
 pub use io_reader::{
     AlignedBuf, DirectSpanSlice, IoStats, LayerIoPool, probe_dir_storage_mib_per_s,
-    probe_storage_mib_per_s,
+    probe_storage_mib_per_s, probe_storage_range_mib_per_s,
 };

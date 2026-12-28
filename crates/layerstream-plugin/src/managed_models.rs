@@ -123,7 +123,27 @@ fn plan_managed_model(config: &ManagedModelConfig) -> Result<ManagedModelPlan> {
         );
     }
 
+    const MAX_MANAGED_SHARDS: usize = 512;
+    let expand_bounded = |field: &str, filename: &str| -> Result<Vec<String>> {
+        let expanded = hf::expand_gguf_shard_filename(filename);
+        if expanded.len() > MAX_MANAGED_SHARDS {
+            bail!(
+                "managed model '{}': {field} expands to {} shards, exceeding maximum ({MAX_MANAGED_SHARDS})",
+                config.model,
+                expanded.len()
+            );
+        }
+        Ok(expanded)
+    };
+
     let (mut files, primary_file) = if let Some(explicit_files) = opt_files {
+        if explicit_files.len() > MAX_MANAGED_SHARDS {
+            bail!(
+                "managed model '{}': options.files has {} entries, exceeding maximum ({MAX_MANAGED_SHARDS})",
+                config.model,
+                explicit_files.len()
+            );
+        }
         let primary = select_primary_gguf(&explicit_files).with_context(|| {
             format!(
                 "managed model '{}': options.files must include at least one .gguf file",
@@ -133,13 +153,13 @@ fn plan_managed_model(config: &ManagedModelConfig) -> Result<ManagedModelPlan> {
         (explicit_files, primary)
     } else if let Some(file) = opt_file {
         ensure_gguf_filename(&config.model, "options.file", &file)?;
-        let expanded = hf::expand_gguf_shard_filename(&file);
+        let expanded = expand_bounded("options.file", &file)?;
         let primary = expanded[0].clone();
         (expanded, primary)
     } else {
         let variant = config.variant.trim();
         if is_gguf_filename(variant) {
-            let expanded = hf::expand_gguf_shard_filename(variant);
+            let expanded = expand_bounded("variant", variant)?;
             let primary = expanded[0].clone();
             (expanded, primary)
         } else {
@@ -152,14 +172,15 @@ fn plan_managed_model(config: &ManagedModelConfig) -> Result<ManagedModelPlan> {
         }
     };
 
+    let mut seen_files: BTreeSet<String> = files.iter().cloned().collect();
     let mut draft_files = BTreeSet::new();
     let draft_source = if let Some(draft_file) = opt_draft_file {
         ensure_gguf_filename(&config.model, "options.draft_file", &draft_file)?;
-        let expanded = hf::expand_gguf_shard_filename(&draft_file);
+        let expanded = expand_bounded("options.draft_file", &draft_file)?;
         let primary_draft = expanded[0].clone();
         for shard in expanded {
             draft_files.insert(shard.clone());
-            if !files.contains(&shard) {
+            if seen_files.insert(shard.clone()) {
                 files.push(shard);
             }
         }

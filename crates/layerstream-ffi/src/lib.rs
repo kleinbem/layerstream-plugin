@@ -429,7 +429,9 @@ pub extern "C" fn layerstream_clear_error() {
 }
 
 /// # Safety
-/// `ptr` must be either null or a pointer previously returned by a `layerstream_*` function.
+/// `ptr` must be either null or a live, unmodified heap-allocated string pointer returned by a
+/// `layerstream_*` function that transfers ownership to the caller (never static or borrowed
+/// pointers such as those returned by `layerstream_version()` or `layerstream_last_error()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layerstream_string_free(ptr: *mut c_char) {
     if ptr.is_null() {

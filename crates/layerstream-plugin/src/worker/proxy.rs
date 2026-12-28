@@ -182,10 +182,17 @@ async fn coord_proxy_inference(
     let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
         Err(err) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                format!("failed to read request body: {err}"),
-            );
+            let is_too_large =
+                std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |e| {
+                    e.source()
+                })
+                .any(|e| e.is::<http_body_util::LengthLimitError>());
+            let status = if is_too_large {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, format!("failed to read request body: {err}"));
         }
     };
 

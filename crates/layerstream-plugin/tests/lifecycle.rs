@@ -262,7 +262,9 @@ async fn streaming_request_with_full_queue_gets_503() -> Result<()> {
     };
     let mut p = start_plugin(&model, &[]).await?;
     // Open the first holder and confirm its 200 OK headers so it deterministically owns the
-    // exclusive worker lock, then launch the remaining 7 holders concurrently to fill the queue.
+    // exclusive worker lock, then launch 8 concurrent requests against the 7 remaining queue
+    // permits. Whichever concurrent request arrives last must immediately receive HTTP 503
+    // while the other 7 remain queued behind `first_holder`.
     let body = chat_body(2000, true);
     let mut first_holder = post(p.port, "/v1/chat/completions", &body).await?;
     let first_head = read_some(&mut first_holder, 1, Duration::from_secs(10)).await?;
@@ -271,23 +273,22 @@ async fn streaming_request_with_full_queue_gets_503() -> Result<()> {
         "expected first holder to stream 200 OK, got: {}",
         first_head.lines().next().unwrap_or("")
     );
-    let mut holder_tasks = Vec::with_capacity(7);
-    for _ in 0..7 {
+    let mut racers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
         let port = p.port;
         let b = body.clone();
-        holder_tasks.push(tokio::spawn(async move {
-            post(port, "/v1/chat/completions", &b).await
-        }));
+        racers.spawn(async move {
+            let mut sock = post(port, "/v1/chat/completions", &b).await?;
+            read_to_end(&mut sock, Duration::from_secs(15)).await
+        });
     }
-    let mut holders = Vec::with_capacity(8);
-    holders.push(first_holder);
-    for h in holder_tasks {
-        holders.push(h.await??);
-    }
-    let mut ninth = post(p.port, "/v1/chat/completions", &chat_body(16, true)).await?;
-    let resp = read_to_end(&mut ninth, Duration::from_secs(15)).await?;
-    let status = resp.lines().next().unwrap_or("").to_string();
-    drop(holders);
+    let first_resp = racers
+        .join_next()
+        .await
+        .expect("at least one concurrent request must complete")??;
+    let status = first_resp.lines().next().unwrap_or("").to_string();
+    racers.abort_all();
+    drop(first_holder);
     let _ = p.child.kill().await;
     assert!(
         status.contains(" 503 "),

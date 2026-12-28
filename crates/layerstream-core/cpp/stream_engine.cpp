@@ -152,6 +152,7 @@ static bool init_reference_mode(
             ls_internal::set_error(err_buf, err_cap, gpu_err);
             return false;
         }
+        eng->is_uma_zero_copy = dummy_uma;
         eng->is_unified_memory = dummy_unified;
         eng->is_cuda_backend = dummy_cuda;
     }
@@ -1354,7 +1355,8 @@ int32_t ls_engine_mtp_draft(
     int32_t last_idx = llama_batch_ext_add_token(mb, 0, last_token);
     if (last_idx < 0) {
         llama_batch_ext_free(mb);
-        return 0;
+        ls_internal::set_error(err_buf, err_cap, "llama_batch_ext_add_token failed for MTP draft");
+        return -3;
     }
     const llama_pos p0 = pos0;
     llama_batch_ext_set_pos(mb, last_idx, &p0);

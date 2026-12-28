@@ -220,10 +220,12 @@ pub fn compile_response_format(
                 expects_json: false,
             })
         }
-        None if !allow_raw_schema => Ok(CompiledResponseFormat {
-            grammar: None,
-            expects_json: false,
-        }),
+        None if !allow_raw_schema => {
+            bail!(
+                "response_format object requires a string 'type' field \
+                 ('text', 'json_object', 'json_schema', or 'gbnf')"
+            );
+        }
         Some(other) if !allow_raw_schema => {
             bail!(
                 "unsupported response_format type '{other}' \

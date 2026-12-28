@@ -450,13 +450,20 @@ pub(crate) async fn stop_worker_locked(
     guard: &mut OwnedMutexGuard<Option<RunningWorker>>,
     loaded: &AtomicBool,
 ) -> bool {
+    struct ClearLoadedOnDrop<'a>(&'a AtomicBool);
+    impl Drop for ClearLoadedOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
     let Some(worker) = guard.take() else {
         loaded.store(false, Ordering::SeqCst);
         return false;
     };
+    let _clear_guard = ClearLoadedOnDrop(loaded);
     let pid = worker.pid();
     worker.stop().await;
-    loaded.store(false, Ordering::SeqCst);
     tracing::debug!(?pid, "reaped isolated layerstream GPU worker");
     true
 }

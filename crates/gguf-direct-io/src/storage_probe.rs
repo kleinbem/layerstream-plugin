@@ -4,29 +4,40 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::gguf_index::{DIRECT_IO_ALIGN, align_up};
+use crate::gguf_index::{DIRECT_IO_ALIGN, align_down, align_up};
 use crate::io_reader::{AlignedBuf, open_direct, pread_exact_or_eof};
 use crate::{GgufIoError, Result};
 
 #[cfg(target_os = "linux")]
-fn evict_file_cache(file: &File, len: usize) {
+fn evict_file_cache(file: &File, offset: u64, len: usize) {
     use std::os::unix::io::AsRawFd;
-    if let Ok(n) = libc::off_t::try_from(len) {
-        // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file` and `n` fits in `off_t`.
+    if let (Ok(off), Ok(n)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+        // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file` and `off`/`n` fit in `off_t`.
         unsafe {
-            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, n, libc::POSIX_FADV_DONTNEED);
+            let _ = libc::posix_fadvise(file.as_raw_fd(), off, n, libc::POSIX_FADV_DONTNEED);
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn evict_file_cache(_file: &File, _len: usize) {}
+fn evict_file_cache(_file: &File, _offset: u64, _len: usize) {}
 
 /// Measures sequential read throughput `(mib_per_s, direct_io_active)` on `path` by reading
-/// up to 16 MiB (4K-aligned). Intended for fast (~10-50 ms) startup preflight diagnostics.
+/// up to 16 MiB (4K-aligned) from offset 0. Intended for fast (~10-50 ms) startup preflight diagnostics.
 pub fn probe_storage_mib_per_s(
     path: &std::path::Path,
     prefer_direct_io: bool,
+) -> Result<(f64, bool)> {
+    probe_storage_range_mib_per_s(path, prefer_direct_io, 0, 16 * 1024 * 1024)
+}
+
+/// Measures sequential read throughput `(mib_per_s, direct_io_active)` on `path` across the
+/// 4K-aligned range starting at `offset` up to `max_bytes`.
+pub fn probe_storage_range_mib_per_s(
+    path: &std::path::Path,
+    prefer_direct_io: bool,
+    offset: u64,
+    max_bytes: usize,
 ) -> Result<(f64, bool)> {
     let buffered = File::open(path).map_err(|e| {
         GgufIoError::io(
@@ -35,7 +46,9 @@ pub fn probe_storage_mib_per_s(
         )
     })?;
     let file_len = buffered.metadata()?.len();
-    if file_len < 4096 {
+    let aligned_offset = align_down(offset, DIRECT_IO_ALIGN);
+    let available = file_len.saturating_sub(aligned_offset);
+    if available < 4096 || max_bytes < 4096 {
         return Ok((0.0, false));
     }
     let direct = if prefer_direct_io {
@@ -44,28 +57,31 @@ pub fn probe_storage_mib_per_s(
         None
     };
     let mut direct_active = direct.is_some();
-    let probe_bytes = (file_len as usize).min(16 * 1024 * 1024);
+    let probe_bytes = (available as usize).min(max_bytes);
+    // Keep direct reads strictly within `max_bytes` (and `available`) by rounding down to
+    // 4K alignment; `available >= 4096` and `max_bytes >= 4096` guarantee `direct_len >= 4096`.
+    let direct_len = align_down(probe_bytes as u64, DIRECT_IO_ALIGN) as usize;
     let aligned_len = align_up(probe_bytes as u64, DIRECT_IO_ALIGN) as usize;
     let mut buf = AlignedBuf::new(aligned_len)?;
     let slice = buf.as_mut_slice(aligned_len);
     let mut t0 = std::time::Instant::now();
     let n = if let Some(ref df) = direct {
-        match pread_exact_or_eof(df, slice, 0) {
+        match pread_exact_or_eof(df, &mut slice[..direct_len], aligned_offset) {
             Ok(n) => n,
             Err(_) => {
                 // Per Linux open(2) O_DIRECT semantics, some filesystems (e.g. FUSE/overlayfs)
                 // permit O_DIRECT at open() time but reject direct reads with EINVAL; fall back
                 // to cold-cache buffered pread so probing remains portable across filesystems.
                 direct_active = false;
-                evict_file_cache(&buffered, probe_bytes);
+                evict_file_cache(&buffered, aligned_offset, probe_bytes);
                 t0 = std::time::Instant::now();
-                pread_exact_or_eof(&buffered, &mut slice[..probe_bytes], 0)?
+                pread_exact_or_eof(&buffered, &mut slice[..probe_bytes], aligned_offset)?
             }
         }
     } else {
-        evict_file_cache(&buffered, probe_bytes);
+        evict_file_cache(&buffered, aligned_offset, probe_bytes);
         t0 = std::time::Instant::now();
-        pread_exact_or_eof(&buffered, &mut slice[..probe_bytes], 0)?
+        pread_exact_or_eof(&buffered, &mut slice[..probe_bytes], aligned_offset)?
     };
     let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
     let mib_per_s = (n as f64 / (1024.0 * 1024.0)) / elapsed_s;
@@ -144,7 +160,7 @@ fn probe_temp_file_storage_mib_per_s(dir: &std::path::Path) -> Option<f64> {
         f.write_all(&chunk).ok()?;
     }
     f.sync_all().ok()?;
-    evict_file_cache(&f, 16 * 1024 * 1024);
+    evict_file_cache(&f, 0, 16 * 1024 * 1024);
     drop(f);
 
     probe_storage_mib_per_s(&tmp_path, true)
@@ -169,5 +185,30 @@ mod tests {
 
         assert_eq!(find_existing_probe_file(dir.path(), 2), Some(expected));
         assert_eq!(find_existing_probe_file(dir.path(), 0), None);
+    }
+
+    #[test]
+    fn probe_storage_range_reads_disjoint_slices_and_handles_small_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.bin");
+        let data = vec![0x5Au8; 64 * 1024];
+        std::fs::write(&path, &data).unwrap();
+
+        let (mib0, _) = probe_storage_range_mib_per_s(&path, false, 0, 32 * 1024).unwrap();
+        let (mib1, _) = probe_storage_range_mib_per_s(&path, false, 32 * 1024, 32 * 1024).unwrap();
+        let (mib_unaligned, _) = probe_storage_range_mib_per_s(&path, true, 0, 4097).unwrap();
+        assert!(mib0 > 0.0);
+        assert!(mib1 > 0.0);
+        assert!(mib_unaligned > 0.0);
+
+        // Past EOF or tiny max_bytes returns (0.0, false) cleanly.
+        assert_eq!(
+            probe_storage_range_mib_per_s(&path, false, 64 * 1024, 32 * 1024).unwrap(),
+            (0.0, false)
+        );
+        assert_eq!(
+            probe_storage_range_mib_per_s(&path, false, 0, 1024).unwrap(),
+            (0.0, false)
+        );
     }
 }

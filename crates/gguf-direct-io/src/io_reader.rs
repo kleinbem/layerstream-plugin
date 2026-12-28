@@ -27,7 +27,9 @@ use crate::expert_cache::{ExpertSliceCache, SliceKey};
 pub use crate::expert_cache::{
     auto_expert_cache_budget_for_meminfo, auto_expert_cache_budget_for_meminfo_with_swap,
 };
-pub use crate::storage_probe::{probe_dir_storage_mib_per_s, probe_storage_mib_per_s};
+pub use crate::storage_probe::{
+    probe_dir_storage_mib_per_s, probe_storage_mib_per_s, probe_storage_range_mib_per_s,
+};
 use crate::worker_pool::ScopedWorkerPool;
 
 use crate::gguf_index::{CoalescedSpan, DIRECT_IO_ALIGN, GgufIndex, ResolvedTensorLoc, align_up};
@@ -555,7 +557,9 @@ impl LayerIoPool {
                     dst.len()
                 )));
             }
-            req_ranges.push((dst_off, end));
+            if len > 0 {
+                req_ranges.push((dst_off, end));
+            }
         }
         req_ranges.sort_unstable_by_key(|r| r.0);
         for w in req_ranges.windows(2) {

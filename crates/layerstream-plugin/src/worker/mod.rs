@@ -501,18 +501,35 @@ mod tests {
 
         let p1 = coord.try_acquire_admission()?;
         let p2 = coord.try_acquire_admission()?;
-        let guard = coord.worker.clone().lock_owned().await;
+        let mut guard = coord.worker.clone().lock_owned().await;
+        let _ = coord.ensure_worker(&mut guard).await?;
+        assert!(coord.is_loaded());
         drop(p1);
         // Dropping the final permit while the worker lock is held schedules cleanup once unlocked.
         drop(p2);
         drop(guard);
-        tokio::task::yield_now().await;
+        for _ in 0..50 {
+            if !coord.is_loaded() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!coord.is_loaded());
 
         // Also cover the uncontended try_lock_owned() branch when the final permit drops.
         let p3 = coord.try_acquire_admission()?;
+        {
+            let mut guard = coord.worker.clone().lock_owned().await;
+            let _ = coord.ensure_worker(&mut guard).await?;
+            assert!(coord.is_loaded());
+        }
         drop(p3);
-        tokio::task::yield_now().await;
+        for _ in 0..50 {
+            if !coord.is_loaded() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!coord.is_loaded());
         Ok(())
     }

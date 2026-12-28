@@ -1166,6 +1166,48 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
     let drift_retry_err = ensure_hf_downloaded(drift_uri, &cache_dir).unwrap_err();
     assert!(drift_retry_err.to_string().contains("changed mid-download"));
 
+    // #1536, #1538, #1533, #1534: URL escaping, protocol-relative/query redirects, repo validation,
+    // and case-insensitive `.GGUF` shard grouping.
+    let q_spec = HfSpec::parse("hf://org/repo:model?Q4.gguf").unwrap();
+    assert!(
+        q_spec
+            .download_url()
+            .ends_with("/resolve/main/model%3FQ4.gguf")
+    );
+    assert_eq!(
+        resolve_redirect_url(
+            "https://huggingface.co/org/repo/resolve/main/m.gguf",
+            "//cdn.example/m.gguf"
+        )
+        .unwrap(),
+        "https://cdn.example/m.gguf"
+    );
+    assert_eq!(
+        resolve_redirect_url(
+            "https://huggingface.co/org/repo/resolve/main/m.gguf",
+            "?download=1"
+        )
+        .unwrap(),
+        "https://huggingface.co/org/repo/resolve/main/m.gguf?download=1"
+    );
+    assert!(parse_repo_and_revision("org/repo/extra/path", None).is_err());
+    let upper_cands = group_gguf_tree_entries(&[
+        HfTreeEntry {
+            entry_type: Some("file".into()),
+            path: "Model-Q4_K_M-00001-of-00002.GGUF".into(),
+            size: 100,
+            lfs: None,
+        },
+        HfTreeEntry {
+            entry_type: Some("file".into()),
+            path: "Model-Q4_K_M-00002-of-00002.GGUF".into(),
+            size: 200,
+            lfs: None,
+        },
+    ]);
+    assert_eq!(upper_cands.len(), 1);
+    assert_eq!(upper_cands[0].shard_count, 2);
+
     let seen = requested_paths.lock().unwrap().clone();
     assert!(
         seen.iter().any(

@@ -1470,4 +1470,38 @@ fn rejects_dynamic_ref_bounds_oneof_pairs_and_preserves_untyped_alternatives() {
         ]
     });
     assert!(json_schema_to_gbnf(&typeless_overlap).is_err());
+
+    // #1542: Nested `$id` is rejected rather than resolving `$ref` against the wrong base URI.
+    let nested_id = json!({
+        "$defs": {
+            "X": {"type": "string"},
+            "Inner": {"$id": "inner", "$defs": {"X": {"type": "integer"}}, "$ref": "#/$defs/X"}
+        },
+        "$ref": "#/$defs/Inner"
+    });
+    assert!(
+        json_schema_to_gbnf(&nested_id)
+            .unwrap_err()
+            .to_string()
+            .contains("nested JSON Schema '$id'")
+    );
+
+    // Root `$id` remains allowed when referenced recursively via `$ref: "#"`.
+    let root_id_recursive = json!({
+        "$id": "urn:tree",
+        "type": "object",
+        "properties": {"next": {"$ref": "#"}}
+    });
+    assert!(json_schema_to_gbnf(&root_id_recursive).is_ok());
+
+    // #1544: Contradictory single-sided literal set inside `allOf` is discarded cleanly under `anyOf`.
+    let empty_lit_allof = json!({
+        "anyOf": [
+            {"allOf": [{"const": 1, "enum": [2]}, {}]},
+            {"allOf": [{}, {"const": 1, "enum": [2]}]},
+            {"type": "string"}
+        ]
+    });
+    let g_lit = json_schema_to_gbnf(&empty_lit_allof).unwrap();
+    assert_eq!(g_lit.lines().next(), Some("root ::= ws json-string"));
 }

@@ -68,7 +68,17 @@ async def run_detached[T](
                 on_cancel(result)
 
     threading.Thread(target=_runner, daemon=daemon).start()
-    return await done
+    try:
+        return await done
+    except asyncio.CancelledError:
+        if (
+            on_cancel is not None
+            and done.done()
+            and not done.cancelled()
+            and done.exception() is None
+        ):
+            threading.Thread(target=on_cancel, args=(done.result(),), daemon=daemon).start()
+        raise
 
 
 class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
