@@ -397,7 +397,11 @@ impl<'a> SchemaCompiler<'a> {
 
     fn resolve_ref(&self, reference: &str) -> Result<Value> {
         if reference == "#" {
-            return Ok(self.root_doc.clone());
+            let mut root = self.root_doc.clone();
+            if let Value::Object(map) = &mut root {
+                map.remove("$id");
+            }
+            return Ok(root);
         }
         let Some(pointer) = reference.strip_prefix("#/") else {
             bail!(

@@ -396,6 +396,7 @@ def test_openai_schema_coercion_response_format_and_extra_body(
         _schema._coerce_value_for_type(["not-a-dict"], dict)
     with pytest.raises(TypeError, match="expected None"):
         _schema._coerce_value_for_type("not-none", type(None))
+    assert _schema._coerce_value_for_type("passthrough", object) == "passthrough"
 
     # Fake pydantic path in _dataclass_to_json_schema and _instantiate_dataclass
     @dataclasses.dataclass
@@ -424,9 +425,15 @@ def test_openai_schema_coercion_response_format_and_extra_body(
     monkeypatch.setattr(_schema, "_get_pydantic", lambda: fake_pyd)
     assert _schema._dataclass_to_json_schema(_SimpleDC)["type"] == "object"
     assert _schema._instantiate_dataclass(_SimpleDC, {"x": 7}) == _SimpleDC(x=7)
+
+    @dataclasses.dataclass
+    class _SelfFieldDC:
+        self: int
+
     monkeypatch.setattr(_schema, "_get_pydantic", lambda: None)
     with pytest.raises(ValueError, match="required non-field parameter"):
         _schema._dataclass_to_json_schema(_InitVarDC)
+    assert "self" in _schema._dataclass_to_json_schema(_SelfFieldDC)["properties"]
 
     # compile_response_format & parse_structured_text & usage_from_summary
     with pytest.raises(TypeError, match="unsupported response_format class"):

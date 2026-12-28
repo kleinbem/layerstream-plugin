@@ -127,10 +127,9 @@ def _dataclass_to_json_schema(
     next_seen = _seen | {dc_cls}
     resolved_types = _resolve_dataclass_field_types(dc_cls)
     init_field_names = {f.name for f in dataclasses.fields(dc_cls) if f.init}
-    for param_name, param in inspect.signature(dc_cls.__init__).parameters.items():
+    for param_name, param in inspect.signature(dc_cls).parameters.items():
         if (
-            param_name != "self"
-            and param_name not in init_field_names
+            param_name not in init_field_names
             and param.default is inspect.Parameter.empty
             and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         ):

@@ -1207,3 +1207,29 @@ fn fetch_hf_collection_handles_success_not_found_http_error_and_bad_json() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn resolve_uri_decodes_filename_and_tracks_explicit_revision() {
+    let (colon_spec, colon_explicit) =
+        HfSpec::parse_with_explicit_revision("hf://org/repo:sub/resolve/model%20Q4.gguf").unwrap();
+    assert!(!colon_explicit);
+    assert_eq!(colon_spec.revision, "main");
+    assert_eq!(colon_spec.filename, "sub/resolve/model%20Q4.gguf");
+    assert!(
+        colon_spec
+            .download_url()
+            .ends_with("/org/repo/resolve/main/sub/resolve/model%2520Q4.gguf")
+    );
+
+    let (resolve_spec, resolve_explicit) =
+        HfSpec::parse_with_explicit_revision("hf://org/repo/resolve/v1/sub/model%20Q4.gguf")
+            .unwrap();
+    assert!(resolve_explicit);
+    assert_eq!(resolve_spec.revision, "v1");
+    assert_eq!(resolve_spec.filename, "sub/model Q4.gguf");
+    assert!(
+        resolve_spec
+            .download_url()
+            .ends_with("/org/repo/resolve/v1/sub/model%20Q4.gguf")
+    );
+}

@@ -643,11 +643,11 @@ where
 
     // 2. Explicit `hf://org/repo:file.gguf` or `hf://org/repo/file.gguf` URI.
     if trimmed.starts_with(HF_PREFIX)
-        && let Ok(mut parsed) = HfSpec::parse(trimmed)
+        && let Ok((mut parsed, has_explicit_revision)) =
+            HfSpec::parse_with_explicit_revision(trimmed)
     {
         if let Some(rev) = opts.revision.as_deref().filter(|s| !s.trim().is_empty())
-            && !trimmed.contains('@')
-            && !trimmed.contains("/resolve/")
+            && !has_explicit_revision
         {
             parsed.revision = rev.to_string();
         }

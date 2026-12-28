@@ -58,12 +58,15 @@ pub fn probe_storage_range_mib_per_s(
     };
     let mut direct_active = direct.is_some();
     let probe_bytes = (available as usize).min(max_bytes);
+    // Keep direct reads strictly within `max_bytes` (and `available`) by rounding down to
+    // 4K alignment; `available >= 4096` and `max_bytes >= 4096` guarantee `direct_len >= 4096`.
+    let direct_len = align_down(probe_bytes as u64, DIRECT_IO_ALIGN) as usize;
     let aligned_len = align_up(probe_bytes as u64, DIRECT_IO_ALIGN) as usize;
     let mut buf = AlignedBuf::new(aligned_len)?;
     let slice = buf.as_mut_slice(aligned_len);
     let mut t0 = std::time::Instant::now();
     let n = if let Some(ref df) = direct {
-        match pread_exact_or_eof(df, slice, aligned_offset) {
+        match pread_exact_or_eof(df, &mut slice[..direct_len], aligned_offset) {
             Ok(n) => n,
             Err(_) => {
                 // Per Linux open(2) O_DIRECT semantics, some filesystems (e.g. FUSE/overlayfs)
@@ -193,8 +196,10 @@ mod tests {
 
         let (mib0, _) = probe_storage_range_mib_per_s(&path, false, 0, 32 * 1024).unwrap();
         let (mib1, _) = probe_storage_range_mib_per_s(&path, false, 32 * 1024, 32 * 1024).unwrap();
+        let (mib_unaligned, _) = probe_storage_range_mib_per_s(&path, true, 0, 4097).unwrap();
         assert!(mib0 > 0.0);
         assert!(mib1 > 0.0);
+        assert!(mib_unaligned > 0.0);
 
         // Past EOF or tiny max_bytes returns (0.0, false) cleanly.
         assert_eq!(

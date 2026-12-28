@@ -1486,6 +1486,14 @@ fn rejects_dynamic_ref_bounds_oneof_pairs_and_preserves_untyped_alternatives() {
             .contains("nested JSON Schema '$id'")
     );
 
+    // Root `$id` remains allowed when referenced recursively via `$ref: "#"`.
+    let root_id_recursive = json!({
+        "$id": "urn:tree",
+        "type": "object",
+        "properties": {"next": {"$ref": "#"}}
+    });
+    assert!(json_schema_to_gbnf(&root_id_recursive).is_ok());
+
     // #1544: Contradictory single-sided literal set inside `allOf` is discarded cleanly under `anyOf`.
     let empty_lit_allof = json!({
         "anyOf": [
@@ -1495,5 +1503,5 @@ fn rejects_dynamic_ref_bounds_oneof_pairs_and_preserves_untyped_alternatives() {
         ]
     });
     let g_lit = json_schema_to_gbnf(&empty_lit_allof).unwrap();
-    assert!(g_lit.contains("json-string"));
+    assert_eq!(g_lit.lines().next(), Some("root ::= ws json-string"));
 }

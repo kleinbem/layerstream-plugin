@@ -35,8 +35,12 @@ const char *layerstream_version(void);
 /**
  * Return the thread-local last error message, or NULL if the last fallible call succeeded.
  * Non-fallible helpers (`layerstream_version`, cancellation, and `*_free` functions) do not
- * clear the error slot; call `layerstream_clear_error()` explicitly when needed.
- * The returned pointer is valid until the next fallible layerstream call on the same thread.
+ * clear the error slot, except that calling `layerstream_engine_free()` re-entrantly from
+ * inside a token callback rejects cleanup and overwrites the error slot. Call
+ * `layerstream_clear_error()` explicitly when needed.
+ * The returned pointer is valid until the next fallible layerstream call,
+ * `layerstream_clear_error()`, or a re-entrant `layerstream_engine_free()` on the same
+ * thread; copy the message before retaining it across any of those operations.
  * Do NOT free the returned pointer.
  */
 const char *layerstream_last_error(void);

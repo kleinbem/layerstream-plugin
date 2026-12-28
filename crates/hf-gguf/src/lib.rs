@@ -114,17 +114,23 @@ pub struct HfSpec {
 impl HfSpec {
     /// Parses `hf://org/repo:path/to/file.gguf[@revision]` or `hf://org/repo/file.gguf[@revision]`.
     pub fn parse(uri: &str) -> Result<Self> {
+        Self::parse_with_explicit_revision(uri).map(|(spec, _)| spec)
+    }
+
+    pub(crate) fn parse_with_explicit_revision(uri: &str) -> Result<(Self, bool)> {
         let Some(rest) = uri.strip_prefix(HF_PREFIX) else {
             return Err(HfError::InvalidSpec(format!("not an hf:// URI: {uri}")));
         };
-        let (body, revision) = match rest.rsplit_once('@') {
-            Some((b, rev)) if !rev.is_empty() => (b, rev.to_string()),
-            _ => (rest, "main".to_string()),
+        let (body, mut revision, mut has_explicit_revision) = match rest.rsplit_once('@') {
+            Some((b, rev)) if !rev.is_empty() => (b, rev.to_string(), true),
+            _ => (rest, "main".to_string(), false),
         };
 
-        let mut revision = revision;
         let (repo_id, filename) = if let Some((repo, file)) = body.split_once(':') {
-            (repo.trim_matches('/'), file.trim_start_matches('/'))
+            (
+                repo.trim_matches('/'),
+                file.trim_start_matches('/').to_string(),
+            )
         } else {
             // Support `hf://org/repo/filename.gguf` (and `hf://org/repo/resolve/<rev>/file.gguf`).
             let mut parts = body.splitn(3, '/');
@@ -139,17 +145,22 @@ impl HfSpec {
             let repo_slice = &body[..org.len() + 1 + repo.len()];
             let clean_file = if let Some(after_resolve) = tail.strip_prefix("resolve/") {
                 if let Some((rev_part, f)) = after_resolve.split_once('/') {
-                    if !rev_part.is_empty() && revision == "main" {
+                    if !rev_part.is_empty() && !has_explicit_revision {
                         revision = decode_url_path_component(rev_part)?;
+                        has_explicit_revision = true;
                     }
-                    f
+                    f.trim_start_matches('/')
+                        .split('/')
+                        .map(decode_url_path_component)
+                        .collect::<Result<Vec<_>>>()?
+                        .join("/")
                 } else {
-                    tail
+                    tail.trim_start_matches('/').to_string()
                 }
             } else {
-                tail
+                tail.trim_start_matches('/').to_string()
             };
-            (repo_slice, clean_file.trim_start_matches('/'))
+            (repo_slice, clean_file)
         };
 
         if !repo_id.contains('/')
@@ -181,11 +192,14 @@ impl HfSpec {
 
         validate_revision(&revision)?;
 
-        Ok(Self {
-            repo_id: repo_id.to_string(),
-            filename: filename.to_string(),
-            revision,
-        })
+        Ok((
+            Self {
+                repo_id: repo_id.to_string(),
+                filename,
+                revision,
+            },
+            has_explicit_revision,
+        ))
     }
 
     pub fn download_url(&self) -> String {

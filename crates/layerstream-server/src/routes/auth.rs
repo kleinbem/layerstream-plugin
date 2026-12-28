@@ -41,6 +41,7 @@ pub fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     } else if status == StatusCode::BAD_REQUEST
         || status == StatusCode::NOT_FOUND
         || status == StatusCode::FORBIDDEN
+        || status == StatusCode::PAYLOAD_TOO_LARGE
     {
         "invalid_request_error"
     } else if status == StatusCode::SERVICE_UNAVAILABLE {
