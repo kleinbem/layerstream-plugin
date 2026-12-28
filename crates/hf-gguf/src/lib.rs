@@ -466,15 +466,54 @@ fn read_pinned_commit(spec: &HfSpec, cache_root: &Path) -> Option<String> {
     is_hex_commit_sha(trimmed).then(|| trimmed.to_ascii_lowercase())
 }
 
-fn write_pinned_commit(spec: &HfSpec, cache_root: &Path, commit_sha: &str) {
+fn write_pinned_commit(spec: &HfSpec, cache_root: &Path, commit_sha: &str) -> Result<()> {
     let pin_path = spec.commit_pin_path(cache_root);
     if let Some(parent) = pin_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| {
+            HfError::io(
+                format!("create commit pin directory {}", parent.display()),
+                e,
+            )
+        })?;
     }
     let tmp_path = pin_path.with_extension(format!("commit.tmp.{}", std::process::id()));
-    if fs::write(&tmp_path, format!("{commit_sha}\n")).is_ok() {
-        let _ = fs::rename(&tmp_path, &pin_path);
-    }
+    fs::write(&tmp_path, format!("{commit_sha}\n"))
+        .map_err(|e| HfError::io(format!("write commit pin {}", tmp_path.display()), e))?;
+    fs::rename(&tmp_path, &pin_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        HfError::io(
+            format!(
+                "publish commit pin {} -> {}",
+                tmp_path.display(),
+                pin_path.display()
+            ),
+            e,
+        )
+    })?;
+    Ok(())
+}
+
+fn shard_commit_path_for(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_os_string();
+    s.push(".commit");
+    PathBuf::from(s)
+}
+
+fn read_shard_commit(dest: &Path) -> Option<String> {
+    let raw = fs::read_to_string(shard_commit_path_for(dest)).ok()?;
+    let trimmed = raw.trim();
+    is_hex_commit_sha(trimmed).then(|| trimmed.to_ascii_lowercase())
+}
+
+fn write_shard_commit(dest: &Path, commit_sha: &str) -> Result<()> {
+    let path = shard_commit_path_for(dest);
+    let tmp = path.with_extension(format!("commit.tmp.{}", std::process::id()));
+    fs::write(&tmp, format!("{commit_sha}\n"))
+        .map_err(|e| HfError::io(format!("write shard commit {}", tmp.display()), e))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        HfError::io(format!("publish shard commit {}", path.display()), e)
+    })
 }
 
 fn extract_repo_commit_header(headers: &ureq::http::HeaderMap) -> Option<String> {
@@ -703,6 +742,18 @@ pub fn ensure_hf_downloaded_with_progress(
             primary_path = Some(dest.clone());
         }
         if is_complete_cached_file(&dest) {
+            if let Some(cached_commit) = read_shard_commit(&dest) {
+                if let Some(ref expected) = observed_commit {
+                    if *expected != cached_commit {
+                        return Err(HfError::DownloadFailed(format!(
+                            "cached shard hf://{}:{} belongs to commit {cached_commit}, expected {expected}",
+                            shard.repo_id, shard.filename
+                        )));
+                    }
+                } else {
+                    observed_commit = Some(cached_commit);
+                }
+            }
             tracing::info!(
                 uri = %format!("hf://{}:{}@{}", shard.repo_id, shard.filename, shard.revision),
                 path = %dest.display(),
@@ -728,27 +779,18 @@ pub fn ensure_hf_downloaded_with_progress(
             shard,
             &dest,
             token.as_deref(),
+            observed_commit.as_deref(),
             shard_index,
             shard_count,
             on_progress,
         )?;
-        if let Some(commit) = shard_commit {
-            if let Some(ref prev) = observed_commit {
-                if *prev != commit {
-                    let _ = fs::remove_file(&dest);
-                    return Err(HfError::DownloadFailed(format!(
-                        "Hugging Face revision changed mid-download for hf://{}:{} (expected commit {prev}, got {commit})",
-                        shard.repo_id, shard.filename
-                    )));
-                }
-            } else {
-                observed_commit = Some(commit);
-            }
+        if observed_commit.is_none() {
+            observed_commit = shard_commit;
         }
     }
 
     if let Some(ref commit_sha) = pinned_commit {
-        write_pinned_commit(&spec, cache_root, commit_sha);
+        write_pinned_commit(&spec, cache_root, commit_sha)?;
     }
 
     primary_path.ok_or_else(|| HfError::DownloadFailed("empty shard expansion".into()))
@@ -1147,6 +1189,7 @@ fn download_with_resume(
     spec: &HfSpec,
     dest: &Path,
     token: Option<&str>,
+    expected_commit: Option<&str>,
     shard_index: u32,
     shard_count: u32,
     on_progress: Option<&ProgressCallback>,
@@ -1375,6 +1418,17 @@ fn download_with_resume(
         hub_commit,
     } = got;
 
+    // Validate commit provenance before writing or publishing to `dest` so a drifted shard can
+    // never become visible to concurrent readers or survive a retry.
+    if let (Some(expected), Some(actual)) = (expected_commit, hub_commit.as_deref())
+        && expected != actual
+    {
+        return Err(HfError::DownloadFailed(format!(
+            "Hugging Face revision changed mid-download for hf://{}:{} (expected commit {expected}, got {actual})",
+            spec.repo_id, spec.filename
+        )));
+    }
+
     let final_etag = if resuming {
         extract_etag(resp.headers()).or(resp_etag)
     } else {
@@ -1573,6 +1627,12 @@ fn download_with_resume(
                 spec.repo_id, spec.filename, expected_hex, actual_hex
             )));
         }
+    }
+
+    if shard_count > 1
+        && let Some(ref commit_sha) = hub_commit
+    {
+        write_shard_commit(dest, commit_sha)?;
     }
 
     fs::rename(&part_path, dest).map_err(|e| {

@@ -1067,6 +1067,7 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
             let mut reader = BufReader::new(&stream);
@@ -1157,11 +1158,13 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
         Some(commit_sha)
     );
 
-    // Mid-download commit drift when HEAD omits X-Repo-Commit fails closed instead of mixing shards.
-    let drift_err =
-        ensure_hf_downloaded("hf://Org/Drift:model-00001-of-00002.gguf@main", &cache_dir)
-            .unwrap_err();
+    // Mid-download commit drift when HEAD omits X-Repo-Commit fails closed BEFORE publishing shard 2,
+    // and persists shard 1's commit so a retry still refuses to mix commit A + commit B.
+    let drift_uri = "hf://Org/Drift:model-00001-of-00002.gguf@main";
+    let drift_err = ensure_hf_downloaded(drift_uri, &cache_dir).unwrap_err();
     assert!(drift_err.to_string().contains("changed mid-download"));
+    let drift_retry_err = ensure_hf_downloaded(drift_uri, &cache_dir).unwrap_err();
+    assert!(drift_retry_err.to_string().contains("changed mid-download"));
 
     let seen = requested_paths.lock().unwrap().clone();
     assert!(
