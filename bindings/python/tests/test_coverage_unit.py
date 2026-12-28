@@ -388,11 +388,27 @@ def test_openai_schema_coercion_response_format_and_extra_body(
     assert _schema._coerce_value_for_type([1, 2], tuple[int, ...]) == (1, 2)
     assert _schema._coerce_value_for_type([1, 2, 3], tuple[int, int]) == (1, 2, 3)
     assert _schema._coerce_value_for_type({"k": "red"}, dict[str, _Color]) == {"k": _Color.RED}
+    assert _schema._coerce_value_for_type([1, 2], list) == [1, 2]
+    with pytest.raises(TypeError, match="expected list"):
+        _schema._coerce_value_for_type("not-a-list", list)
+    assert _schema._coerce_value_for_type({"a": 1}, dict) == {"a": 1}
+    with pytest.raises(TypeError, match="expected dict"):
+        _schema._coerce_value_for_type(["not-a-dict"], dict)
+    with pytest.raises(TypeError, match="expected None"):
+        _schema._coerce_value_for_type("not-none", type(None))
 
     # Fake pydantic path in _dataclass_to_json_schema and _instantiate_dataclass
     @dataclasses.dataclass
     class _SimpleDC:
         x: int
+
+    @dataclasses.dataclass
+    class _InitVarDC:
+        x: int
+        secret: dataclasses.InitVar[str]
+
+        def __post_init__(self, secret: str) -> None:
+            _ = secret
 
     class _FakeAdapter:
         def __init__(self, cls: type[Any]) -> None:
@@ -409,6 +425,8 @@ def test_openai_schema_coercion_response_format_and_extra_body(
     assert _schema._dataclass_to_json_schema(_SimpleDC)["type"] == "object"
     assert _schema._instantiate_dataclass(_SimpleDC, {"x": 7}) == _SimpleDC(x=7)
     monkeypatch.setattr(_schema, "_get_pydantic", lambda: None)
+    with pytest.raises(ValueError, match="required non-field parameter"):
+        _schema._dataclass_to_json_schema(_InitVarDC)
 
     # compile_response_format & parse_structured_text & usage_from_summary
     with pytest.raises(TypeError, match="unsupported response_format class"):
@@ -773,6 +791,31 @@ async def test_pass2_pr205_enum_literal_detached_cancel_and_async_chat_parity(
         await t_cancel
     release.set()
     assert await asyncio.to_thread(cancelled_item.wait, 5.0)
+
+    # Same-turn race: worker completes before awaiting task cancels -> on_cancel still runs.
+    loop_race = asyncio.get_running_loop()
+    orig_cst = loop_race.call_soon_threadsafe
+    queued = threading.Event()
+    race_cleaned = threading.Event()
+
+    def _spy_cst(cb: Any, *args: Any, **kwargs: Any) -> Any:
+        handle = orig_cst(cb, *args, **kwargs)
+        queued.set()
+        return handle
+
+    monkeypatch.setattr(loop_race, "call_soon_threadsafe", _spy_cst)
+    try:
+        t_race = asyncio.create_task(
+            _streams.run_detached(lambda: "raced-stream", on_cancel=lambda _v: race_cleaned.set())
+        )
+        await asyncio.sleep(0)
+        assert queued.wait(5.0)
+        loop_race.call_soon(t_race.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await t_race
+    finally:
+        monkeypatch.setattr(loop_race, "call_soon_threadsafe", orig_cst)
+    assert await asyncio.to_thread(race_cleaned.wait, 5.0)
 
     # Exception propagation in run_detached works cleanly too.
     def _raise_err() -> str:
