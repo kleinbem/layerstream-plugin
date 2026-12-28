@@ -190,11 +190,11 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         if cls is list:
             if not isinstance(val, list):
                 raise TypeError("expected list")
-            return val
+            return typing.cast(list[Any], val)
         if cls is dict:
             if not isinstance(val, dict):
                 raise TypeError("expected dict")
-            return val
+            return typing.cast(dict[str, Any], val)
         if cls is types.NoneType:
             raise TypeError("expected None")
         return val
