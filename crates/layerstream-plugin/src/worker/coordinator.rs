@@ -282,7 +282,7 @@ impl WorkerCoordinator {
         stop_worker_locked(&mut guard, &self.loaded).await
     }
 
-    fn build_worker_spec(&self, token: String) -> Result<(WorkerSpec, u64)> {
+    pub(crate) fn build_worker_spec(&self, token: String) -> Result<(WorkerSpec, u64)> {
         let generation = self.registry_generation.load(Ordering::SeqCst);
         let models: Vec<WorkerModelSpec> = self
             .registry
@@ -305,6 +305,7 @@ impl WorkerCoordinator {
             vram_budget_auto: self.config.vram_budget_auto,
             kv_cache_type: kv_cache_type_to_str(self.config.kv_cache_type).to_string(),
             use_gpu: self.config.use_gpu,
+            allow_slow: self.config.allow_slow,
             prefer_direct_io: self.config.prefer_direct_io,
             cpu_embeddings: self.config.cpu_embeddings,
             cpu_head: self.config.cpu_head,

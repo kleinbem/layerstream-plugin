@@ -458,6 +458,7 @@ mod tests {
             vram_budget_auto: false,
             kv_cache_type: KvCacheType::Q8_0,
             use_gpu: false,
+            allow_slow: false,
             prefer_direct_io: true,
             cpu_embeddings: false,
             cpu_head: false,

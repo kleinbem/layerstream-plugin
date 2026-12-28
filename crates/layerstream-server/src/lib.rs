@@ -7,8 +7,10 @@ use tokio::net::TcpListener;
 
 pub use registry::{ModelEntry, ModelRegistry};
 pub use routes::{
-    AppState, MAX_REQUEST_BODY_BYTES, ServerConfig, WORKER_TOKEN_HEADER, api_error, build_router,
-    build_router_with_api_key, build_router_with_token, models_list_json, with_api_key_auth,
+    AppState, MAX_REQUEST_BODY_BYTES, MIN_STREAMING_STORAGE_MIB_S, OVERSIZE_GUARD_BYTES,
+    ServerConfig, VRAM_FIT_HEADROOM_BYTES, WORKER_TOKEN_HEADER, api_error, build_router,
+    build_router_with_api_key, build_router_with_token, evaluate_slow_storage_guard,
+    models_list_json, with_api_key_auth,
 };
 
 pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<()> {
@@ -161,6 +163,7 @@ mod tests {
             vram_budget_bytes: 0,
             vram_budget_auto: false,
             use_gpu: false,
+            allow_slow: false,
             prefer_direct_io: false,
             kv_cache_type: layerstream_core::KvCacheType::F16,
             moe_active_streaming: true,

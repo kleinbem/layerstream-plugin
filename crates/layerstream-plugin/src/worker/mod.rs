@@ -73,6 +73,7 @@ mod tests {
             vram_budget_auto: false,
             kv_cache_type: KvCacheType::Q8_0,
             use_gpu: false,
+            allow_slow: false,
             prefer_direct_io: true,
             cpu_embeddings: false,
             cpu_head: false,
@@ -594,5 +595,46 @@ mod tests {
         assert_eq!(reg.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_spec_forwards_allow_slow_and_defaults_false_when_omitted() {
+        let mut cfg = ServerConfig {
+            registry: mock_registry(),
+            n_ctx: 512,
+            n_batch: 128,
+            n_threads: 2,
+            resident_layers: Some(0),
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::Q8_0,
+            use_gpu: true,
+            allow_slow: false,
+            prefer_direct_io: true,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: true,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: true,
+            max_draft_tokens: 4,
+            max_queued_requests: 4,
+        };
+        let coord_strict = WorkerCoordinator::with_worker_exe(cfg.clone(), PathBuf::from("mock"));
+        let (spec_strict, _) = coord_strict.build_worker_spec("tok".to_string()).unwrap();
+        assert!(!spec_strict.allow_slow);
+
+        cfg.allow_slow = true;
+        let coord_allow = WorkerCoordinator::with_worker_exe(cfg, PathBuf::from("mock"));
+        let (spec_allow, _) = coord_allow.build_worker_spec("tok".to_string()).unwrap();
+        assert!(spec_allow.allow_slow);
+
+        // Older worker spec payloads without `allow_slow` default to strict (`false`).
+        let mut val = serde_json::to_value(&spec_allow).unwrap();
+        val.as_object_mut().unwrap().remove("allow_slow");
+        let parsed: WorkerSpec = serde_json::from_value(val).unwrap();
+        assert!(!parsed.allow_slow);
     }
 }

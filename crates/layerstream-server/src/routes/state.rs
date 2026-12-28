@@ -55,6 +55,50 @@ impl StopSpec {
     }
 }
 
+pub const MIN_STREAMING_STORAGE_MIB_S: f64 = 150.0;
+pub const OVERSIZE_GUARD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const VRAM_FIT_HEADROOM_BYTES: u64 = 768 * 1024 * 1024; // 768 MiB
+
+/// Evaluates whether an oversized model (`>= 1 GiB`) that does not fit in free GPU memory
+/// should warn or fail closed on slow storage (`< 150 MiB/s`).
+///
+/// Returns `Ok(None)` when storage is fast enough or the model fits in VRAM / is not GPU-streamed,
+/// `Ok(Some(warning))` when `allow_slow` is set or `gpu_probe_skipped` is true (GPU-free parent
+/// preflight), and `Err(...)` otherwise when the model does not fit in VRAM, storage is slow, and
+/// `--allow-slow` was not passed.
+pub fn evaluate_slow_storage_guard(
+    model_id: &str,
+    size_bytes: u64,
+    use_gpu: bool,
+    allow_slow: bool,
+    gpu_mem: Option<(u64, u64)>,
+    gpu_probe_skipped: bool,
+    measured_mib_s: Option<f64>,
+) -> Result<Option<String>> {
+    let fits_in_vram = gpu_mem
+        .map(|(free_b, _)| size_bytes.saturating_add(VRAM_FIT_HEADROOM_BYTES) < free_b)
+        .unwrap_or(false);
+    let is_oversize = size_bytes >= OVERSIZE_GUARD_BYTES && !fits_in_vram;
+    let Some(mib_s) = measured_mib_s else {
+        return Ok(None);
+    };
+    if !(is_oversize && use_gpu && mib_s > 0.0 && mib_s < MIN_STREAMING_STORAGE_MIB_S) {
+        return Ok(None);
+    }
+    let size_gib = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let msg = format!(
+        "storage for '{model_id}' ({size_gib:.1} GiB) measured only {mib_s:.0} MiB/s \
+         (minimum recommended {MIN_STREAMING_STORAGE_MIB_S:.0} MiB/s NVMe; \
+         estimated decode would be <0.02 tok/s). Move the GGUF to local NVMe \
+         or pass --allow-slow for offline batch use."
+    );
+    if allow_slow || gpu_probe_skipped {
+        Ok(Some(msg))
+    } else {
+        bail!("{msg}");
+    }
+}
+
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -70,6 +114,7 @@ pub struct ServerConfig {
     pub vram_budget_auto: bool,
     pub kv_cache_type: KvCacheType,
     pub use_gpu: bool,
+    pub allow_slow: bool,
     pub prefer_direct_io: bool,
     pub cpu_embeddings: bool,
     pub cpu_head: bool,
@@ -207,7 +252,58 @@ impl AppState {
         }))
     }
 
+    pub(crate) fn enforce_slow_storage_for_entry<G, S>(
+        &self,
+        entry: &ModelEntry,
+        probe_gpu: G,
+        probe_storage: S,
+    ) -> Result<Option<(u64, u64)>>
+    where
+        G: FnOnce(bool) -> Option<(u64, u64)>,
+        S: FnOnce(&std::path::Path, bool) -> Option<f64>,
+    {
+        let needs_slow_check = self.config.use_gpu
+            && !self.config.allow_slow
+            && entry.meta.total_file_bytes >= OVERSIZE_GUARD_BYTES;
+        let gpu_mem = if self.config.use_gpu && (needs_slow_check || entry.draft_path.is_some()) {
+            probe_gpu(true)
+        } else {
+            None
+        };
+        let fits_in_vram = gpu_mem
+            .map(|(free_b, _)| {
+                entry
+                    .meta
+                    .total_file_bytes
+                    .saturating_add(VRAM_FIT_HEADROOM_BYTES)
+                    < free_b
+            })
+            .unwrap_or(false);
+        if needs_slow_check && !fits_in_vram {
+            let mib_s = probe_storage(&entry.path, self.config.prefer_direct_io);
+            evaluate_slow_storage_guard(
+                &entry.id,
+                entry.meta.total_file_bytes,
+                self.config.use_gpu,
+                self.config.allow_slow,
+                gpu_mem,
+                false,
+                mib_s,
+            )?;
+        }
+        Ok(gpu_mem)
+    }
+
     pub(crate) fn load_pair(&self, entry: &ModelEntry) -> Result<LoadedPair> {
+        let gpu_mem = self.enforce_slow_storage_for_entry(
+            entry,
+            StreamEngine::probe_gpu_memory,
+            |path, prefer_direct| {
+                layerstream_core::io_reader::probe_storage_mib_per_s(path, prefer_direct)
+                    .ok()
+                    .map(|(mib_s, _)| mib_s)
+            },
+        )?;
         let mut cfg = EngineConfig::streaming(&entry.path);
         cfg.n_ctx = self.config.n_ctx;
         cfg.n_batch = self.config.n_batch;
@@ -222,7 +318,7 @@ impl AppState {
             )
         });
         if let Some(draft_path) = &entry.draft_path
-            && let Some((free_b, _)) = StreamEngine::probe_gpu_memory(self.config.use_gpu)
+            && let Some((free_b, _)) = gpu_mem
             && draft_reserve * 10 > free_b * 3
         {
             tracing::warn!(

@@ -300,6 +300,7 @@ pub(crate) fn start_server(
             vram_budget_auto: vram_budget_auto && resident_layers.is_none(),
             kv_cache_type: kv_type,
             use_gpu,
+            allow_slow: true,
             prefer_direct_io,
             cpu_embeddings,
             cpu_head,

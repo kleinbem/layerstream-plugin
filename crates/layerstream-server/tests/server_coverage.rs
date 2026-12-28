@@ -270,6 +270,7 @@ fn make_config(registry: ModelRegistry, idle_timeout: Duration) -> ServerConfig 
         vram_budget_auto: false,
         kv_cache_type: KvCacheType::F16,
         use_gpu: false,
+        allow_slow: false,
         prefer_direct_io: false,
         cpu_embeddings: false,
         cpu_head: false,
