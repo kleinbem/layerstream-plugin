@@ -273,7 +273,7 @@ fn classify_error(err: &anyhow::Error) -> (&'static str, String) {
 mod client;
 mod server;
 
-pub use client::{WorkerCancelHandle, WorkerClient, WorkerStream};
+pub use client::{WorkerCancelHandle, WorkerChunkPoll, WorkerClient, WorkerStream};
 #[cfg(test)]
 use client::{WorkerState, reader_loop};
 pub use server::run_worker_server;

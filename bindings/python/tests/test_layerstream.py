@@ -660,6 +660,91 @@ with AutoModel.from_pretrained(
     )
 
 
+def test_sigint_cancels_isolated_worker_generation(
+    synthetic_gguf: Path,
+) -> None:
+    """SIGINT must interrupt isolated-worker stream=False and stream=True and leave worker usable."""
+    script = """
+import signal, sys, threading, time
+from layerstream import AutoModel
+
+with AutoModel.from_pretrained(
+    sys.argv[1],
+    isolated_worker=True,
+    use_gpu=False,
+    ctx_size=256,
+    batch_size=64,
+    vram_budget_mb=0,
+    prefer_direct_io=False,
+) as model:
+    # 1. Non-streaming isolated generate honors SIGINT while worker is busy.
+    in_call = False
+    interrupted = False
+    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        for _ in range(64):
+            in_call = True
+            try:
+                model.generate(
+                    "a b c d e f",
+                    max_tokens=192,
+                    temperature=0.0,
+                    ngram_speculation=False,
+                )
+            except KeyboardInterrupt:
+                interrupted = in_call
+                break
+            finally:
+                in_call = False
+    finally:
+        timer.cancel()
+    assert interrupted, "KeyboardInterrupt was not raised inside isolated generate()"
+
+    recovered = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert isinstance(recovered, str) and len(recovered) > 0
+
+    # 2. Streaming isolated generate honors SIGINT and leaves worker usable.
+    in_call = False
+    interrupted = False
+    timer = threading.Timer(0.02, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        for _ in range(64):
+            in_call = True
+            try:
+                for _ in model.generate(
+                    "a b c d e f",
+                    max_tokens=192,
+                    temperature=0.0,
+                    stream=True,
+                    ngram_speculation=False,
+                ):
+                    pass
+            except KeyboardInterrupt:
+                interrupted = in_call
+                break
+            finally:
+                in_call = False
+    finally:
+        timer.cancel()
+    assert interrupted, "KeyboardInterrupt was not raised inside isolated streaming generate()"
+
+    recovered2 = model.generate("a b c d", max_tokens=4, temperature=0.0)
+    assert recovered2 == recovered
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(synthetic_gguf)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"isolated SIGINT test failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
 def test_interpreter_exit_with_live_model_and_stream(synthetic_gguf: Path) -> None:
     """Exiting Python without calling .close() or .unload() must not crash or hang."""
     script = (

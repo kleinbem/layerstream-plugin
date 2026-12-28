@@ -373,6 +373,16 @@ impl WorkerClient {
         params: Value,
         on_progress: Option<ProgressCallback>,
     ) -> Result<(Value, Option<GenerateSummary>)> {
+        self.rpc_internal_with_cancel(op, params, on_progress, None)
+    }
+
+    pub(super) fn rpc_internal_with_cancel(
+        &self,
+        op: &str,
+        params: Value,
+        on_progress: Option<ProgressCallback>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Value, Option<GenerateSummary>)> {
         let (req_id, rx) = {
             let mut st = self.state.lock();
             if !st.loaded || st.sock_writer.is_none() {
@@ -394,8 +404,38 @@ impl WorkerClient {
             return Err(err);
         }
 
+        let mut cancel_sent_at: Option<Instant> = None;
         let resp = loop {
-            match rx.recv() {
+            let recv_res = if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) && cancel_sent_at.is_none() {
+                    let cancel_handle = WorkerCancelHandle {
+                        state: Arc::clone(&self.state),
+                        send_lock: Arc::clone(&self.send_lock),
+                        req_id,
+                    };
+                    let _ = cancel_handle.cancel();
+                    cancel_sent_at = Some(Instant::now());
+                }
+                if let Some(sent_at) = cancel_sent_at
+                    && sent_at.elapsed() >= Duration::from_secs(2)
+                {
+                    let mut st = self.state.lock();
+                    st.pending_rpc.remove(&req_id);
+                    return Err(anyhow!(WorkerError::new(
+                        "RuntimeError",
+                        "generation cancelled"
+                    )));
+                }
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(msg) => Ok(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+                }
+            } else {
+                rx.recv()
+            };
+
+            match recv_res {
                 Ok(msg) => {
                     if msg.get("event").and_then(Value::as_str) == Some("progress") {
                         if let Some(ref cb) = on_progress
@@ -528,10 +568,20 @@ impl WorkerClient {
         prompt: &str,
         params: &WorkerGenParams,
     ) -> Result<(String, Option<GenerateSummary>)> {
-        let (res, summary) = self.rpc_internal(
+        self.generate_with_cancel(prompt, params, None)
+    }
+
+    pub fn generate_with_cancel(
+        &self,
+        prompt: &str,
+        params: &WorkerGenParams,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(String, Option<GenerateSummary>)> {
+        let (res, summary) = self.rpc_internal_with_cancel(
             "generate",
             json!({"prompt": prompt, "params": params}),
             None,
+            cancel,
         )?;
         let text = res
             .get("text")
@@ -550,10 +600,24 @@ impl WorkerClient {
         Option<ParsedAssistantOutput>,
         Option<GenerateSummary>,
     )> {
-        let (res, summary) = self.rpc_internal(
+        self.chat_with_cancel(messages, params, None)
+    }
+
+    pub fn chat_with_cancel(
+        &self,
+        messages: &[IncomingChatMessage],
+        params: &WorkerGenParams,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(
+        String,
+        Option<ParsedAssistantOutput>,
+        Option<GenerateSummary>,
+    )> {
+        let (res, summary) = self.rpc_internal_with_cancel(
             "chat",
             json!({"messages": messages, "params": params}),
             None,
+            cancel,
         )?;
         let text = res
             .get("text")
@@ -711,6 +775,14 @@ impl WorkerCancelHandle {
     }
 }
 
+/// Single bounded poll result from [`WorkerStream::next_chunk_timeout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerChunkPoll {
+    Chunk(String),
+    Done,
+    TimedOut,
+}
+
 impl WorkerStream {
     #[cfg(test)]
     pub(super) fn from_parts(
@@ -756,13 +828,33 @@ impl WorkerStream {
             return Ok(None);
         }
         loop {
-            if cancel.load(Ordering::Acquire) {
-                return Ok(None);
+            match self.next_chunk_timeout(Duration::from_millis(25), cancel)? {
+                WorkerChunkPoll::Chunk(text) => return Ok(Some(text)),
+                WorkerChunkPoll::Done => return Ok(None),
+                WorkerChunkPoll::TimedOut => continue,
             }
-            match self.rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(ev) => return self.handle_event(Some(ev)),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return self.handle_event(None),
+        }
+    }
+
+    /// Waits at most `timeout` for the next stream chunk while checking `cancel`, allowing
+    /// language bindings (e.g. Python `py.check_signals()`) to poll OS signals between waits.
+    pub fn next_chunk_timeout(
+        &mut self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<WorkerChunkPoll> {
+        if self.done || cancel.load(Ordering::Acquire) {
+            return Ok(WorkerChunkPoll::Done);
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(ev) => match self.handle_event(Some(ev))? {
+                Some(text) => Ok(WorkerChunkPoll::Chunk(text)),
+                None => Ok(WorkerChunkPoll::Done),
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(WorkerChunkPoll::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.handle_event(None)?;
+                Ok(WorkerChunkPoll::Done)
             }
         }
     }

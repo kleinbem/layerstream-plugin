@@ -5,10 +5,11 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use layerstream_core::hf::{DownloadProgress, HfError, ProgressCallback};
 use layerstream_core::sdk::{
     CheckOptions, EngineStatsSnapshot, LoadedSession, OpenSessionOptions, RecommendOptions,
     check_model, inspect_gguf_file, pull_model, recommend_repo,
@@ -17,6 +18,132 @@ use layerstream_core::{
     ChatMessage, GenerateOptions, GenerateSummary, KvCacheType, LsSampleParams, StreamEngine,
     normalize_kv_cache_type, normalize_vram_budget_mb, validate_sample_params,
 };
+
+fn build_cancel_progress_cb(cancel: Arc<AtomicBool>) -> ProgressCallback {
+    Arc::new(move |ev: &DownloadProgress| {
+        if cancel.load(Ordering::Acquire) {
+            return Err(HfError::DownloadFailed("cancelled by user".into()));
+        }
+        if ev.done && !ev.cached {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[layerstream-hf] ready: {} ({:.2} GiB)",
+                ev.filename,
+                ev.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
+        Ok(())
+    })
+}
+
+fn run_interruptible_download<T, F>(py: Python<'_>, f: F) -> PyResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(ProgressCallback) -> anyhow::Result<T> + Send + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cb = build_cancel_progress_cb(Arc::clone(&cancel));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let rx = parking_lot::Mutex::new(rx);
+    let worker = std::thread::spawn(move || {
+        let res = f(cb);
+        let _ = tx.send(res);
+    });
+    loop {
+        if let Err(err) = py.check_signals() {
+            cancel.store(true, Ordering::Release);
+            py.detach(move || {
+                let _ = worker.join();
+            });
+            return Err(err);
+        }
+        match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
+            Ok(res) => {
+                py.detach(move || {
+                    let _ = worker.join();
+                });
+                return res.map_err(|e| PyValueError::new_err(format!("{e:#}")));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                py.detach(move || {
+                    let _ = worker.join();
+                });
+                return Err(PyValueError::new_err(
+                    "background operation thread terminated unexpectedly",
+                ));
+            }
+        }
+    }
+}
+
+fn run_interruptible_chat(
+    py: Python<'_>,
+    session: &mut LoadedSession,
+    formatted: &str,
+    gen_opts: &GenerateOptions,
+    mut reply_out: Option<&mut String>,
+) -> PyResult<GenerateSummary> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let rx = parking_lot::Mutex::new(rx);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let LoadedSession {
+                ref mut engine,
+                ref mut draft,
+                ..
+            } = *session;
+            let res = engine.generate_stream_with_cancel(
+                formatted,
+                gen_opts,
+                draft.as_mut(),
+                Some(cancel_bg.as_ref()),
+                |_tok, piece| {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(piece.as_bytes());
+                    let _ = out.flush();
+                    if let Some(ref mut buf) = reply_out {
+                        buf.push_str(piece);
+                    }
+                    true
+                },
+            );
+            let _ = tx.send(res);
+        });
+
+        loop {
+            if let Err(err) = py.check_signals() {
+                cancel.store(true, Ordering::Release);
+                py.detach(|| {
+                    let _ = handle.join();
+                });
+                return Err(err);
+            }
+            match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
+                Ok(res) => {
+                    py.detach(|| {
+                        let _ = handle.join();
+                    });
+                    return res.map_err(|e| PyValueError::new_err(format!("{e:#}")));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    py.detach(|| {
+                        let _ = handle.join();
+                    });
+                    return Err(PyValueError::new_err(
+                        "chat generation thread terminated unexpectedly",
+                    ));
+                }
+            }
+        }
+    })
+}
 use pyo3::exceptions::{PyEOFError, PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use serde_json::Value as JsonValue;
@@ -426,9 +553,9 @@ fn cmd_pull(py: Python<'_>, args: &[String]) -> PyResult<i32> {
     let Some(spec_str) = spec else {
         return Err(PyValueError::new_err("pull requires <spec>"));
     };
-    let local_path = py
-        .detach(move || pull_model(&spec_str, cache_dir, quant, revision, None))
-        .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+    let local_path = run_interruptible_download(py, move |cb| {
+        pull_model(&spec_str, cache_dir, quant, revision, Some(cb))
+    })?;
     println!("{}", local_path.display());
     Ok(0)
 }
@@ -690,9 +817,11 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
         on_progress: None,
     };
 
-    let mut session = py
-        .detach(move || LoadedSession::open(&model_spec, open_opts))
-        .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+    let mut session = run_interruptible_download(py, move |cb| {
+        let mut open_opts = open_opts;
+        open_opts.on_progress = Some(cb);
+        LoadedSession::open(&model_spec, open_opts)
+    })?;
 
     if let Some(ref lp) = load_state {
         let restored = session
@@ -731,28 +860,7 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
             .apply_chat_template(&messages, true)
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         let t0 = Instant::now();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summary = py
-            .detach(|| {
-                let LoadedSession {
-                    ref mut engine,
-                    ref mut draft,
-                    ..
-                } = session;
-                engine.generate_stream_with_cancel(
-                    &formatted,
-                    &gen_opts,
-                    draft.as_mut(),
-                    Some(cancel.as_ref()),
-                    |_tok, piece| {
-                        let mut out = std::io::stdout().lock();
-                        let _ = out.write_all(piece.as_bytes());
-                        let _ = out.flush();
-                        true
-                    },
-                )
-            })
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let summary = run_interruptible_chat(py, &mut session, &formatted, &gen_opts, None)?;
         println!();
         let elapsed = t0.elapsed().as_secs_f64();
         if let Some(ref sp) = save_state {
@@ -863,29 +971,8 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         let t0 = Instant::now();
         let mut reply = String::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summary = py
-            .detach(|| {
-                let LoadedSession {
-                    ref mut engine,
-                    ref mut draft,
-                    ..
-                } = session;
-                engine.generate_stream_with_cancel(
-                    &formatted,
-                    &gen_opts,
-                    draft.as_mut(),
-                    Some(cancel.as_ref()),
-                    |_tok, piece| {
-                        let mut out = std::io::stdout().lock();
-                        let _ = out.write_all(piece.as_bytes());
-                        let _ = out.flush();
-                        reply.push_str(piece);
-                        true
-                    },
-                )
-            })
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let summary =
+            run_interruptible_chat(py, &mut session, &formatted, &gen_opts, Some(&mut reply))?;
         println!();
         messages.push(ChatMessage {
             role: "assistant".to_string(),

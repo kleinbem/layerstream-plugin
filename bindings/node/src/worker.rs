@@ -117,18 +117,23 @@ impl NativeWorkerStream {
     #[napi]
     pub fn cancel(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.cancel_handle.cancel();
-        // Use non-blocking `try_lock` so synchronous cancellation never stalls the JS thread
-        // while `next_chunk()` holds `self.inner`; `cancel_handle.cancel()` unblocks the reader,
-        // which observes `self.closed` and closes the stream before releasing the lock.
-        if let Some(mut guard) = self.inner.try_lock()
-            && let Some(stream) = guard.as_mut()
-        {
-            stream.close();
-            if let Some(s) = stream.summary() {
-                *self.last_summary.lock() = Some(s);
-            }
-        }
+        let cancel_handle = self.cancel_handle.clone();
+        let inner = Arc::clone(&self.inner);
+        let last_summary = Arc::clone(&self.last_summary);
+        // Keep all blocking socket writes and stream teardown off the JS event-loop thread.
+        napi::bindgen_prelude::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cancel_handle.cancel();
+                let mut guard = inner.lock();
+                if let Some(stream) = guard.as_mut() {
+                    stream.close();
+                    if let Some(s) = stream.summary() {
+                        *last_summary.lock() = Some(s);
+                    }
+                }
+            })
+            .await;
+        });
     }
 
     #[napi]
