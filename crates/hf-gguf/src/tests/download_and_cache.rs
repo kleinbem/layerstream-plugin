@@ -1090,12 +1090,30 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
             } else {
                 b"SHARD_TWO_BYTES".as_slice()
             };
-            if method == "HEAD" {
+            if method == "HEAD" && path.contains("/Org/Redirect/") {
+                let resp = "HTTP/1.1 302 Found\r\nLocation: /Org/Pinned/resolve/main/model-00001-of-00002.gguf\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "HEAD" && path.contains("/Org/Drift/") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "HEAD" {
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nX-Repo-Commit: {commit_sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
+            } else if path.contains("/Org/Drift/") {
+                let sha = if path.contains("00001-of-00002") {
+                    commit_sha
+                } else {
+                    "fedcba9876543210fedcba9876543210fedcba98"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Repo-Commit: {sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
             } else {
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nX-Repo-Commit: {commit_sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1123,11 +1141,27 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
     let shard2 = primary.parent().unwrap().join("model-00002-of-00002.gguf");
     assert_eq!(fs::read(&shard2).unwrap(), b"SHARD_TWO_BYTES");
 
-    // Offline cache lookup resolves the pinned commit snapshot via the `.commit` pin file.
+    // Offline cache lookup and second ensure_hf_downloaded hit the pinned commit without extra requests.
     assert_eq!(
         resolve_hf_cached_only(uri, &cache_dir).as_deref(),
         Some(primary.as_path())
     );
+    let count_before = requested_paths.lock().unwrap().len();
+    assert_eq!(ensure_hf_downloaded(uri, &cache_dir).unwrap(), primary);
+    assert_eq!(requested_paths.lock().unwrap().len(), count_before);
+
+    // HEAD 302 redirect still resolves X-Repo-Commit.
+    let redir_spec = HfSpec::parse("hf://Org/Redirect:model-00001-of-00002.gguf@main").unwrap();
+    assert_eq!(
+        resolve_remote_commit_sha(&redir_spec, None).as_deref(),
+        Some(commit_sha)
+    );
+
+    // Mid-download commit drift when HEAD omits X-Repo-Commit fails closed instead of mixing shards.
+    let drift_err =
+        ensure_hf_downloaded("hf://Org/Drift:model-00001-of-00002.gguf@main", &cache_dir)
+            .unwrap_err();
+    assert!(drift_err.to_string().contains("changed mid-download"));
 
     let seen = requested_paths.lock().unwrap().clone();
     assert!(

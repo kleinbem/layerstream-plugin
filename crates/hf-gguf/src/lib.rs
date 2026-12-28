@@ -664,36 +664,33 @@ pub fn ensure_hf_downloaded_with_progress(
     // For multi-part GGUF checkpoints on a mutable revision (e.g. `main`), pin every shard to a
     // single immutable commit SHA before downloading so a concurrent branch push cannot splice
     // shards from two different commits into one cached checkpoint.
-    let mut pinned_commit: Option<String> = None;
-    let effective_shards = if shards.len() > 1 && !is_hex_commit_sha(&spec.revision) {
-        if let Some(cached_sha) = read_pinned_commit(&spec, cache_root) {
-            let candidate = spec.with_revision(cached_sha.clone()).expand_shards();
-            if candidate
+    let (effective_shards, pinned_commit) = if shards.len() > 1
+        && !is_hex_commit_sha(&spec.revision)
+    {
+        let cached_pinned = read_pinned_commit(&spec, cache_root).and_then(|sha| {
+            let candidate = spec.with_revision(sha.clone()).expand_shards();
+            candidate
                 .iter()
                 .all(|s| is_complete_cached_file(&s.cache_path(cache_root)))
-            {
-                pinned_commit = Some(cached_sha);
-                candidate
-            } else if let Some(remote_sha) = resolve_remote_commit_sha(&shards[0], token.as_deref())
-            {
-                pinned_commit = Some(remote_sha.clone());
-                spec.with_revision(remote_sha).expand_shards()
-            } else {
-                shards
-            }
+                .then_some((candidate, Some(sha)))
+        });
+        if let Some(hit) = cached_pinned {
+            hit
         } else if shards
             .iter()
             .all(|s| is_complete_cached_file(&s.cache_path(cache_root)))
         {
-            shards
+            (shards, None)
         } else if let Some(remote_sha) = resolve_remote_commit_sha(&shards[0], token.as_deref()) {
-            pinned_commit = Some(remote_sha.clone());
-            spec.with_revision(remote_sha).expand_shards()
+            (
+                spec.with_revision(remote_sha.clone()).expand_shards(),
+                Some(remote_sha),
+            )
         } else {
-            shards
+            (shards, None)
         }
     } else {
-        shards
+        (shards, None)
     };
 
     let mut primary_path = None;

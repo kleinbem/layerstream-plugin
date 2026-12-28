@@ -1,5 +1,134 @@
 use super::*;
 
+fn int_equals_float(i: i128, f: f64) -> bool {
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63 exact
+    const MAX_U64_PLUS1_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64 exact
+    if !f.is_finite() || f.fract() != 0.0 || !(MIN_I64_F64..MAX_U64_PLUS1_F64).contains(&f) {
+        return false;
+    }
+    (f as i128) == i
+}
+
+fn numbers_schema_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return ua == ub;
+    }
+    if (a.is_i64() && b.is_u64()) || (a.is_u64() && b.is_i64()) {
+        return false;
+    }
+    if let (Some(ia), Some(fb)) = (a.as_i64(), b.as_f64()) {
+        return int_equals_float(i128::from(ia), fb);
+    }
+    if let (Some(ua), Some(fb)) = (a.as_u64(), b.as_f64()) {
+        return int_equals_float(i128::from(ua), fb);
+    }
+    if let (Some(fa), Some(ib)) = (a.as_f64(), b.as_i64()) {
+        return int_equals_float(i128::from(ib), fa);
+    }
+    if let (Some(fa), Some(ub)) = (a.as_f64(), b.as_u64()) {
+        return int_equals_float(i128::from(ub), fa);
+    }
+    matches!((a.as_f64(), b.as_f64()), (Some(fa), Some(fb)) if fa == fb)
+}
+
+pub(super) fn json_values_schema_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => numbers_schema_equal(na, nb),
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| json_values_schema_equal(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, vx)| ob.get(k).is_some_and(|vy| json_values_schema_equal(vx, vy)))
+        }
+        _ => a == b,
+    }
+}
+
+fn value_matches_primitive_type(val: &Value, t: &str) -> bool {
+    match t {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "number" => val.is_number(),
+        "integer" => match val {
+            Value::Number(n) => {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub(super) fn value_matches_local_constraints(
+    val: &Value,
+    obj: &Map<String, Value>,
+) -> Result<bool> {
+    if let Some(tval) = obj.get("type") {
+        let ok = match tval {
+            Value::String(ts) => value_matches_primitive_type(val, ts),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|ts| value_matches_primitive_type(val, ts)),
+            _ => bail!("JSON Schema 'type' must be a string or array of strings"),
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    if let Value::String(s) = val {
+        let char_len = s.chars().count();
+        if let Some(min_l) = parse_nonneg_bound(obj, "minLength", MAX_STRING_BOUND, "literal")?
+            && char_len < min_l
+        {
+            return Ok(false);
+        }
+        if let Some(max_l) = parse_nonneg_bound(obj, "maxLength", MAX_STRING_BOUND, "literal")?
+            && char_len > max_l
+        {
+            return Ok(false);
+        }
+    }
+    if let Value::Array(arr) = val {
+        if let Some(min_i) = parse_nonneg_bound(obj, "minItems", MAX_ARRAY_BOUND, "literal")?
+            && arr.len() < min_i
+        {
+            return Ok(false);
+        }
+        if let Some(max_i) = parse_nonneg_bound(obj, "maxItems", MAX_ARRAY_BOUND, "literal")?
+            && arr.len() > max_i
+        {
+            return Ok(false);
+        }
+    }
+    if let Value::Object(map) = val
+        && let Some(req_arr) = obj.get("required").and_then(Value::as_array)
+    {
+        for r in req_arr.iter().filter_map(Value::as_str) {
+            if !map.contains_key(r) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn build_homogeneous_array_expr(
     item_expr: &str,
     min_items: usize,
