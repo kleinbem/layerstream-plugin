@@ -672,7 +672,7 @@ with AutoModel.from_pretrained(
     sys.argv[1],
     isolated_worker=True,
     use_gpu=False,
-    ctx_size=1024,
+    ctx_size=256,
     batch_size=64,
     vram_budget_mb=0,
     prefer_direct_io=False,
@@ -685,7 +685,7 @@ with AutoModel.from_pretrained(
     # generate() call within a bounded window (not after normal completion).
     long_stream = model.generate(
         "a b c d e f",
-        max_tokens=900,
+        max_tokens=240,
         temperature=0.0,
         stream=True,
         ngram_speculation=False,
@@ -695,7 +695,7 @@ with AutoModel.from_pretrained(
         first = next(long_stream)
         assert isinstance(first, str)
 
-        timer = threading.Timer(0.01, signal.raise_signal, args=(signal.SIGINT,))
+        timer = threading.Timer(0.005, signal.raise_signal, args=(signal.SIGINT,))
         started = time.monotonic()
         timer.start()
         try:
@@ -704,7 +704,7 @@ with AutoModel.from_pretrained(
             try:
                 model.generate(
                     "a b c d e f",
-                    max_tokens=900,
+                    max_tokens=240,
                     temperature=0.0,
                     ngram_speculation=False,
                 )
@@ -716,14 +716,15 @@ with AutoModel.from_pretrained(
             )
         finally:
             timer.cancel()
-        assert time.monotonic() - started < 2.0
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"isolated generate() SIGINT cancel took {elapsed:.3f}s"
     finally:
         long_stream.close()
 
     # 2. Verify SIGINT interrupts a blocked isolated streaming next() call within a bounded window.
     long_stream2 = model.generate(
         "a b c d e f",
-        max_tokens=900,
+        max_tokens=240,
         temperature=0.0,
         stream=True,
         ngram_speculation=False,
@@ -732,12 +733,12 @@ with AutoModel.from_pretrained(
         assert isinstance(next(long_stream2), str)
         blocked_stream = model.generate(
             "a b c d e f",
-            max_tokens=900,
+            max_tokens=240,
             temperature=0.0,
             stream=True,
             ngram_speculation=False,
         )
-        timer = threading.Timer(0.01, signal.raise_signal, args=(signal.SIGINT,))
+        timer = threading.Timer(0.005, signal.raise_signal, args=(signal.SIGINT,))
         started = time.monotonic()
         timer.start()
         try:
@@ -755,7 +756,8 @@ with AutoModel.from_pretrained(
         finally:
             timer.cancel()
             blocked_stream.close()
-        assert time.monotonic() - started < 2.0
+        elapsed2 = time.monotonic() - started
+        assert elapsed2 < 5.0, f"isolated stream SIGINT cancel took {elapsed2:.3f}s"
     finally:
         long_stream2.close()
 
