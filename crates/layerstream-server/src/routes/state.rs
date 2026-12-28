@@ -215,22 +215,11 @@ impl AppState {
         cfg.resident_layers = self.config.resident_layers;
         cfg.vram_budget_auto = self.config.vram_budget_auto;
         let draft_reserve = entry.draft_path.as_ref().map_or(0, |draft_path| {
-            let draft_bytes = layerstream_core::GgufIndex::open(draft_path)
-                .map(|idx| idx.meta.total_file_bytes)
-                .unwrap_or_else(|_| std::fs::metadata(draft_path).map(|m| m.len()).unwrap_or(0));
-            // Account for draft weights + compute buffer (~64 MiB) + draft KV cache scaled by ctx & kv type.
-            let kv_scale_num: u64 = match self.config.kv_cache_type {
-                KvCacheType::F16 => 4,
-                KvCacheType::Q8_0 => 2,
-                KvCacheType::Q4_0 => 1,
-            };
-            // ~16 KiB/token at Q4_0 -> ~32 KiB/tok at Q8_0 -> ~64 KiB/tok at F16 (conservative for 0.5B-1.5B).
-            let draft_kv_bytes = (self.config.n_ctx as u64)
-                .saturating_mul(16 * 1024)
-                .saturating_mul(kv_scale_num);
-            draft_bytes
-                .saturating_add(64 * 1024 * 1024)
-                .saturating_add(draft_kv_bytes)
+            layerstream_core::estimate_draft_vram_reserve_bytes(
+                draft_path,
+                self.config.n_ctx,
+                self.config.kv_cache_type,
+            )
         });
         if let Some(draft_path) = &entry.draft_path
             && let Some((free_b, _)) = StreamEngine::probe_gpu_memory(self.config.use_gpu)
@@ -243,14 +232,11 @@ impl AppState {
                 "draft model uses >30% of available GPU memory; consider a smaller ~0.5B draft GGUF so more target layers stay resident"
             );
         }
-        cfg.vram_budget_bytes = if self.config.vram_budget_auto {
-            // In auto mode, pass draft_reserve so C++ subtracts it from the probed safe budget.
-            draft_reserve
-        } else if self.config.vram_budget_bytes > 0 {
-            self.config.vram_budget_bytes.saturating_sub(draft_reserve)
-        } else {
-            0
-        };
+        cfg.vram_budget_bytes = layerstream_core::resolve_target_vram_budget(
+            self.config.vram_budget_bytes,
+            self.config.vram_budget_auto,
+            draft_reserve,
+        )?;
         cfg.kv_cache_type = self.config.kv_cache_type;
         cfg.use_gpu = self.config.use_gpu;
         cfg.prefer_direct_io = self.config.prefer_direct_io;

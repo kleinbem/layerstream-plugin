@@ -1027,3 +1027,159 @@ fn covers_flock_race_emit_download_progress_and_link_parser_edge_cases() {
     h2.insert("link", "malformed; rel=\"next\"".parse().unwrap());
     assert_eq!(parse_next_link_url(&h2, "https://huggingface.co/api"), None);
 }
+
+#[test]
+fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicBool;
+
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    struct EndpointGuard(Option<std::ffi::OsString>);
+    impl Drop for EndpointGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                // SAFETY: Serialized by `ENV_LOCK`.
+                unsafe {
+                    std::env::set_var("HF_ENDPOINT", prev);
+                }
+            } else {
+                // SAFETY: Serialized by `ENV_LOCK`.
+                unsafe {
+                    std::env::remove_var("HF_ENDPOINT");
+                }
+            }
+        }
+    }
+    let commit_sha = "0123456789abcdef0123456789abcdef01234567";
+    let requested_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let paths_srv = requested_paths.clone();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            let mut reader = BufReader::new(&stream);
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("").to_string();
+            paths_srv.lock().unwrap().push(format!("{method} {path}"));
+            // Drain headers.
+            let mut hdr = String::new();
+            while reader.read_line(&mut hdr).is_ok() {
+                if hdr.trim().is_empty() {
+                    break;
+                }
+                hdr.clear();
+            }
+            let body = if path.contains("00001-of-00002") {
+                b"SHARD_ONE_BYTES".as_slice()
+            } else {
+                b"SHARD_TWO_BYTES".as_slice()
+            };
+            if method == "HEAD" && path.contains("/Org/Redirect/") {
+                let resp = "HTTP/1.1 302 Found\r\nLocation: /Org/Pinned/resolve/main/model-00001-of-00002.gguf\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "HEAD" && path.contains("/Org/Drift/") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "HEAD" {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Repo-Commit: {commit_sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if path.contains("/Org/Drift/") {
+                let sha = if path.contains("00001-of-00002") {
+                    commit_sha
+                } else {
+                    "fedcba9876543210fedcba9876543210fedcba98"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Repo-Commit: {sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Repo-Commit: {commit_sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let _ep_guard = EndpointGuard(std::env::var_os("HF_ENDPOINT"));
+    // SAFETY: Serialized by `ENV_LOCK`.
+    unsafe {
+        std::env::set_var("HF_ENDPOINT", format!("http://{addr}"));
+    }
+    let uri = "hf://Org/Pinned:model-00001-of-00002.gguf@main";
+
+    let primary = ensure_hf_downloaded(uri, &cache_dir).unwrap();
+    assert!(primary.to_string_lossy().contains(commit_sha));
+    assert_eq!(fs::read(&primary).unwrap(), b"SHARD_ONE_BYTES");
+    let shard2 = primary.parent().unwrap().join("model-00002-of-00002.gguf");
+    assert_eq!(fs::read(&shard2).unwrap(), b"SHARD_TWO_BYTES");
+
+    // Offline cache lookup and second ensure_hf_downloaded hit the pinned commit without extra requests.
+    assert_eq!(
+        resolve_hf_cached_only(uri, &cache_dir).as_deref(),
+        Some(primary.as_path())
+    );
+    let count_before = requested_paths.lock().unwrap().len();
+    assert_eq!(ensure_hf_downloaded(uri, &cache_dir).unwrap(), primary);
+    assert_eq!(requested_paths.lock().unwrap().len(), count_before);
+
+    // HEAD 302 redirect still resolves X-Repo-Commit.
+    let redir_spec = HfSpec::parse("hf://Org/Redirect:model-00001-of-00002.gguf@main").unwrap();
+    assert_eq!(
+        resolve_remote_commit_sha(&redir_spec, None).as_deref(),
+        Some(commit_sha)
+    );
+
+    // Mid-download commit drift when HEAD omits X-Repo-Commit fails closed BEFORE publishing shard 2,
+    // and persists shard 1's commit so a retry still refuses to mix commit A + commit B.
+    let drift_uri = "hf://Org/Drift:model-00001-of-00002.gguf@main";
+    let drift_err = ensure_hf_downloaded(drift_uri, &cache_dir).unwrap_err();
+    assert!(drift_err.to_string().contains("changed mid-download"));
+    let drift_retry_err = ensure_hf_downloaded(drift_uri, &cache_dir).unwrap_err();
+    assert!(drift_retry_err.to_string().contains("changed mid-download"));
+
+    let seen = requested_paths.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(
+            |p| p == &format!("GET /Org/Pinned/resolve/{commit_sha}/model-00001-of-00002.gguf")
+        ),
+        "shard 1 must be fetched from pinned commit SHA; got {seen:?}"
+    );
+    assert!(
+        seen.iter().any(
+            |p| p == &format!("GET /Org/Pinned/resolve/{commit_sha}/model-00002-of-00002.gguf")
+        ),
+        "shard 2 must be fetched from pinned commit SHA; got {seen:?}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}

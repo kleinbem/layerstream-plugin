@@ -91,11 +91,13 @@ pub(crate) async fn text_completions(
         },
         None => None,
     };
+    let effective_ctx = if state.config.n_ctx == 0 {
+        2048
+    } else {
+        state.config.n_ctx
+    } as usize;
     let opts = GenerateOptions {
-        max_tokens: req
-            .max_tokens
-            .unwrap_or(256)
-            .clamp(1, state.config.n_ctx.max(1) as usize),
+        max_tokens: req.max_tokens.unwrap_or(256).clamp(1, effective_ctx),
         sample,
         stop: req.stop.map(StopSpec::into_vec).unwrap_or_default(),
         enable_ngram_speculation: state.config.enable_ngram_speculation,

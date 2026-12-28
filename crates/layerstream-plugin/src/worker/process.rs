@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use layerstream_server::{AppState, ServerConfig, build_router_with_token};
-use parking_lot::Mutex as StdMutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use super::spec::{WORKER_READY_PREFIX, WorkerSpec, build_worker_registry, parse_kv_cache_type};
+
+/// Maximum time the worker waits for in-flight HTTP connections to drain after stdin EOF or signal.
+const WORKER_SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 /// Entrypoint for the hidden `layerstream _worker` subprocess.
 pub async fn run_worker_process() -> Result<()> {
@@ -61,17 +63,15 @@ pub async fn run_worker_process() -> Result<()> {
     let local_addr = listener.local_addr()?;
 
     let state = AppState::new(cfg);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let shutdown_tx = Arc::new(StdMutex::new(Some(shutdown_tx)));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
 
     let trigger_shutdown = {
         let state = state.clone();
         let shutdown_tx = shutdown_tx.clone();
         move || {
             state.request_shutdown();
-            if let Some(tx) = shutdown_tx.lock().take() {
-                let _ = tx.send(());
-            }
+            let _ = shutdown_tx.send(true);
         }
     };
 
@@ -111,13 +111,32 @@ pub async fn run_worker_process() -> Result<()> {
     }
 
     let app = build_router_with_token(state.clone(), spec.worker_token);
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        let _ = shutdown_rx.await;
-    });
+    let mut graceful_rx = shutdown_rx.clone();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = graceful_rx.wait_for(|&stopped| stopped).await;
+        }),
+    );
 
-    // Run server; if graceful shutdown is triggered while a request is winding down,
-    // allow a brief grace window so cancellation completes cleanly and exit promptly.
-    let res = server.await;
+    // Run server; if graceful shutdown is triggered while a request or stalled client socket is
+    // still open, enforce a bounded drain window so the worker always exits promptly.
+    tokio::pin!(server);
+    let res = tokio::select! {
+        res = &mut server => res,
+        _ = shutdown_rx.wait_for(|&stopped| stopped) => {
+            state.request_shutdown();
+            match tokio::time::timeout(WORKER_SHUTDOWN_DRAIN_GRACE, &mut server).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        grace_secs = WORKER_SHUTDOWN_DRAIN_GRACE.as_secs(),
+                        "layerstream worker drain exceeded grace window; forcing exit"
+                    );
+                    Ok(())
+                }
+            }
+        }
+    };
     state.request_shutdown();
     res.context("layerstream worker HTTP server error")
 }

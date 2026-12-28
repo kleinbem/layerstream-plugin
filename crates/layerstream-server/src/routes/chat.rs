@@ -126,11 +126,16 @@ pub(crate) async fn chat_completions(
         inject_tools_into_messages(&mut messages, tools);
     }
 
+    let effective_ctx = if state.config.n_ctx == 0 {
+        2048
+    } else {
+        state.config.n_ctx
+    } as usize;
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
         .unwrap_or(512)
-        .clamp(1, state.config.n_ctx.max(1) as usize);
+        .clamp(1, effective_ctx);
     let compiled_rf = match req.response_format.as_ref() {
         Some(rf) => match layerstream_core::compile_response_format(rf, false) {
             Ok(c) => Some(c),

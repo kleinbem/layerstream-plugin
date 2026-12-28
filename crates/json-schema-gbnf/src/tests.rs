@@ -1419,3 +1419,55 @@ fn handles_exact_int_equality_container_literals_rule_budget_rollback_and_oneof_
     });
     assert!(json_schema_to_gbnf(&invalid_sub).is_err());
 }
+
+#[test]
+fn rejects_dynamic_ref_bounds_oneof_pairs_and_preserves_untyped_alternatives() {
+    // #1541: `$dynamicRef` must fail closed instead of compiling to unrestricted `json-value`.
+    let dyn_ref = json!({"$defs": {"Never": false}, "$dynamicRef": "#/$defs/Never"});
+    let err = json_schema_to_gbnf(&dyn_ref).unwrap_err().to_string();
+    assert!(err.contains("$dynamicRef"), "unexpected error: {err}");
+
+    // #1543: Large `oneOf` must hit the pairwise disjointness budget before quadratic CPU blowup.
+    let branches: Vec<Value> = (0..220)
+        .map(|i| {
+            json!({
+                "type": "object",
+                "properties": {"kind": {"const": i}},
+                "required": ["kind"],
+                "additionalProperties": false
+            })
+        })
+        .collect();
+    let err = json_schema_to_gbnf(&json!({"oneOf": branches}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("pairwise disjointness complexity budget"),
+        "unexpected error: {err}"
+    );
+
+    // #1545: Omitting `type` with contradictory string bounds still permits non-strings like `null`.
+    let g = json_schema_to_gbnf(&json!({"minLength": 2, "maxLength": 1})).unwrap();
+    assert_all_gbnf_rules_defined(&g);
+    let root_rule = g
+        .lines()
+        .find(|l| l.starts_with("s-1-root ::="))
+        .expect("missing root rule");
+    assert!(
+        root_rule.contains("json-null"),
+        "grammar must retain non-string alternatives: {root_rule}"
+    );
+    assert!(
+        !root_rule.contains("json-string"),
+        "unsatisfiable string branch must be omitted: {root_rule}"
+    );
+
+    // #1545: Two typeless object-keyword schemas both admit `null` and cannot be treated as disjoint.
+    let typeless_overlap = json!({
+        "oneOf": [
+            {"properties": {"kind": {"const": "a"}}, "required": ["kind"]},
+            {"properties": {"kind": {"const": "b"}}, "required": ["kind"]}
+        ]
+    });
+    assert!(json_schema_to_gbnf(&typeless_overlap).is_err());
+}

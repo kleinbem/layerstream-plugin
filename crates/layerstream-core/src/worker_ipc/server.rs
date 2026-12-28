@@ -1198,11 +1198,12 @@ mod tests {
         assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
         waiter.join().unwrap();
 
-        // Disconnected sender returns Ok(None) and cleans up active_streams.
+        // Disconnected sender before `Done` returns an error and cleans up active_streams;
+        // subsequent reads see `done == true` and return Ok(None).
         cancel.store(false, Ordering::Release);
         drop(tx);
         state.lock().active_streams.remove(&7);
-        assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
+        assert!(ws.next_chunk_with_cancel(&cancel).is_err());
         assert_eq!(ws.next_chunk_with_cancel(&cancel).unwrap(), None);
     }
 }

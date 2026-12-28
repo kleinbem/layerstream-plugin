@@ -37,6 +37,7 @@ const MAX_GRAMMAR_RULES: usize = 4096;
 const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
 const MAX_INTERSECT_OPS: usize = 2048;
 const MAX_LITERAL_VALIDATE_OPS: usize = 4096;
+const MAX_DISJOINT_PAIR_CHECKS: usize = 16_384;
 
 #[derive(Default)]
 struct IntersectState {
@@ -102,6 +103,7 @@ const ANNOTATION_KEYWORDS: &[&str] = &[
 ];
 
 const UNSUPPORTED_VALIDATION_KEYWORDS: &[&str] = &[
+    "$dynamicRef",
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -185,132 +187,6 @@ fn parse_nonneg_bound(
     Ok(Some(n as usize))
 }
 
-fn int_equals_float(i: i128, f: f64) -> bool {
-    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63 exact
-    const MAX_U64_PLUS1_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64 exact
-    if !f.is_finite() || f.fract() != 0.0 || !(MIN_I64_F64..MAX_U64_PLUS1_F64).contains(&f) {
-        return false;
-    }
-    (f as i128) == i
-}
-
-fn numbers_schema_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
-    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
-        return ia == ib;
-    }
-    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
-        return ua == ub;
-    }
-    if (a.is_i64() && b.is_u64()) || (a.is_u64() && b.is_i64()) {
-        return false;
-    }
-    if let (Some(ia), Some(fb)) = (a.as_i64(), b.as_f64()) {
-        return int_equals_float(i128::from(ia), fb);
-    }
-    if let (Some(ua), Some(fb)) = (a.as_u64(), b.as_f64()) {
-        return int_equals_float(i128::from(ua), fb);
-    }
-    if let (Some(fa), Some(ib)) = (a.as_f64(), b.as_i64()) {
-        return int_equals_float(i128::from(ib), fa);
-    }
-    if let (Some(fa), Some(ub)) = (a.as_f64(), b.as_u64()) {
-        return int_equals_float(i128::from(ub), fa);
-    }
-    matches!((a.as_f64(), b.as_f64()), (Some(fa), Some(fb)) if fa == fb)
-}
-
-fn json_values_schema_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(na), Value::Number(nb)) => numbers_schema_equal(na, nb),
-        (Value::Array(aa), Value::Array(ab)) => {
-            aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab.iter())
-                    .all(|(x, y)| json_values_schema_equal(x, y))
-        }
-        (Value::Object(oa), Value::Object(ob)) => {
-            oa.len() == ob.len()
-                && oa
-                    .iter()
-                    .all(|(k, vx)| ob.get(k).is_some_and(|vy| json_values_schema_equal(vx, vy)))
-        }
-        _ => a == b,
-    }
-}
-
-fn value_matches_primitive_type(val: &Value, t: &str) -> bool {
-    match t {
-        "null" => val.is_null(),
-        "boolean" => val.is_boolean(),
-        "string" => val.is_string(),
-        "array" => val.is_array(),
-        "object" => val.is_object(),
-        "number" => val.is_number(),
-        "integer" => match val {
-            Value::Number(n) => {
-                n.is_i64()
-                    || n.is_u64()
-                    || n.as_f64()
-                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn value_matches_local_constraints(val: &Value, obj: &Map<String, Value>) -> Result<bool> {
-    if let Some(tval) = obj.get("type") {
-        let ok = match tval {
-            Value::String(ts) => value_matches_primitive_type(val, ts),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|ts| value_matches_primitive_type(val, ts)),
-            _ => bail!("JSON Schema 'type' must be a string or array of strings"),
-        };
-        if !ok {
-            return Ok(false);
-        }
-    }
-    if let Value::String(s) = val {
-        let char_len = s.chars().count();
-        if let Some(min_l) = parse_nonneg_bound(obj, "minLength", MAX_STRING_BOUND, "literal")?
-            && char_len < min_l
-        {
-            return Ok(false);
-        }
-        if let Some(max_l) = parse_nonneg_bound(obj, "maxLength", MAX_STRING_BOUND, "literal")?
-            && char_len > max_l
-        {
-            return Ok(false);
-        }
-    }
-    if let Value::Array(arr) = val {
-        if let Some(min_i) = parse_nonneg_bound(obj, "minItems", MAX_ARRAY_BOUND, "literal")?
-            && arr.len() < min_i
-        {
-            return Ok(false);
-        }
-        if let Some(max_i) = parse_nonneg_bound(obj, "maxItems", MAX_ARRAY_BOUND, "literal")?
-            && arr.len() > max_i
-        {
-            return Ok(false);
-        }
-    }
-    if let Value::Object(map) = val
-        && let Some(req_arr) = obj.get("required").and_then(Value::as_array)
-    {
-        for r in req_arr.iter().filter_map(Value::as_str) {
-            if !map.contains_key(r) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 struct SchemaCompiler<'a> {
     root_doc: &'a Value,
     rules: BTreeMap<String, String>,
@@ -319,6 +195,7 @@ struct SchemaCompiler<'a> {
     counter: usize,
     depth: usize,
     literal_validate_ops: usize,
+    disjoint_pair_checks: usize,
 }
 
 impl<'a> SchemaCompiler<'a> {
@@ -334,6 +211,7 @@ impl<'a> SchemaCompiler<'a> {
             counter: 0,
             depth: 0,
             literal_validate_ops: 0,
+            disjoint_pair_checks: 0,
         })
     }
 
@@ -373,6 +251,16 @@ impl<'a> SchemaCompiler<'a> {
         let name = self.fresh_rule_name(hint);
         self.insert_rule(name.clone(), expr, hint)?;
         Ok(name)
+    }
+
+    fn charge_disjoint_pair_check(&mut self, hint: &str) -> Result<()> {
+        self.disjoint_pair_checks += 1;
+        if self.disjoint_pair_checks > MAX_DISJOINT_PAIR_CHECKS {
+            bail!(
+                "JSON Schema 'oneOf' at '{hint}' exceeds pairwise disjointness complexity budget ({MAX_DISJOINT_PAIR_CHECKS})"
+            );
+        }
+        Ok(())
     }
 
     fn charge_literal_validate_op(&mut self) -> Result<()> {
@@ -893,6 +781,7 @@ impl<'a> SchemaCompiler<'a> {
                     .collect();
                 for i in 0..rem_schemas.len() {
                     for j in (i + 1)..rem_schemas.len() {
+                        self.charge_disjoint_pair_check(hint)?;
                         if !schemas_provably_disjoint(&rem_schemas[i].1, &rem_schemas[j].1) {
                             bail!(
                                 "JSON Schema 'oneOf' at '{hint}' has overlapping branches that cannot be proven mutually exclusive"
@@ -913,6 +802,7 @@ impl<'a> SchemaCompiler<'a> {
         // Case 3: Verify pairwise disjointness across all branches.
         for i in 0..resolved.len() {
             for j in (i + 1)..resolved.len() {
+                self.charge_disjoint_pair_check(hint)?;
                 if !schemas_provably_disjoint(&resolved[i].1, &resolved[j].1) {
                     bail!(
                         "JSON Schema 'oneOf' at '{hint}' has overlapping branches that cannot be proven mutually exclusive"
@@ -1452,21 +1342,44 @@ impl<'a> SchemaCompiler<'a> {
             }
         }
 
-        if obj.contains_key("properties")
+        let has_obj = obj.contains_key("properties")
             || obj.contains_key("additionalProperties")
-            || obj.contains_key("required")
-        {
-            return self.compile_single_type("object", obj, hint);
-        }
-        if obj.contains_key("items")
+            || obj.contains_key("required");
+        let has_arr = obj.contains_key("items")
             || obj.contains_key("prefixItems")
             || obj.contains_key("minItems")
-            || obj.contains_key("maxItems")
-        {
-            return self.compile_single_type("array", obj, hint);
-        }
-        if obj.contains_key("minLength") || obj.contains_key("maxLength") {
-            return self.compile_single_type("string", obj, hint);
+            || obj.contains_key("maxItems");
+        let has_str = obj.contains_key("minLength") || obj.contains_key("maxLength");
+
+        // When `type` is omitted, type-specific constraints apply only to instances of that type
+        // while all other JSON value types remain permitted.
+        if has_obj || has_arr || has_str {
+            let mut alts = Vec::with_capacity(6);
+            if has_obj {
+                if let Some(r) = self.compile_object(obj, &format!("{hint}-obj"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-object".to_string());
+            }
+            if has_arr {
+                if let Some(r) = self.compile_array(obj, &format!("{hint}-arr"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-array".to_string());
+            }
+            if has_str {
+                if let Some(r) = self.compile_string(obj, &format!("{hint}-str"))? {
+                    alts.push(r);
+                }
+            } else {
+                alts.push("json-string".to_string());
+            }
+            alts.push("json-number".to_string());
+            alts.push("json-bool".to_string());
+            alts.push("json-null".to_string());
+            return Ok(Some(self.add_rule(hint, alts.join(" | "))?));
         }
 
         Ok(Some("json-value".to_string()))
@@ -1990,8 +1903,9 @@ use gbnf::{
     build_homogeneous_array_expr, collect_zero_input_targets, expr_is_nullable,
     extract_explicit_types, extract_literals_if_present, extract_pure_literals,
     extract_required_list, gbnf_json_char_excluding, gbnf_json_char_matching,
-    gbnf_json_value_literal, gbnf_string_token, intersect_type_sets, is_plain_single_type, max_opt,
-    min_opt, schemas_provably_disjoint,
+    gbnf_json_value_literal, gbnf_string_token, intersect_type_sets, is_plain_single_type,
+    json_values_schema_equal, max_opt, min_opt, schemas_provably_disjoint,
+    value_matches_local_constraints,
 };
 
 #[cfg(test)]

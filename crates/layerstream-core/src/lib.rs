@@ -29,8 +29,9 @@ pub use chat_parse::{
     parse_assistant_output,
 };
 pub use engine::{
-    CancelledError, ChatMessage, EngineConfig, GenerateOptions, GenerateSummary, KvCacheType,
-    PromptTooLongError, StopFilter, StreamEngine, effective_mtp_draft_cap,
+    CancelledError, ChatMessage, DEFAULT_N_CTX, EngineConfig, GenerateOptions, GenerateSummary,
+    KvCacheType, PromptTooLongError, StopFilter, StreamEngine, effective_mtp_draft_cap,
+    estimate_draft_vram_reserve_bytes, resolve_target_vram_budget,
 };
 pub use ffi::{LsEngineStats, LsSampleParams};
 pub use gguf_index::{
