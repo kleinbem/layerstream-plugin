@@ -37,7 +37,7 @@ async fn exchange(
 }
 
 fn plugin_command(host: &HostListener) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream"));
     host.configure(&mut cmd);
     cmd.env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
         .env_remove(CONFIG_ENV)

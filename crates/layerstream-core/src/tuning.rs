@@ -1,4 +1,4 @@
-//! Quality-preserving per-machine scheduling autotuner (`layerstream-plugin tune`).
+//! Quality-preserving per-machine scheduling autotuner (`layerstream tune`).
 //!
 //! Sweeps storage and I/O scheduling knobs (`prefer_direct_io`, `io_threads`) on a
 //! real local file or temporary probe file, records sustained read throughput (MiB/s),

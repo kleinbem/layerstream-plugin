@@ -15,7 +15,7 @@ use crate::config::{EngineArgs, run_preflight_checks};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "layerstream-plugin",
+    name = "layerstream",
     version,
     about = "Out-of-core GGUF layer-streaming inference engine and Mesh-LLM plugin"
 )]
@@ -133,7 +133,7 @@ fn validate_cli(matches: &clap::ArgMatches) -> Result<()> {
         })
     {
         anyhow::bail!(
-            "engine flags (such as --model, --in-process, --idle-timeout-secs) must be placed after the subcommand (for example: 'layerstream-plugin serve --model ...')"
+            "engine flags (such as --model, --in-process, --idle-timeout-secs) must be placed after the subcommand (for example: 'layerstream serve --model ...')"
         );
     }
     Ok(())
@@ -208,7 +208,7 @@ fn format_recommend_report(
             out.push_str(&format!("  {summary}\n"));
         }
         out.push_str("\nRecommended pull command:\n");
-        out.push_str(&format!("  layerstream-plugin pull {}\n", best.hf_uri));
+        out.push_str(&format!("  layerstream pull {}\n", best.hf_uri));
     }
     out
 }

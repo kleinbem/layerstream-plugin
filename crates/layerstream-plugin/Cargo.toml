@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 description = "Dual-mode Mesh-LLM plugin and standalone CLI for out-of-core GGUF layer streaming"
+
+[[bin]]
+name = "layerstream"
+path = "src/main.rs"
 
 [lints]
 workspace = true
