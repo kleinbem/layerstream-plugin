@@ -8,6 +8,7 @@ rust-version = "1.99"
 license = "Apache-2.0"
 description = "Native Python bindings for layerstream-core (out-of-core GGUF layer-streaming LLM engine)"
 repository = "https://github.com/Mesh-LLM/layerstream-plugin"
+publish = false
 
 [lints.clippy]
 unwrap_used = "warn"

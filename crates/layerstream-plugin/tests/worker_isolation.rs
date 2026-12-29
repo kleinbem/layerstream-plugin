@@ -38,7 +38,7 @@ async fn http_req(
 #[tokio::test]
 async fn real_worker_requires_token_and_exits_on_stdin_eof() -> Result<()> {
     let token = "deadbeef0123456789abcdef01234567";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_layerstream"))
         .arg("_worker")
         .env("RUST_LOG", "warn")
         .stdin(Stdio::piped())
@@ -138,7 +138,7 @@ async fn real_serve_isolated_mode_keeps_zero_workers_when_idle() -> Result<()> {
     let port = probe.local_addr()?.port();
     drop(probe);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_layerstream"))
         .args([
             "serve",
             "--host",

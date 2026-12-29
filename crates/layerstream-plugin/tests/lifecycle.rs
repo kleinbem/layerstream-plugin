@@ -37,7 +37,7 @@ fn test_model() -> Result<Option<PathBuf>> {
 }
 
 fn plugin_command(host: &HostListener) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_layerstream"));
     host.configure(&mut cmd);
     cmd.env("MESH_LLM_PLUGIN_NAME", "layerstream-plugin")
         .env("RUST_LOG", "warn")
@@ -343,7 +343,7 @@ async fn hf_model_download_does_not_block_host_connect() -> Result<()> {
 
 #[tokio::test]
 async fn print_package_manifest_exits_zero_with_json_object() -> Result<()> {
-    let out = Command::new(env!("CARGO_BIN_EXE_layerstream-plugin"))
+    let out = Command::new(env!("CARGO_BIN_EXE_layerstream"))
         .arg("--print-package-manifest")
         .output()
         .await

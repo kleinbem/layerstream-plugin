@@ -46,7 +46,7 @@ reported to the respective upstream project.
   with untrusted environment variables or elevated privileges.
 - **Standalone HTTP server (`serve` / `start_server`):** Binds to `127.0.0.1` by
   default. When binding to a non-loopback address, require authentication:
-  - `layerstream-plugin serve` and `python -m layerstream serve` accept
+  - `layerstream serve` and `python -m layerstream serve` accept
     `--api-key` or the `LAYERSTREAM_API_KEY` environment variable.
   - Python `layerstream.start_server(...)` and `layerstream.serve(...)` do not
     read `LAYERSTREAM_API_KEY`; pass `api_key=...` explicitly.

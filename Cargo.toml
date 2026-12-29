@@ -17,6 +17,7 @@ version = "0.6.5"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
+repository = "https://github.com/Mesh-LLM/layerstream-plugin"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"

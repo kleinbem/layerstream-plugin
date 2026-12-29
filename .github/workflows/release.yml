@@ -165,8 +165,8 @@ jobs:
           versioned="layerstream-${version}-${{ matrix.target }}"
           root="${stable}/layerstream"
           mkdir -p "$root"
-          cp target/release/layerstream-plugin "$root/layerstream"
-          ./target/release/layerstream-plugin --print-package-manifest > "$root/plugin-manifest.json"
+          cp target/release/layerstream "$root/layerstream"
+          ./target/release/layerstream --print-package-manifest > "$root/plugin-manifest.json"
           for lib in target/release/libggml*.so* target/release/libllama*.so* target/release/libggml*.dylib target/release/libllama*.dylib; do
             [ -e "$lib" ] && cp "$lib" "$root/"
           done
@@ -204,8 +204,8 @@ jobs:
           $versioned = "layerstream-$version-${{ matrix.target }}"
           $root = "$stable\layerstream"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          Copy-Item "$targetDir\release\layerstream-plugin.exe" "$root\layerstream.exe"
-          & "$targetDir\release\layerstream-plugin.exe" --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
+          Copy-Item "$targetDir\release\layerstream.exe" "$root\layerstream.exe"
+          & "$targetDir\release\layerstream.exe" --print-package-manifest | Out-File -Encoding utf8NoBOM "$root\plugin-manifest.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem "$targetDir\release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$root"
           Copy-Item plugin.toml "$root\plugin.toml"

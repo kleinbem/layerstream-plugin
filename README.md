@@ -48,7 +48,7 @@ Measured bare-metal on an 8 GB NVIDIA Jetson Orin Nano with **INA3221 hardware p
   * **Auto-sized hybrid partial-residency (`--vram-budget-mb auto`):** Probes live GPU/UMA memory, reserves OS headroom + KV cache (`Q8_0`) + ping-pong slots + draft model footprint, and pins early layers `blk.0..R-1` without triggering swap or OOM.
 * **Sparse MoE streaming + TinyLFU hot-expert cache:** Inspects MoE router indices per layer, caches hot experts in a scan-resistant TinyLFU-LRU RAM cache (**15.8×–17.9× speedup** on `OLMoE-1B-7B`), reads scattered expert misses in parallel on Linux via `POSIX_FADV_RANDOM` + immediate `POSIX_FADV_DONTNEED` (`1,266 MiB/s`, `~0 MiB` page-cache growth, zero Tegra NVMe IRQ stalls), and switches to a single sequential full-layer `O_DIRECT` read when >50% of experts are active (e.g., during prompt prefill).
 * **Speculative verification (greedy & sampled):** Zero-VRAM n-gram speculation is built in, and `--draft-model` pairs a tiny resident draft GGUF (`0.5B`–`0.6B` on 8 GB GPUs) with adaptive draft depth (`6..20`) and Leviathan rejection sampling for `temperature > 0`.
-* **Fail-closed preflight advisor (`check`):** Run `layerstream-plugin check` to validate GPU availability, `O_DIRECT`, NVMe bandwidth, draft tokenizer compatibility, and expected throughput before serving.
+* **Fail-closed preflight advisor (`check`):** Run `layerstream check` to validate GPU availability, `O_DIRECT`, NVMe bandwidth, draft tokenizer compatibility, and expected throughput before serving.
 
 ## Usage with Mesh-LLM
 
@@ -106,26 +106,26 @@ args = [
 ]
 ```
 
-*(Note: when passing `hf://` URIs via `--model`, pre-download with `layerstream-plugin pull` or let background pull finish before sending the first request.)*
+*(Note: when passing `hf://` URIs via `--model`, pre-download with `layerstream pull` or let background pull finish before sending the first request.)*
 
 ## Standalone CLI Mode (No Mesh-LLM Required)
 
 ```bash
 # 1. Discover & pick the best GGUF quant on Hugging Face for your GPU + NVMe:
-layerstream-plugin recommend Qwen/Qwen2.5-14B-Instruct-GGUF
+layerstream recommend Qwen/Qwen2.5-14B-Instruct-GGUF
 
 # 2. Pull the target and draft GGUFs from Hugging Face (ETag + SHA-256 verified resume):
-layerstream-plugin pull hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
-layerstream-plugin pull hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf
+layerstream pull hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
+layerstream pull hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf
 
 # 3. Preflight check (GPU, O_DIRECT, NVMe speed, draft tokenizer, estimated tok/s; hf:// URIs resolve from cache):
-layerstream-plugin check \
+layerstream check \
   --model hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf \
   --draft-model hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --vram-budget-mb auto
 
 # 4. Serve an OpenAI-compatible HTTP API:
-layerstream-plugin serve \
+layerstream serve \
   --model hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf \
   --draft-model hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --vram-budget-mb auto \

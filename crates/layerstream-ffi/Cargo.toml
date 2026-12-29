@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 description = "C ABI shared/static library for layerstream (Go, C/C++, Swift, C#, Zig)"
 
 [lib]
