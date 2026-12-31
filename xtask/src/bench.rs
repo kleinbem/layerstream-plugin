@@ -988,14 +988,22 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --min-mem-mib".to_string())?;
             }
             "--max-zram-phys-mib" => {
-                max_zram_phys_mib = next_flag_val(args, &mut i, "--max-zram-phys-mib")?
+                let val: f64 = next_flag_val(args, &mut i, "--max-zram-phys-mib")?
                     .parse()
                     .map_err(|_| "invalid --max-zram-phys-mib".to_string())?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err("--max-zram-phys-mib must be finite and non-negative".to_string());
+                }
+                max_zram_phys_mib = val;
             }
             "--max-disk-swap-mib" => {
-                max_disk_swap_mib = next_flag_val(args, &mut i, "--max-disk-swap-mib")?
+                let val: f64 = next_flag_val(args, &mut i, "--max-disk-swap-mib")?
                     .parse()
                     .map_err(|_| "invalid --max-disk-swap-mib".to_string())?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err("--max-disk-swap-mib must be finite and non-negative".to_string());
+                }
+                max_disk_swap_mib = val;
             }
             "--allow-dirty-swap" => allow_dirty_swap = true,
             other => return Err(format!("unknown bench-round flag: {other}")),

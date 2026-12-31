@@ -170,7 +170,7 @@ for await (const chunk of await model.generate("Explain NVMe O_DIRECT streaming.
 }
 ```
 
-Includes non-blocking Tokio worker execution, `AbortSignal` mid-prefill/mid-decode cancellation, `isolatedWorker: true` subprocess isolation, drop-in in-process `OpenAI` client (with JSON Schema and Zod `toJSONSchema()` structured `.parse()`), `recommend()` / `check()` / `inspectGguf()`, and `.tokenize()` / `.kvTrim()`. Native `await using` requires Node.js 24+ (on Node.js 22.12+, compile with a TypeScript target that lowers explicit resource management or call `await model.close()`). Build locally via `nix develop .#node` (see [bindings/node/README.md](bindings/node/README.md)).
+Includes non-blocking Tokio worker execution, `AbortSignal` mid-prefill/mid-decode cancellation, `isolatedWorker: true` subprocess isolation, drop-in in-process `OpenAI` client (with JSON Schema and Zod `toJSONSchema()` structured `.parse()`), `recommend()` / `check()` / `inspectGguf()`, and `.tokenize()` / `.kvTrim()`. Native `await using` requires Node.js 24+ (on Node.js 22.12+, compile with a TypeScript target that lowers explicit resource management or call `await model.unload()` in a `finally` block). Build locally via `nix develop .#node` (see [bindings/node/README.md](bindings/node/README.md)).
 
 ## Build & Test
 

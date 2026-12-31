@@ -403,11 +403,25 @@ fn main() -> Result<()> {
             "--allow-dirty-swap" => allow_dirty_swap = true,
             "--max-zram-phys-mib" => {
                 i += 1;
-                max_zram_phys_mib = Some(args[i].parse().context("parse --max-zram-phys-mib")?);
+                let raw = args
+                    .get(i)
+                    .context("missing value for --max-zram-phys-mib")?;
+                let val: f64 = raw.parse().context("parse --max-zram-phys-mib")?;
+                if !val.is_finite() || val < 0.0 {
+                    bail!("--max-zram-phys-mib must be finite and non-negative, got {val}");
+                }
+                max_zram_phys_mib = Some(val);
             }
             "--max-disk-swap-mib" => {
                 i += 1;
-                max_disk_swap_mib = Some(args[i].parse().context("parse --max-disk-swap-mib")?);
+                let raw = args
+                    .get(i)
+                    .context("missing value for --max-disk-swap-mib")?;
+                let val: f64 = raw.parse().context("parse --max-disk-swap-mib")?;
+                if !val.is_finite() || val < 0.0 {
+                    bail!("--max-disk-swap-mib must be finite and non-negative, got {val}");
+                }
+                max_disk_swap_mib = Some(val);
             }
             other => bail!("unknown argument: {other}"),
         }
