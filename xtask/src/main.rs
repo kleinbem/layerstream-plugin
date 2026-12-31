@@ -172,7 +172,7 @@ fn extract_workflow_llama_refs(workflow_yaml: &str) -> Vec<(usize, String)> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        let trimmed = line.trim();
+        let trimmed = normalize_yaml_scalar(line.trim());
         if trimmed == "with:" {
             let with_indent = line.len() - line.trim_start().len();
             let mut is_llama_repo = false;
@@ -807,7 +807,7 @@ mod tests {
         with:
           repository: ggml-org/llama.cpp
           ref: 0123456789abcdef0123456789abcdef01234567
-        with:
+        with: # pinned source
           repository: 'ggml-org/llama.cpp'
           ref: 'fedcba9876543210fedcba9876543210fedcba98'
         with:

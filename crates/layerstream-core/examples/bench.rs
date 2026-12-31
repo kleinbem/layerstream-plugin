@@ -94,6 +94,32 @@ fn swap_used_mib() -> Option<f64> {
     Some(total.saturating_sub(free) as f64 / 1024.0)
 }
 
+fn read_zram_stats_mib() -> (f64, f64) {
+    let mut orig_bytes = 0u64;
+    let mut phys_bytes = 0u64;
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return (0.0, 0.0);
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("zram") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(entry.path().join("mm_stat")) {
+            let mut parts = raw.split_whitespace();
+            if let (Some(Ok(orig)), Some(Ok(_compr)), Some(Ok(phys))) = (
+                parts.next().map(str::parse::<u64>),
+                parts.next().map(str::parse::<u64>),
+                parts.next().map(str::parse::<u64>),
+            ) {
+                orig_bytes = orig_bytes.saturating_add(orig);
+                phys_bytes = phys_bytes.saturating_add(phys);
+            }
+        }
+    }
+    let mib = 1024.0 * 1024.0;
+    (orig_bytes as f64 / mib, phys_bytes as f64 / mib)
+}
+
 fn peak_rss_mib() -> f64 {
     read_proc_kb("/proc/self/status", "VmHWM:") as f64 / 1024.0
 }
@@ -276,6 +302,8 @@ fn main() -> Result<()> {
     let mut hardware_label: Option<String> = None;
     let mut hardware_id: Option<String> = None;
     let mut allow_dirty_swap = false;
+    let mut max_zram_phys_mib: Option<f64> = None;
+    let mut max_disk_swap_mib: Option<f64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -373,6 +401,28 @@ fn main() -> Result<()> {
                 max_tokens_override = Some(args[i].parse().context("parse --max-tokens")?);
             }
             "--allow-dirty-swap" => allow_dirty_swap = true,
+            "--max-zram-phys-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .context("missing value for --max-zram-phys-mib")?;
+                let val: f64 = raw.parse().context("parse --max-zram-phys-mib")?;
+                if !val.is_finite() || val < 0.0 {
+                    bail!("--max-zram-phys-mib must be finite and non-negative, got {val}");
+                }
+                max_zram_phys_mib = Some(val);
+            }
+            "--max-disk-swap-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .context("missing value for --max-disk-swap-mib")?;
+                let val: f64 = raw.parse().context("parse --max-disk-swap-mib")?;
+                if !val.is_finite() || val < 0.0 {
+                    bail!("--max-disk-swap-mib must be finite and non-negative, got {val}");
+                }
+                max_disk_swap_mib = Some(val);
+            }
             other => bail!("unknown argument: {other}"),
         }
         i += 1;
@@ -381,21 +431,43 @@ fn main() -> Result<()> {
     const MAX_CLEAN_SWAP_MIB: f64 = 64.0;
     let swap_used_start = swap_used_mib();
     let dirty_swap_override: Option<bool> = match swap_used_start {
-        Some(used) if used > MAX_CLEAN_SWAP_MIB => {
-            if allow_dirty_swap {
-                eprintln!(
-                    "WARNING: pre-flight SwapUsed is {used:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
-                     continuing due to --allow-dirty-swap (results tagged dirty_swap_override=true)"
-                );
-                Some(true)
+        Some(used) => {
+            let dirty_reason = if max_zram_phys_mib.is_some() || max_disk_swap_mib.is_some() {
+                let max_zram = max_zram_phys_mib.unwrap_or(256.0);
+                let max_disk = max_disk_swap_mib.unwrap_or(MAX_CLEAN_SWAP_MIB);
+                let (zram_orig_mib, zram_phys_mib) = read_zram_stats_mib();
+                let disk_swap = (used - zram_orig_mib).max(0.0);
+                if zram_phys_mib > max_zram || disk_swap > max_disk {
+                    Some(format!(
+                        "zram_phys={zram_phys_mib:.1} MiB > {max_zram:.0} MiB or disk_swap={disk_swap:.1} MiB > {max_disk:.0} MiB"
+                    ))
+                } else {
+                    None
+                }
+            } else if used > MAX_CLEAN_SWAP_MIB {
+                Some(format!(
+                    "SwapUsed is {used:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB)"
+                ))
             } else {
-                bail!(
-                    "pre-flight check failed: SwapUsed is {used:.1} MiB (> {MAX_CLEAN_SWAP_MIB:.0} MiB); \
-                     residual zram/swap skews MoE benchmarks by 10-15%. Reboot or reclaim swap, or pass --allow-dirty-swap to override."
-                );
+                None
+            };
+            if let Some(reason) = dirty_reason {
+                if allow_dirty_swap {
+                    eprintln!(
+                        "WARNING: pre-flight swap check failed ({reason}); \
+                         continuing due to --allow-dirty-swap (results tagged dirty_swap_override=true)"
+                    );
+                    Some(true)
+                } else {
+                    bail!(
+                        "pre-flight check failed: {reason}; \
+                         residual zram/swap skews MoE benchmarks by 10-15%. Reboot or reclaim swap, or pass --allow-dirty-swap to override."
+                    );
+                }
+            } else {
+                Some(false)
             }
         }
-        Some(_) => Some(false),
         None => {
             #[cfg(target_os = "linux")]
             if !allow_dirty_swap {

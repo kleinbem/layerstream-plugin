@@ -332,7 +332,7 @@ pub(crate) fn parse_bench_json_array(text: &str) -> Result<Vec<BenchRecord>, Str
                 if depth == 0
                     && let Some(start) = obj_start.take()
                 {
-                    out.push(parse_bench_object(&inner[start..=i]));
+                    out.push(parse_bench_object(&inner[start..=i])?);
                 }
             }
             b',' | b' ' | b'\n' | b'\r' | b'\t' if depth == 0 => {}
@@ -365,6 +365,15 @@ fn find_json_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn parse_hex4(chars: &mut std::str::Chars<'_>) -> Option<u16> {
+    let mut val = 0u16;
+    for _ in 0..4 {
+        let d = chars.next()?.to_digit(16)? as u16;
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
 fn json_str_field(obj: &str, key: &str) -> Option<String> {
     let val = find_json_field(obj, key)?;
     let rest = val.strip_prefix('"')?;
@@ -373,26 +382,60 @@ fn json_str_field(obj: &str, key: &str) -> Option<String> {
     while let Some(c) = chars.next() {
         match c {
             '"' => return Some(out),
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(esc);
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let code = parse_hex4(&mut chars)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = parse_hex4(&mut chars)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let cp = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(u32::from(code))?);
+                    }
                 }
-            }
+                _ => return None,
+            },
             other => out.push(other),
         }
     }
     None
 }
 
-fn json_f64_field(obj: &str, key: &str) -> Option<f64> {
-    let val = find_json_field(obj, key)?;
+fn json_f64_field(obj: &str, key: &str) -> Result<Option<f64>, String> {
+    let Some(val) = find_json_field(obj, key) else {
+        return Ok(None);
+    };
     if val.starts_with("null") {
-        return None;
+        return Ok(None);
     }
     let end = val
         .find([',', '}', ']', ' ', '\n', '\r', '\t'])
         .unwrap_or(val.len());
-    val[..end].parse::<f64>().ok()
+    let raw = &val[..end];
+    let parsed = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid numeric field '{key}': {raw}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("non-finite numeric field '{key}': {raw}"));
+    }
+    Ok(Some(parsed))
 }
 
 fn json_bool_field(obj: &str, key: &str) -> Option<bool> {
@@ -406,22 +449,49 @@ fn json_bool_field(obj: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn parse_bench_object(obj: &str) -> BenchRecord {
-    BenchRecord {
-        model: json_str_field(obj, "model").unwrap_or_else(|| "unknown".to_string()),
-        mode: canonical_mode(&json_str_field(obj, "mode").unwrap_or_default()),
-        workload: json_str_field(obj, "workload").unwrap_or_default(),
-        decode_tok_per_s: json_f64_field(obj, "decode_tok_per_s"),
-        ttft_s: json_f64_field(obj, "ttft_s"),
-        turn2_ttft_s: json_f64_field(obj, "turn2_ttft_s"),
-        ttft_speedup_x: json_f64_field(obj, "ttft_speedup_x"),
-        peak_rss_mib: json_f64_field(obj, "peak_rss_mib"),
-        swap_delta_mib: json_f64_field(obj, "swap_delta_mib"),
+fn parse_bench_object(obj: &str) -> Result<BenchRecord, String> {
+    let model = json_str_field(obj, "model")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "benchmark record missing required 'model' string".to_string())?;
+    let raw_mode = json_str_field(obj, "mode")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "benchmark record missing required 'mode' string".to_string())?;
+    let workload = json_str_field(obj, "workload")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "benchmark record missing required 'workload' string".to_string())?;
+
+    let decode_tok_per_s = json_f64_field(obj, "decode_tok_per_s")?;
+    let ttft_s = json_f64_field(obj, "ttft_s")?;
+    let turn2_ttft_s = json_f64_field(obj, "turn2_ttft_s")?;
+    let ttft_speedup_x = json_f64_field(obj, "ttft_speedup_x")?;
+
+    if workload == "multi_turn_prefix_reuse" {
+        if turn2_ttft_s.is_none() {
+            return Err(format!(
+                "benchmark record '{model}/{raw_mode}/{workload}' missing required 'turn2_ttft_s'"
+            ));
+        }
+    } else if decode_tok_per_s.is_none() || ttft_s.is_none() {
+        return Err(format!(
+            "benchmark record '{model}/{raw_mode}/{workload}' missing required 'decode_tok_per_s' or 'ttft_s'"
+        ));
+    }
+
+    Ok(BenchRecord {
+        model,
+        mode: canonical_mode(&raw_mode),
+        workload,
+        decode_tok_per_s,
+        ttft_s,
+        turn2_ttft_s,
+        ttft_speedup_x,
+        peak_rss_mib: json_f64_field(obj, "peak_rss_mib")?,
+        swap_delta_mib: json_f64_field(obj, "swap_delta_mib")?,
         dirty_swap_override: json_bool_field(obj, "dirty_swap_override"),
-        joules_per_tok: json_f64_field(obj, "joules_per_tok"),
+        joules_per_tok: json_f64_field(obj, "joules_per_tok")?,
         using_gpu: json_bool_field(obj, "using_gpu"),
         backend_name: json_str_field(obj, "backend_name"),
-    }
+    })
 }
 
 type RecordKey = (String, String, String);
@@ -440,15 +510,8 @@ fn load_round_records(round_dir: &Path) -> Result<BTreeMap<RecordKey, BenchRecor
         if path.file_name().and_then(|s| s.to_str()) == Some("hardware.json") {
             continue;
         }
-        let meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if meta.len() == 0 {
-            continue;
-        }
         let text =
             fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if !text.trim_start().starts_with('[') {
-            continue;
-        }
         let parsed = parse_bench_json_array(&text)
             .map_err(|e| format!("malformed benchmark JSON {}: {e}", path.display()))?;
         for rec in parsed {
@@ -612,12 +675,20 @@ fn check_pair(
     }
 
     if workload == "multi_turn_prefix_reuse" {
-        let b_t2 = base
-            .and_then(|b| b.turn2_ttft_s)
-            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
-        let c_t2 = cand
-            .turn2_ttft_s
-            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
+        let b_t2_val = base.and_then(|b| b.turn2_ttft_s);
+        let c_t2_val = cand.turn2_ttft_s;
+        if let (Some(bt2), Some(ct2)) = (b_t2_val, c_t2_val)
+            && bt2 > 0.0
+        {
+            let ttft_pct = (ct2 / bt2 - 1.0) * 100.0;
+            if ttft_pct > cfg.max_ttft_rise_pct {
+                warns.push(format!(
+                    "WARN [{model} {workload}] turn2 TTFT rose {ttft_pct:+.1}% ({bt2:.2}s -> {ct2:.2}s)"
+                ));
+            }
+        }
+        let b_t2 = b_t2_val.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
+        let c_t2 = c_t2_val.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
         let spd = cand
             .ttft_speedup_x
             .map_or_else(|| "—".to_string(), |v| format!("{v:.2}"));
@@ -675,6 +746,12 @@ fn run_check_regressions(
     cfg: &RegressionThresholds,
 ) -> Result<(), String> {
     let base_map = load_round_records(baseline)?;
+    if base_map.is_empty() {
+        return Err(format!(
+            "no benchmark JSON records found in baseline {}",
+            baseline.display()
+        ));
+    }
     let cand_map = load_round_records(candidate)?;
     if cand_map.is_empty() {
         return Err(format!(
@@ -697,9 +774,16 @@ fn run_check_regressions(
         all_fails.extend(fails);
     }
 
-    let logs = logs_dir.unwrap_or(candidate);
-    if logs.is_dir() {
-        all_fails.extend(scan_logs(logs, cfg.max_splits));
+    if let Some(explicit_logs) = logs_dir {
+        if !explicit_logs.is_dir() {
+            return Err(format!(
+                "--logs-dir {} is not a directory",
+                explicit_logs.display()
+            ));
+        }
+        all_fails.extend(scan_logs(explicit_logs, cfg.max_splits));
+    } else if candidate.is_dir() {
+        all_fails.extend(scan_logs(candidate, cfg.max_splits));
     }
 
     println!();
@@ -802,12 +886,25 @@ pub fn cmd_check_regressions(args: &[String]) -> Result<(), String> {
     run_check_regressions(&baseline, &candidate, logs_dir.as_deref(), &cfg)
 }
 
-fn apply_round_overrides(cases: &mut [(String, PathBuf, Vec<String>)], allow_dirty_swap: bool) {
-    if allow_dirty_swap {
-        for (_, _, extra) in cases {
-            if !extra.iter().any(|a| a == "--allow-dirty-swap") {
-                extra.push("--allow-dirty-swap".to_string());
-            }
+fn apply_round_overrides(
+    cases: &mut [(String, PathBuf, Vec<String>)],
+    allow_dirty_swap: bool,
+    max_zram_phys_mib: f64,
+    max_disk_swap_mib: f64,
+) {
+    let zram_str = format!("{max_zram_phys_mib}");
+    let disk_str = format!("{max_disk_swap_mib}");
+    for (_, _, extra) in cases {
+        if !extra.iter().any(|a| a == "--max-zram-phys-mib") {
+            extra.push("--max-zram-phys-mib".to_string());
+            extra.push(zram_str.clone());
+        }
+        if !extra.iter().any(|a| a == "--max-disk-swap-mib") {
+            extra.push("--max-disk-swap-mib".to_string());
+            extra.push(disk_str.clone());
+        }
+        if allow_dirty_swap && !extra.iter().any(|a| a == "--allow-dirty-swap") {
+            extra.push("--allow-dirty-swap".to_string());
         }
     }
 }
@@ -891,14 +988,22 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --min-mem-mib".to_string())?;
             }
             "--max-zram-phys-mib" => {
-                max_zram_phys_mib = next_flag_val(args, &mut i, "--max-zram-phys-mib")?
+                let val: f64 = next_flag_val(args, &mut i, "--max-zram-phys-mib")?
                     .parse()
                     .map_err(|_| "invalid --max-zram-phys-mib".to_string())?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err("--max-zram-phys-mib must be finite and non-negative".to_string());
+                }
+                max_zram_phys_mib = val;
             }
             "--max-disk-swap-mib" => {
-                max_disk_swap_mib = next_flag_val(args, &mut i, "--max-disk-swap-mib")?
+                let val: f64 = next_flag_val(args, &mut i, "--max-disk-swap-mib")?
                     .parse()
                     .map_err(|_| "invalid --max-disk-swap-mib".to_string())?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err("--max-disk-swap-mib must be finite and non-negative".to_string());
+                }
+                max_disk_swap_mib = val;
             }
             "--allow-dirty-swap" => allow_dirty_swap = true,
             other => return Err(format!("unknown bench-round flag: {other}")),
@@ -1132,7 +1237,12 @@ pub fn cmd_bench_round(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    apply_round_overrides(&mut cases, allow_dirty_swap);
+    apply_round_overrides(
+        &mut cases,
+        allow_dirty_swap,
+        max_zram_phys_mib,
+        max_disk_swap_mib,
+    );
 
     let mut completed = 0usize;
     for (name, model, extra) in &cases {
@@ -1269,19 +1379,103 @@ mod tests {
         );
         assert!(has_nvme_timeout("kernel: nvme0: I/O tag 12 timeout"));
         assert!(!has_nvme_timeout("normal log line"));
+
+        // #1562: JSON unicode and standard escapes decode before constructing record keys.
+        let escaped = r#"[{"model":"OLMoE.gguf","mode":"r12_olmoe","workload":"open_\u0065nded","decode_tok_per_s":15.1,"ttft_s":1.02}]"#;
+        let esc_recs = parse_bench_json_array(escaped).unwrap();
+        assert_eq!(esc_recs[0].workload, "open_ended");
+
+        // #1563: Non-finite numbers (e.g. 1e400 -> inf) are rejected.
+        let inf_json = r#"[{"model":"OLMoE.gguf","mode":"r12_olmoe","workload":"code_edit","decode_tok_per_s":1e400,"ttft_s":1.0}]"#;
+        assert!(parse_bench_json_array(inf_json).is_err());
+
+        // #1564: Incomplete records without required identities or metrics are rejected.
+        assert!(parse_bench_json_array(r#"[{}]"#).is_err());
+        assert!(
+            parse_bench_json_array(
+                r#"[{"model":"OLMoE.gguf","mode":"r12_olmoe","workload":"code_edit"}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_bench_json_array(
+                r#"[{"model":"Qwen.gguf","mode":"r12","workload":"multi_turn_prefix_reuse"}]"#
+            )
+            .is_err()
+        );
+
+        // #1566: Multi-turn turn2_ttft_s regression triggers a warning.
+        let mut mt_base = recs[0].clone();
+        mt_base.workload = "multi_turn_prefix_reuse".into();
+        mt_base.turn2_ttft_s = Some(1.0);
+        let mut mt_slow = mt_base.clone();
+        mt_slow.turn2_ttft_s = Some(10.0);
+        let (_row, mt_slow_warns, mt_slow_fails) = check_pair(
+            &mt_key,
+            Some(&mt_base),
+            &mt_slow,
+            &RegressionThresholds::default(),
+        );
+        assert!(mt_slow_fails.is_empty());
+        assert_eq!(mt_slow_warns.len(), 1);
+        assert!(mt_slow_warns[0].contains("turn2 TTFT rose"));
     }
 
     #[test]
-    fn apply_round_overrides_forwards_allow_dirty_swap() {
+    fn regression_runner_rejects_empty_baseline_invalid_files_and_bad_logs_dir() {
+        let base_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("xtask_bench_test_{base_ts}"));
+        let base_dir = tmp.join("base");
+        let cand_dir = tmp.join("cand");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&cand_dir).unwrap();
+
+        let valid_json = r#"[{"model":"OLMoE.gguf","mode":"r12","workload":"code_edit","decode_tok_per_s":15.0,"ttft_s":1.0}]"#;
+        fs::write(cand_dir.join("ok.json"), valid_json).unwrap();
+
+        // #1567: Empty baseline is rejected.
+        let err =
+            run_check_regressions(&base_dir, &cand_dir, None, &RegressionThresholds::default())
+                .unwrap_err();
+        assert!(err.contains("no benchmark JSON records found in baseline"));
+
+        // #1568: Invalid explicit --logs-dir is rejected.
+        fs::write(base_dir.join("ok.json"), valid_json).unwrap();
+        let missing_logs = tmp.join("does_not_exist");
+        let err_logs = run_check_regressions(
+            &base_dir,
+            &cand_dir,
+            Some(&missing_logs),
+            &RegressionThresholds::default(),
+        )
+        .unwrap_err();
+        assert!(err_logs.contains("--logs-dir"));
+
+        // #1565: Empty or non-array JSON file in candidate is rejected instead of skipped.
+        fs::write(cand_dir.join("empty.json"), "").unwrap();
+        assert!(
+            run_check_regressions(&base_dir, &cand_dir, None, &RegressionThresholds::default(),)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_round_overrides_forwards_swap_policy_and_allow_dirty_swap() {
         let mut cases = vec![(
             "r12_olmoe".to_string(),
             PathBuf::from("OLMoE.gguf"),
             vec!["--mode".to_string(), "r12_olmoe".to_string()],
         )];
-        apply_round_overrides(&mut cases, false);
+        apply_round_overrides(&mut cases, false, 256.0, 64.0);
         assert!(!cases[0].2.iter().any(|a| a == "--allow-dirty-swap"));
+        assert!(cases[0].2.iter().any(|a| a == "--max-zram-phys-mib"));
+        assert!(cases[0].2.iter().any(|a| a == "--max-disk-swap-mib"));
 
-        apply_round_overrides(&mut cases, true);
+        apply_round_overrides(&mut cases, true, 256.0, 64.0);
         assert_eq!(
             cases[0]
                 .2
@@ -1291,7 +1485,7 @@ mod tests {
             1
         );
         // Idempotent when called again.
-        apply_round_overrides(&mut cases, true);
+        apply_round_overrides(&mut cases, true, 256.0, 64.0);
         assert_eq!(
             cases[0]
                 .2
