@@ -869,10 +869,8 @@ fn run_check_regressions(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("baseline");
-    println!(
-        "PASS: {} records verified against {base_name}.",
-        cand_map.len()
-    );
+    let checked_count: usize = cand_map.values().map(Vec::len).sum();
+    println!("PASS: {checked_count} records verified against {base_name}.");
     Ok(())
 }
 

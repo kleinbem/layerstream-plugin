@@ -36,7 +36,7 @@ fn extract_bracketed_after(line: &str, marker: &str) -> Option<String> {
     let rest = &line[idx + marker.len()..];
     let open = rest.find('[')?;
     let after = &rest[open + 1..];
-    let close = after.find(']')?;
+    let close = after.rfind(']')?;
     Some(after[..close].to_string())
 }
 
@@ -461,5 +461,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("path-bearing DT_NEEDED"), "{err}");
+
+        let dyn_bracket_path = "\
+ 0x0000000000000001 (NEEDED)             Shared library: [libgood]bad/path.so]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+";
+        let err_bracket = check_elf_metadata(
+            "layerstream/_layerstream.abi3.so",
+            false,
+            dyn_bracket_path,
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            err_bracket.contains("path-bearing DT_NEEDED"),
+            "{err_bracket}"
+        );
     }
 }
