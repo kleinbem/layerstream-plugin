@@ -114,7 +114,7 @@ args = [
 # 1. Discover & pick the best GGUF quant on Hugging Face for your GPU + NVMe:
 layerstream recommend Qwen/Qwen2.5-14B-Instruct-GGUF
 
-# 2. Pull the target and draft GGUFs from Hugging Face (ETag + SHA-256 verified resume):
+# 2. Pull the target and draft GGUFs from Hugging Face (ETag + conditional SHA-256 verified resume when a digest is available):
 layerstream pull hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
 layerstream pull hf://Qwen/Qwen2.5-0.5B-Instruct-GGUF:qwen2.5-0.5b-instruct-q4_k_m.gguf
 
@@ -170,7 +170,7 @@ for await (const chunk of await model.generate("Explain NVMe O_DIRECT streaming.
 }
 ```
 
-Includes non-blocking Tokio worker execution, `AbortSignal` mid-prefill/mid-decode cancellation, `isolatedWorker: true` subprocess isolation, drop-in in-process `OpenAI` client (with JSON Schema and Zod `toJSONSchema()` structured `.parse()`), `recommend()` / `check()` / `inspectGguf()`, and `.tokenize()` / `.kvTrim()`. Build locally via `nix develop .#node` (see [bindings/node/README.md](bindings/node/README.md)).
+Includes non-blocking Tokio worker execution, `AbortSignal` mid-prefill/mid-decode cancellation, `isolatedWorker: true` subprocess isolation, drop-in in-process `OpenAI` client (with JSON Schema and Zod `toJSONSchema()` structured `.parse()`), `recommend()` / `check()` / `inspectGguf()`, and `.tokenize()` / `.kvTrim()`. Native `await using` requires Node.js 24+ (on Node.js 22.12+, compile with a TypeScript target that lowers explicit resource management or call `await model.close()`). Build locally via `nix develop .#node` (see [bindings/node/README.md](bindings/node/README.md)).
 
 ## Build & Test
 

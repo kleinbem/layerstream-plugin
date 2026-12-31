@@ -124,6 +124,17 @@ pub fn check_elf_metadata(
         }
     }
 
+    let has_verneed = dyn_out.contains("(VERNEED)") || dyn_out.contains("(VERNEEDNUM)");
+    let has_ver_entries = ver_out.contains("GLIBC_")
+        || ver_out.contains("GLIBCXX_")
+        || ver_out.contains("CXXABI_")
+        || ver_out.contains("Version needs section");
+    if has_verneed && (ver_out.contains("No version information found") || !has_ver_entries) {
+        return Err(format!(
+            "ERROR: {member} declares DT_VERNEED in dynamic section but readelf -V returned no version requirements"
+        ));
+    }
+
     if ver_out.contains("GLIBC_ABI_DT_RELR") {
         return Err(format!(
             "ERROR: {member} requires GLIBC_ABI_DT_RELR (unsupported on manylinux_2_34)"
@@ -276,14 +287,21 @@ fn run_readelf(flag: &str, path: &Path) -> Result<String, String> {
         .arg(path)
         .output()
         .map_err(|e| format!("failed running readelf {flag} {}: {e}", path.display()))?;
-    if !out.status.success() {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || has_readelf_error(&stderr) {
         return Err(format!(
             "readelf {flag} {} failed: {}",
             path.display(),
-            String::from_utf8_lossy(&out.stderr)
+            stderr.trim()
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn has_readelf_error(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.contains("Error:") || l.contains("readelf: Error:"))
 }
 
 pub fn cmd_audit_wheel_elf(paths: &[String]) -> Result<(), String> {
@@ -354,6 +372,36 @@ mod tests {
                 .unwrap_err()
                 .contains("CXXABI_1.3.14")
         );
+
+        // Stripped section headers: DT_VERNEED present in dynamic section, but readelf -V empty
+        let verneed_dyn =
+            " 0x000000006ffffffe (VERNEED) 0x1234\n 0x000000006fffffff (VERNEEDNUM) 2\n";
+        assert!(
+            check_elf_metadata(
+                "layerstream/_layerstream.abi3.so",
+                true,
+                verneed_dyn,
+                "\nNo version information found in this file.\n"
+            )
+            .unwrap_err()
+            .contains("DT_VERNEED")
+        );
+        // Genuinely unversioned library (no DT_VERNEED) is still allowed
+        assert!(
+            check_elf_metadata(
+                "layerstream/_backends/libunversioned.so",
+                false,
+                ok_dyn,
+                "\nNo version information found in this file.\n"
+            )
+            .is_ok()
+        );
+
+        // readelf stderr decoding error even with exit status 0
+        assert!(has_readelf_error(
+            "readelf: Error: the dynamic segment offset + size exceeds the size of the file\n"
+        ));
+        assert!(!has_readelf_error(""));
     }
 
     #[test]
