@@ -496,8 +496,8 @@ fn parse_bench_object(obj: &str) -> Result<BenchRecord, String> {
 
 type RecordKey = (String, String, String);
 
-fn load_round_records(round_dir: &Path) -> Result<BTreeMap<RecordKey, BenchRecord>, String> {
-    let mut records = BTreeMap::new();
+fn load_round_records(round_dir: &Path) -> Result<BTreeMap<RecordKey, Vec<BenchRecord>>, String> {
+    let mut records: BTreeMap<RecordKey, Vec<BenchRecord>> = BTreeMap::new();
     let mut paths: Vec<PathBuf> = fs::read_dir(round_dir)
         .map_err(|e| format!("failed to read {}: {e}", round_dir.display()))?
         .filter_map(Result::ok)
@@ -516,7 +516,7 @@ fn load_round_records(round_dir: &Path) -> Result<BTreeMap<RecordKey, BenchRecor
             .map_err(|e| format!("malformed benchmark JSON {}: {e}", path.display()))?;
         for rec in parsed {
             let key = (rec.model.clone(), rec.mode.clone(), rec.workload.clone());
-            records.insert(key, rec);
+            records.entry(key).or_default().push(rec);
         }
     }
     Ok(records)
@@ -525,19 +525,24 @@ fn load_round_records(round_dir: &Path) -> Result<BTreeMap<RecordKey, BenchRecor
 fn extract_graph_splits(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for line in text.lines() {
-        if !line.contains("sched_reserve:") || !line.contains("graph:") {
+        if !line.contains("sched_reserve:")
+            || (!line.contains("graph:") && !line.contains("graph ("))
+        {
             continue;
         }
         if let Some(idx) = line.find("splits") {
             let after = line[idx + "splits".len()..].trim_start();
             if let Some(eq) = after.strip_prefix('=') {
-                let digits: String = eq
-                    .trim_start()
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(n) = digits.parse::<usize>() {
-                    out.push(n);
+                let segment = eq.split(',').next().unwrap_or(eq);
+                for part in segment.split('/') {
+                    let digits: String = part
+                        .trim_start()
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    if let Ok(n) = digits.parse::<usize>() {
+                        out.push(n);
+                    }
                 }
             }
         }
@@ -665,27 +670,41 @@ fn check_pair(
 
     let b_rss = base.and_then(|b| b.peak_rss_mib);
     let c_rss = cand.peak_rss_mib;
-    if let (Some(br), Some(cr)) = (b_rss, c_rss) {
-        let rss_delta = cr - br;
-        if rss_delta > cfg.max_rss_jump_mib {
-            fails.push(format!(
-                "FAIL [{model} {workload}] peak RSS jumped +{rss_delta:.0} MiB ({br:.0} -> {cr:.0} MiB)"
+    match (b_rss, c_rss) {
+        (Some(br), Some(cr)) => {
+            let rss_delta = cr - br;
+            if rss_delta > cfg.max_rss_jump_mib {
+                fails.push(format!(
+                    "FAIL [{model} {workload}] peak RSS jumped +{rss_delta:.0} MiB ({br:.0} -> {cr:.0} MiB)"
+                ));
+            }
+        }
+        (Some(br), None) => {
+            warns.push(format!(
+                "WARN [{model} {workload}] candidate missing peak_rss_mib (baseline {br:.0} MiB)"
             ));
         }
+        _ => {}
     }
 
     if workload == "multi_turn_prefix_reuse" {
         let b_t2_val = base.and_then(|b| b.turn2_ttft_s);
         let c_t2_val = cand.turn2_ttft_s;
-        if let (Some(bt2), Some(ct2)) = (b_t2_val, c_t2_val)
-            && bt2 > 0.0
-        {
-            let ttft_pct = (ct2 / bt2 - 1.0) * 100.0;
-            if ttft_pct > cfg.max_ttft_rise_pct {
+        match (b_t2_val, c_t2_val) {
+            (Some(bt2), Some(ct2)) if bt2 > 0.0 => {
+                let ttft_pct = (ct2 / bt2 - 1.0) * 100.0;
+                if ttft_pct > cfg.max_ttft_rise_pct {
+                    warns.push(format!(
+                        "WARN [{model} {workload}] turn2 TTFT rose {ttft_pct:+.1}% ({bt2:.2}s -> {ct2:.2}s)"
+                    ));
+                }
+            }
+            (Some(bt2), None) => {
                 warns.push(format!(
-                    "WARN [{model} {workload}] turn2 TTFT rose {ttft_pct:+.1}% ({bt2:.2}s -> {ct2:.2}s)"
+                    "WARN [{model} {workload}] candidate missing turn2_ttft_s (baseline {bt2:.3}s)"
                 ));
             }
+            _ => {}
         }
         let b_t2 = b_t2_val.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
         let c_t2 = c_t2_val.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
@@ -706,27 +725,39 @@ fn check_pair(
     let c_j = cand.joules_per_tok;
 
     let mut delta_str = "new".to_string();
-    if let (Some(bt), Some(ct)) = (b_tps, c_tps)
-        && bt > 0.0
-    {
-        let pct = (ct / bt - 1.0) * 100.0;
-        delta_str = format!("{pct:+.1}%");
-        if pct < -cfg.max_tps_drop_pct {
+    match (b_tps, c_tps) {
+        (Some(bt), Some(ct)) if bt > 0.0 => {
+            let pct = (ct / bt - 1.0) * 100.0;
+            delta_str = format!("{pct:+.1}%");
+            if pct < -cfg.max_tps_drop_pct {
+                warns.push(format!(
+                    "WARN [{model} {workload}] decode tok/s dropped {pct:+.1}% ({bt:.3} -> {ct:.3})"
+                ));
+            }
+        }
+        (Some(bt), None) => {
             warns.push(format!(
-                "WARN [{model} {workload}] decode tok/s dropped {pct:+.1}% ({bt:.3} -> {ct:.3})"
+                "WARN [{model} {workload}] candidate missing decode_tok_per_s (baseline {bt:.3})"
             ));
         }
+        _ => {}
     }
 
-    if let (Some(bt), Some(ct)) = (b_ttft, c_ttft)
-        && bt > 0.0
-    {
-        let ttft_pct = (ct / bt - 1.0) * 100.0;
-        if ttft_pct > cfg.max_ttft_rise_pct {
+    match (b_ttft, c_ttft) {
+        (Some(bt), Some(ct)) if bt > 0.0 => {
+            let ttft_pct = (ct / bt - 1.0) * 100.0;
+            if ttft_pct > cfg.max_ttft_rise_pct {
+                warns.push(format!(
+                    "WARN [{model} {workload}] TTFT rose {ttft_pct:+.1}% ({bt:.2}s -> {ct:.2}s)"
+                ));
+            }
+        }
+        (Some(bt), None) => {
             warns.push(format!(
-                "WARN [{model} {workload}] TTFT rose {ttft_pct:+.1}% ({bt:.2}s -> {ct:.2}s)"
+                "WARN [{model} {workload}] candidate missing ttft_s (baseline {bt:.3}s)"
             ));
         }
+        _ => {}
     }
 
     let b_tps_s = b_tps.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
@@ -767,11 +798,33 @@ fn run_check_regressions(
 
     let mut all_warns = Vec::new();
     let mut all_fails = Vec::new();
-    for (key, cand) in &cand_map {
-        let (row, warns, fails) = check_pair(key, base_map.get(key), cand, cfg);
-        println!("{row}");
-        all_warns.extend(warns);
-        all_fails.extend(fails);
+    for (key, cands) in &cand_map {
+        let base_recs = base_map.get(key);
+        if let Some(recs) = base_recs
+            && recs.len() > 1
+        {
+            all_warns.push(format!(
+                "WARN [{} {}] {} duplicate baseline records for key",
+                key.0,
+                key.2,
+                recs.len()
+            ));
+        }
+        if cands.len() > 1 {
+            all_warns.push(format!(
+                "WARN [{} {}] {} duplicate candidate records for key",
+                key.0,
+                key.2,
+                cands.len()
+            ));
+        }
+        let base = base_recs.and_then(|recs| recs.first());
+        for cand in cands {
+            let (row, warns, fails) = check_pair(key, base, cand, cfg);
+            println!("{row}");
+            all_warns.extend(warns);
+            all_fails.extend(fails);
+        }
     }
 
     if let Some(explicit_logs) = logs_dir {
@@ -1494,5 +1547,84 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn parses_paired_graph_splits_retains_duplicates_and_warns_missing_metrics() {
+        assert_eq!(
+            extract_graph_splits(
+                "sched_reserve: graph (pp bs=512, tg bs=1): 128 MiB, splits = 2 / 6, done"
+            ),
+            vec![2, 6]
+        );
+        assert_eq!(
+            extract_graph_splits("sched_reserve: graph: splits = 5"),
+            vec![5]
+        );
+
+        let key = (
+            "OLMoE.gguf".to_string(),
+            "r12".to_string(),
+            "code_edit".to_string(),
+        );
+        let base_rec = BenchRecord {
+            model: "OLMoE.gguf".to_string(),
+            mode: "r12".to_string(),
+            workload: "code_edit".to_string(),
+            decode_tok_per_s: Some(15.0),
+            ttft_s: Some(1.0),
+            turn2_ttft_s: None,
+            ttft_speedup_x: None,
+            peak_rss_mib: Some(4096.0),
+            joules_per_tok: None,
+            swap_delta_mib: Some(0.0),
+            dirty_swap_override: None,
+            using_gpu: None,
+            backend_name: None,
+        };
+        let missing_metric_cand = BenchRecord {
+            decode_tok_per_s: None,
+            ..base_rec.clone()
+        };
+        let (_row, warns, _fails) = check_pair(
+            &key,
+            Some(&base_rec),
+            &missing_metric_cand,
+            &RegressionThresholds::default(),
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("missing decode_tok_per_s")),
+            "{warns:?}"
+        );
+
+        let base_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("xtask_bench_dup_{base_ts}"));
+        let base_dir = tmp.join("base");
+        let cand_dir = tmp.join("cand");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&cand_dir).unwrap();
+
+        fs::write(
+            base_dir.join("base.json"),
+            r#"[{"model":"OLMoE.gguf","mode":"r12","workload":"code_edit","decode_tok_per_s":15.0,"ttft_s":1.0}]"#,
+        )
+        .unwrap();
+        fs::write(
+            cand_dir.join("cand.json"),
+            r#"[
+                {"model":"OLMoE.gguf","mode":"r12","workload":"code_edit","decode_tok_per_s":15.0,"ttft_s":1.0,"swap_delta_mib":128.0},
+                {"model":"OLMoE.gguf","mode":"r12","workload":"code_edit","decode_tok_per_s":15.0,"ttft_s":1.0,"swap_delta_mib":0.0}
+            ]"#,
+        )
+        .unwrap();
+
+        let err =
+            run_check_regressions(&base_dir, &cand_dir, None, &RegressionThresholds::default())
+                .unwrap_err();
+        assert!(err.contains("1 failure"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
