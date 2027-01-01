@@ -996,6 +996,7 @@ async def test_pass2_pr205_enum_literal_detached_cancel_and_async_chat_parity(
 
         assert _schema._coerce_value_for_type(None, _NullableEnum | None) is None
         assert _schema._coerce_value_for_type(None, _NullableEnum | str) is _NullableEnum.NIL
+        assert _schema._coerce_value_for_type(None, _TestColour | str) is None
 
         # Async stream read failure shuts down its dedicated executor before propagating the error.
         class _FailingStream:
