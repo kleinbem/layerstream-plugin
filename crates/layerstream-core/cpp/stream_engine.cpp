@@ -626,7 +626,9 @@ static bool allocate_and_load_resident_buffers(
 ) {
     eng->resident_buf = ggml_backend_buft_alloc_buffer(target_buft, eng->resident_bytes);
     if (!eng->resident_buf) {
-        ls_internal::set_error(err_buf, err_cap, "failed to allocate resident backend buffer");
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "failed to allocate resident backend buffer (%.1f MiB)", static_cast<double>(eng->resident_bytes) / (1024.0 * 1024.0));
+        ls_internal::set_error(err_buf, err_cap, msg);
         return false;
     }
     ggml_backend_buffer_set_usage(eng->resident_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -764,7 +766,9 @@ static bool allocate_streaming_buffers_and_worker(
         for (int s = 0; s < 2; ++s) {
             eng->slot_buf[s] = ggml_backend_buft_alloc_buffer(target_buft, eng->slot_bytes);
             if (!eng->slot_buf[s]) {
-                ls_internal::set_error(err_buf, err_cap, "failed to allocate ping-pong GPU slot buffer");
+                char msg[160];
+                std::snprintf(msg, sizeof(msg), "failed to allocate ping-pong GPU slot buffer (%.1f MiB)", static_cast<double>(eng->slot_bytes) / (1024.0 * 1024.0));
+                ls_internal::set_error(err_buf, err_cap, msg);
                 return false;
             }
             ggml_backend_buffer_set_usage(eng->slot_buf[s], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -804,7 +808,9 @@ static bool allocate_streaming_buffers_and_worker(
         eng->expert_slot_bytes = align_up(std::max<uint64_t>(layout.streamed_moe_max, 4096), 4096);
         eng->expert_slot_buf = ggml_backend_buft_alloc_buffer(target_buft, eng->expert_slot_bytes);
         if (!eng->expert_slot_buf) {
-            ls_internal::set_error(err_buf, err_cap, "failed to allocate MoE expert GPU slot buffer");
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "failed to allocate MoE expert GPU slot buffer (%.1f MiB)", static_cast<double>(eng->expert_slot_bytes) / (1024.0 * 1024.0));
+            ls_internal::set_error(err_buf, err_cap, msg);
             return false;
         }
         ggml_backend_buffer_set_usage(eng->expert_slot_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
