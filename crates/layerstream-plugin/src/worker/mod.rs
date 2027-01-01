@@ -637,4 +637,27 @@ mod tests {
         let parsed: WorkerSpec = serde_json::from_value(val).unwrap();
         assert!(!parsed.allow_slow);
     }
+
+    #[tokio::test]
+    async fn coordinator_metrics_endpoint_reports_isolated_worker_state() -> Result<()> {
+        let coord = mock_coordinator(Duration::from_secs(60), 2);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv_coord = coord.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_with_coordinator(listener, srv_coord).await;
+        });
+
+        let raw = http_get_raw(addr, "/metrics").await?;
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains("text/plain; version=0.0.4"), "{raw}");
+        assert!(raw.contains("layerstream_worker_isolated 1"), "{raw}");
+        assert!(raw.contains("layerstream_model_loaded 0"), "{raw}");
+        assert!(raw.contains("layerstream_models_registered 1"), "{raw}");
+        assert!(coord.worker_pid().is_none());
+
+        coord.shutdown_cleanly().await;
+        srv.abort();
+        Ok(())
+    }
 }

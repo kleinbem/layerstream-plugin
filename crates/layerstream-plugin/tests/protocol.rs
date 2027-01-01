@@ -549,3 +549,283 @@ async fn incompatible_host_protocol_is_rejected() -> Result<()> {
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
     Ok(())
 }
+
+async fn exchange_handling_status(
+    stream: &mut LocalStream,
+    id: u64,
+    payload: proto::envelope::Payload,
+    saw_status: &mut bool,
+) -> Result<proto::envelope::Payload> {
+    write_envelope(
+        stream,
+        &proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: "layerstream-plugin".into(),
+            request_id: id,
+            payload: Some(payload),
+        },
+    )
+    .await?;
+    loop {
+        let response = timeout(Duration::from_secs(15), read_envelope(stream)).await??;
+        if let Some(proto::envelope::Payload::PublishPluginStatusRequest(_)) = response.payload {
+            *saw_status = true;
+            write_envelope(
+                stream,
+                &proto::Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    plugin_id: "layerstream-plugin".into(),
+                    request_id: response.request_id,
+                    payload: Some(proto::envelope::Payload::PublishPluginStatusResponse(
+                        proto::PublishPluginStatusResponse::default(),
+                    )),
+                },
+            )
+            .await?;
+            continue;
+        }
+        assert_eq!(response.request_id, id);
+        return response.payload.context("missing response payload");
+    }
+}
+
+async fn invoke_op(
+    stream: &mut LocalStream,
+    id: u64,
+    op: &str,
+    input: Value,
+    saw_status: &mut bool,
+) -> Result<Value> {
+    let payload = exchange_handling_status(
+        stream,
+        id,
+        proto::envelope::Payload::InvokeServiceRequest(proto::InvokeServiceRequest {
+            kind: proto::ServiceKind::Operation as i32,
+            service_name: op.into(),
+            input_json: input.to_string(),
+            invocation_id: None,
+        }),
+        saw_status,
+    )
+    .await?;
+    let proto::envelope::Payload::InvokeServiceResponse(resp) = payload else {
+        bail!("expected InvokeServiceResponse for {op}, got {payload:?}");
+    };
+    if resp.is_error {
+        bail!("operation {op} returned error: {}", resp.output_json);
+    }
+    let parsed: Value = serde_json::from_str(&resp.output_json)?;
+    Ok(parsed.get("structuredContent").cloned().unwrap_or(parsed))
+}
+
+#[tokio::test]
+async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let active_gguf = cache_dir.join("active.gguf");
+    let stale_gguf = cache_dir.join("stale.gguf");
+    write_minimal_gguf(&active_gguf)?;
+    write_minimal_gguf(&stale_gguf)?;
+
+    let listener = HostListener::bind(dir.path())?;
+    let mut child = plugin_command(&listener)
+        .args([
+            "--no-gpu",
+            "--model",
+            &active_gguf.display().to_string(),
+            "--cache-dir",
+            &cache_dir.display().to_string(),
+        ])
+        .spawn()?;
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
+    let mut saw_status = false;
+
+    let init = exchange_handling_status(
+        &mut stream,
+        1,
+        proto::envelope::Payload::InitializeRequest(proto::InitializeRequest {
+            host_protocol_version: PROTOCOL_VERSION,
+            host_version: "layerstream-ops-test".into(),
+            host_capabilities: vec![mesh_llm_plugin::host_capabilities::PLUGIN_STATUS.into()],
+            ..Default::default()
+        }),
+        &mut saw_status,
+    )
+    .await?;
+    let proto::envelope::Payload::InitializeResponse(init_resp) = init else {
+        bail!("unexpected initialize response: {init:?}");
+    };
+    let manifest = init_resp.manifest.context("missing manifest")?;
+    let web_ui = manifest.web_ui.as_ref().context("missing web_ui")?;
+    assert_eq!(web_ui.pages[0].id, "streaming");
+    assert_eq!(manifest.operations.len(), 8);
+
+    // 1. status (wait briefly for background model registration to finish)
+    let mut req_id = 2u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let st = loop {
+        let cur = invoke_op(&mut stream, req_id, "status", json!({}), &mut saw_status).await?;
+        req_id += 1;
+        if cur["state"] == "idle_0mb_vram" {
+            break cur;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for status state=idle_0mb_vram, last: {cur}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(st["state"], "idle_0mb_vram");
+    assert_eq!(st["models"].as_array().map(Vec::len), Some(1));
+    assert_eq!(st["negotiated_capabilities"]["plugin_status"], true);
+
+    // 2. check
+    let ck = invoke_op(&mut stream, req_id, "check", json!({}), &mut saw_status).await?;
+    req_id += 1;
+    assert_eq!(ck["use_gpu"], false);
+    assert_eq!(ck["models"].as_array().map(Vec::len), Some(1));
+
+    // 3. unload
+    let ul = invoke_op(&mut stream, req_id, "unload", json!({}), &mut saw_status).await?;
+    req_id += 1;
+    assert_eq!(ul["loaded"], false);
+
+    // 4. inspect (valid local file + blank validation error)
+    let insp = invoke_op(
+        &mut stream,
+        req_id,
+        "inspect",
+        json!({ "spec": active_gguf.display().to_string() }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(insp["architecture"], "llama");
+    assert!(
+        insp["summary_line"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("arch=llama")
+    );
+    assert!(
+        invoke_op(
+            &mut stream,
+            req_id,
+            "inspect",
+            json!({ "spec": " " }),
+            &mut saw_status
+        )
+        .await
+        .is_err()
+    );
+    req_id += 1;
+
+    // 5. recommend (blank repo validation error)
+    assert!(
+        invoke_op(
+            &mut stream,
+            req_id,
+            "recommend",
+            json!({ "repo": " " }),
+            &mut saw_status
+        )
+        .await
+        .is_err()
+    );
+    req_id += 1;
+
+    // 6. tune (inspect + invalid mode + dry-run benchmark)
+    let ti = invoke_op(
+        &mut stream,
+        req_id,
+        "tune",
+        json!({ "mode": "inspect" }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(ti["mode"], "inspect");
+    assert!(
+        invoke_op(
+            &mut stream,
+            req_id,
+            "tune",
+            json!({ "mode": "invalid" }),
+            &mut saw_status
+        )
+        .await
+        .is_err()
+    );
+    req_id += 1;
+    let tr = invoke_op(
+        &mut stream,
+        req_id,
+        "tune",
+        json!({ "mode": "run", "no_save": true }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(tr["mode"], "run");
+    assert!(tr["saved_path"].is_null());
+    assert!(tr["profile"].is_object());
+
+    // 7. cache_list & 8. cache_delete (active guard + stale delete)
+    let cl = invoke_op(
+        &mut stream,
+        req_id,
+        "cache_list",
+        json!({}),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(cl["entry_count"], 2);
+    assert!(
+        invoke_op(
+            &mut stream,
+            req_id,
+            "cache_delete",
+            json!({ "relative_path": "active.gguf" }),
+            &mut saw_status,
+        )
+        .await
+        .is_err()
+    );
+    req_id += 1;
+    let cd = invoke_op(
+        &mut stream,
+        req_id,
+        "cache_delete",
+        json!({ "relative_path": "stale.gguf" }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(cd["deleted"], "stale.gguf");
+    assert!(!stale_gguf.exists());
+
+    // Clean shutdown
+    let shutdown = exchange_handling_status(
+        &mut stream,
+        req_id,
+        proto::envelope::Payload::ShutdownRequest(proto::ShutdownRequest {
+            reason: "ipc ops test complete".into(),
+        }),
+        &mut saw_status,
+    )
+    .await?;
+    assert!(matches!(
+        shutdown,
+        proto::envelope::Payload::ShutdownResponse(_)
+    ));
+    drop(stream);
+
+    let exit = timeout(Duration::from_secs(10), child.wait()).await??;
+    assert!(exit.success(), "plugin exited with {exit}");
+    assert!(
+        saw_status,
+        "expected at least one PublishPluginStatusRequest"
+    );
+    Ok(())
+}

@@ -122,6 +122,7 @@ pub struct WorkerCoordinator {
     shutdown_tx: watch::Sender<bool>,
     pub(crate) worker: Arc<AsyncMutex<Option<RunningWorker>>>,
     pub(crate) loaded: Arc<AtomicBool>,
+    requests_total: Arc<AtomicU64>,
     admission: Arc<Semaphore>,
     pub(crate) activity: Arc<CoordinatorActivity>,
     worker_exe: Arc<PathBuf>,
@@ -154,6 +155,7 @@ impl WorkerCoordinator {
             shutdown_tx,
             worker: worker.clone(),
             loaded: loaded.clone(),
+            requests_total: Arc::new(AtomicU64::new(0)),
             admission: Arc::new(Semaphore::new(max_queued)),
             activity: Arc::new(CoordinatorActivity {
                 in_flight: AtomicUsize::new(0),
@@ -172,6 +174,21 @@ impl WorkerCoordinator {
 
     pub fn is_loaded(&self) -> bool {
         self.loaded.load(Ordering::SeqCst)
+    }
+
+    pub fn requests_total(&self) -> u64 {
+        self.requests_total.load(Ordering::Relaxed)
+    }
+
+    pub fn worker_pid(&self) -> Option<u32> {
+        self.worker
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(RunningWorker::pid))
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
     }
 
     pub fn model_count(&self) -> usize {
@@ -238,6 +255,7 @@ impl WorkerCoordinator {
             .try_acquire_owned()
             .map_err(|_| anyhow!("layerstream request queue is full"))?;
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
         Ok(CoordinatorPermit {
             activity: self.activity.clone(),
             _permit: permit,

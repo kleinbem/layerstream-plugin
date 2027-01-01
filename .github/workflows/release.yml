@@ -24,6 +24,65 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-web-ui:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.cuda_wheels_only) }}
+    name: Verify Web UI bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate dispatch version format
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$INPUT_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Release tag '$INPUT_VERSION' must match vX.Y.Z"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version != '' && format('refs/tags/{0}', inputs.version) || github.ref }}
+          persist-credentials: false
+
+      - name: Require checked-out tag commit to match event SHA
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '')
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Verify tag matches web-ui/package.json version
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '')
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_ver="${TAG_NAME#v}"
+          web_ver=$(node -p "require('./web-ui/package.json').version")
+          echo "tag=${tag_ver} web-ui/package.json=${web_ver}"
+          test "$tag_ver" = "$web_ver"
+
+      - name: Audit, check, test, and verify bundle parity
+        working-directory: web-ui
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm run check
+          npm test
+          npm run build
+          git diff --exit-code ../bundle/register-mesh-plugin-ui.js
+
   build:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.cuda_wheels_only) }}
     permissions:
@@ -93,7 +152,8 @@ jobs:
           py_cuda_ver=$(awk -F'"' '/^version =/{print $2; exit}' bindings/python-cuda13/pyproject.toml)
           node_cargo_ver=$(awk -F'"' '/^version =/{print $2; exit}' bindings/node/Cargo.toml)
           node_pkg_ver=$(awk -F'"' '/"version"[[:space:]]*:/{print $4; exit}' bindings/node/package.json)
-          echo "tag=${tag_ver} Cargo=${cargo_ver} plugin=${plugin_ver} py=${py_proj_ver} py_cuda=${py_cuda_ver} node=${node_pkg_ver}"
+          web_ui_pkg_ver=$(awk -F'"' '/"version"[[:space:]]*:/{print $4; exit}' web-ui/package.json)
+          echo "tag=${tag_ver} Cargo=${cargo_ver} plugin=${plugin_ver} py=${py_proj_ver} py_cuda=${py_cuda_ver} node=${node_pkg_ver} web_ui=${web_ui_pkg_ver}"
           test "$tag_ver" = "$cargo_ver"
           test "$tag_ver" = "$plugin_ver"
           test "$tag_ver" = "$py_cargo_ver"
@@ -101,6 +161,7 @@ jobs:
           test "$tag_ver" = "$py_cuda_ver"
           test "$tag_ver" = "$node_cargo_ver"
           test "$tag_ver" = "$node_pkg_ver"
+          test "$tag_ver" = "$web_ui_pkg_ver"
 
       - name: Checkout pinned llama.cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,6 +245,8 @@ jobs:
           cp README.md "$root/README.md"
           cp LICENSE "$root/LICENSE"
           cp -r licenses "$root/licenses"
+          cp -r bundle "$root/bundle"
+          cp -r skills "$root/skills"
           tar czf "${stable}.tar.gz" -C "$stable" layerstream
           cp "${stable}.tar.gz" "${versioned}.tar.gz"
           sha256sum "${stable}.tar.gz" > "${stable}.tar.gz.sha256"
@@ -191,6 +254,8 @@ jobs:
           mkdir -p smoke-extract
           tar xzf "${stable}.tar.gz" -C smoke-extract
           test -f smoke-extract/layerstream/plugin-manifest.json
+          test -f smoke-extract/layerstream/bundle/register-mesh-plugin-ui.js
+          test -f smoke-extract/layerstream/skills/layerstream/SKILL.md
           ./smoke-extract/layerstream/layerstream --help
           ./smoke-extract/layerstream/layerstream --print-package-manifest > /dev/null
 
@@ -212,6 +277,8 @@ jobs:
           Copy-Item README.md "$root\README.md"
           Copy-Item LICENSE "$root\LICENSE"
           Copy-Item -Recurse licenses "$root\licenses"
+          Copy-Item -Recurse bundle "$root\bundle"
+          Copy-Item -Recurse skills "$root\skills"
           Compress-Archive -Path "$root" -DestinationPath "$stable.zip" -Force
           Copy-Item "$stable.zip" "$versioned.zip" -Force
           $hash = (Get-FileHash "$stable.zip" -Algorithm SHA256).Hash.ToLower()
@@ -219,6 +286,8 @@ jobs:
           "$hash  $versioned.zip" | Out-File -Encoding ascii "$versioned.zip.sha256"
           Expand-Archive -Path "$stable.zip" -DestinationPath "smoke-extract" -Force
           if (-not (Test-Path "smoke-extract\layerstream\plugin-manifest.json")) { throw "missing plugin-manifest.json" }
+          if (-not (Test-Path "smoke-extract\layerstream\bundle\register-mesh-plugin-ui.js")) { throw "missing bundle/register-mesh-plugin-ui.js" }
+          if (-not (Test-Path "smoke-extract\layerstream\skills\layerstream\SKILL.md")) { throw "missing skills/layerstream/SKILL.md" }
           .\smoke-extract\layerstream\layerstream.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\smoke-extract\layerstream\layerstream.exe --print-package-manifest | Out-Null
@@ -676,6 +745,7 @@ jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '' && !inputs.cuda_wheels_only)
     needs:
+      - verify-web-ui
       - build
       - build-wheels
       - build-cuda-wheel

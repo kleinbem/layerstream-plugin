@@ -1,0 +1,211 @@
+{
+  "manifest_ops": [
+    "status",
+    "check",
+    "unload",
+    "inspect",
+    "recommend",
+    "tune",
+    "cache_list",
+    "cache_delete"
+  ],
+  "status": {
+    "plugin_name": "layerstream",
+    "version": "0.7.0",
+    "endpoint_url": "http://127.0.0.1:41234/v1",
+    "state": "idle_0mb_vram",
+    "loaded": false,
+    "worker_isolated": true,
+    "worker_pid": null,
+    "loading_status": null,
+    "loading_error": null,
+    "idle_timeout_secs": 60,
+    "vram_budget_auto": true,
+    "vram_budget_mb": 0,
+    "kv_cache_type": "q8_0",
+    "prefer_direct_io": true,
+    "io_threads": 4,
+    "cache_dir": "/home/user/.cache/layerstream/models",
+    "hardware_profile": {
+      "label": "edge-unified-cuda-nvme",
+      "memory_tier": "edge",
+      "topology": "unified",
+      "storage": "nvme",
+      "backend": "cuda",
+      "recommended_n_batch": 256,
+      "recommended_io_threads": 4,
+      "recommended_cpu_embeddings": true,
+      "recommended_stream_head": true
+    },
+    "tuned_profile_loaded": true,
+    "tuned_profile": {
+      "schema_version": 1,
+      "fingerprint": "edge-unified-cuda-nvme-01234567",
+      "hardware_label": "edge-unified-cuda-nvme",
+      "best_n_batch": 256,
+      "best_io_threads": 4,
+      "best_prefer_direct_io": true,
+      "measured_mib_per_s": 3200.0,
+      "candidates": [
+        {
+          "prefer_direct_io": true,
+          "io_threads": 4,
+          "direct_io_active": true,
+          "measured_mib_per_s": 3200.0,
+          "elapsed_ms": 10,
+          "cache_influenced": false
+        }
+      ]
+    },
+    "models": [
+      {
+        "id": "qwen2.5-14b-q4_k_m",
+        "path": "/home/user/.cache/layerstream/models/qwen2.5-14b-q4_k_m.gguf",
+        "architecture": "qwen2",
+        "n_layers": 48,
+        "context_length": 32768,
+        "file_bytes": 8988115328,
+        "file_gib": 8.37,
+        "has_draft": true
+      }
+    ],
+    "telemetry": {
+      "requests_total": 12,
+      "last_model_id": "qwen2.5-14b-q4_k_m",
+      "last_prompt_tokens": 128,
+      "last_completion_tokens": 64,
+      "last_elapsed_secs": 5.0,
+      "last_decode_tok_s": 12.8,
+      "last_io_mib_s": 3150.0,
+      "last_resident_layers": 18,
+      "last_total_layers": 48,
+      "last_finish_reason": "stop",
+      "last_updated_unix_secs": 1760000000
+    },
+    "negotiated_capabilities": {
+      "model_assets": true,
+      "plugin_status": true
+    }
+  },
+  "check": {
+    "use_gpu": true,
+    "gpu_free_mib": 6144,
+    "gpu_total_mib": 8192,
+    "cache_dir": "/home/user/.cache/layerstream/models",
+    "cache_storage_mib_s": 3200.0,
+    "hardware_profile": {
+      "label": "edge-unified-cuda-nvme",
+      "memory_tier": "edge",
+      "topology": "unified",
+      "storage": "nvme",
+      "backend": "cuda",
+      "recommended_n_batch": 256,
+      "recommended_io_threads": 4,
+      "recommended_cpu_embeddings": true,
+      "recommended_stream_head": true
+    },
+    "hardware_fingerprint": "edge-unified-cuda-nvme-01234567",
+    "tuned_profile_loaded": true,
+    "models": [
+      {
+        "id": "qwen2.5-14b-q4_k_m",
+        "path": "/home/user/.cache/layerstream/models/qwen2.5-14b-q4_k_m.gguf",
+        "size_gib": 8.37,
+        "fits_in_vram": false,
+        "storage_mib_s": 3200.0,
+        "direct_io": true,
+        "est_base_tps": 0.62,
+        "verdict": "ok",
+        "warning": null
+      }
+    ]
+  },
+  "unload": {
+    "unloaded": true,
+    "loaded": false,
+    "worker_isolated": true
+  },
+  "recommend": {
+    "repo_id": "Qwen/Qwen2.5-14B-Instruct-GGUF",
+    "revision": "main",
+    "free_vram_gib": 6.0,
+    "storage_mib_s": 3200.0,
+    "draft_enabled": true,
+    "header_peek": "arch=qwen2 | layers=48 | ctx=32768",
+    "candidates": [
+      {
+        "candidate": {
+          "primary_file": "qwen2.5-14b-instruct-q4_k_m.gguf",
+          "quant": "Q4_K_M",
+          "total_bytes": 8988115328,
+          "shard_count": 1
+        },
+        "hf_uri": "hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m.gguf",
+        "verdict": "Hybrid Stream",
+        "pinned_pct": 38,
+        "est_load_s": 2.8,
+        "est_tps_low": 1.4,
+        "est_tps_high": 3.1,
+        "recommended": true,
+        "score": 85
+      }
+    ]
+  },
+  "tune": {
+    "mode": "inspect",
+    "hardware_profile": {
+      "label": "edge-unified-cuda-nvme",
+      "memory_tier": "edge",
+      "topology": "unified",
+      "storage": "nvme",
+      "backend": "cuda",
+      "recommended_n_batch": 256,
+      "recommended_io_threads": 4,
+      "recommended_cpu_embeddings": true,
+      "recommended_stream_head": true
+    },
+    "hardware_fingerprint": "edge-unified-cuda-nvme-01234567",
+    "tuning_dir": "/home/user/.config/layerstream/tuning",
+    "saved_path": null,
+    "profile": {
+      "schema_version": 1,
+      "fingerprint": "edge-unified-cuda-nvme-01234567",
+      "hardware_label": "edge-unified-cuda-nvme",
+      "best_n_batch": 256,
+      "best_io_threads": 4,
+      "best_prefer_direct_io": true,
+      "measured_mib_per_s": 3200.0,
+      "candidates": [
+        {
+          "prefer_direct_io": true,
+          "io_threads": 4,
+          "direct_io_active": true,
+          "measured_mib_per_s": 3200.0,
+          "elapsed_ms": 10,
+          "cache_influenced": false
+        }
+      ]
+    }
+  },
+  "cache_list": {
+    "cache_dir": "/home/user/.cache/layerstream/models",
+    "total_bytes": 8988115328,
+    "total_gib": 8.37,
+    "entry_count": 1,
+    "entries": [
+      {
+        "relative_path": "Qwen--Qwen2.5-14B-Instruct-GGUF@main/qwen2.5-14b-instruct-q4_k_m.gguf",
+        "filename": "qwen2.5-14b-instruct-q4_k_m.gguf",
+        "size_bytes": 8988115328,
+        "size_gib": 8.37,
+        "modified_unix_secs": 1760000000,
+        "active": true
+      }
+    ]
+  },
+  "cache_delete": {
+    "deleted": "old--model@main/stale.gguf",
+    "freed_bytes": 4294967296,
+    "freed_gib": 4.0
+  }
+}

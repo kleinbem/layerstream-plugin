@@ -1,17 +1,28 @@
-//! Native Mesh-LLM plugin adapter hosting `layerstream-server` on an ephemeral
+//! Native Mesh-LLM v3 plugin adapter hosting `layerstream-server` on an ephemeral
 //! loopback port (0 MB VRAM/UMA and 0 MB GPU driver context while idle via
-//! on-demand worker isolation, or opt-in `--in-process` mode).
+//! on-demand worker isolation, or opt-in `--in-process` mode), plus typed operations,
+//! `config_schema`, `plugin_status.v1`, and the Svelte 5 Web UI bundle manifest.
+
+pub mod args;
+pub mod cache;
+#[cfg(test)]
+mod contract_fixtures_test;
+pub mod manifest;
+mod ops;
+mod telemetry;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use layerstream_server::{AppState, ModelRegistry, ServerConfig, serve_with_state};
+use layerstream_server::{
+    AppState, InferenceTelemetry, ModelRegistry, ServerConfig, serve_with_state,
+};
 use mesh_llm_plugin::models::ASSET_CAPABILITY;
 use mesh_llm_plugin::{
     PROTOCOL_VERSION, PluginError, PluginMetadata, PluginRuntime, PluginStartupPolicy,
-    SimplePlugin, capability, plugin_server_info,
+    SimplePlugin, host_capabilities, plugin_server_info,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
@@ -21,9 +32,13 @@ use crate::config::DeferredPullPlan;
 use crate::managed_models::{ManagedModelPlan, prepare_managed_models};
 use crate::worker::{WorkerCoordinator, serve_with_coordinator};
 
+use args::NegotiatedCaps;
+use manifest::build_manifest;
+use ops::build_operation_router;
+use telemetry::{StatusPublisherHandle, spawn_status_publisher};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PLUGIN_NAME: &str = "layerstream";
-const ENDPOINT_ID: &str = "layerstream";
 
 #[derive(Debug, Clone)]
 pub struct ManagedStartupConfig {
@@ -55,6 +70,41 @@ pub enum BackendHandle {
 }
 
 impl BackendHandle {
+    pub(crate) fn is_isolated(&self) -> bool {
+        matches!(self, Self::Isolated(_))
+    }
+
+    pub(crate) fn config(&self) -> &ServerConfig {
+        match self {
+            Self::Isolated(c) => c.config(),
+            Self::InProcess(s) => &s.config,
+        }
+    }
+
+    pub(crate) fn worker_pid(&self) -> Option<u32> {
+        match self {
+            Self::Isolated(c) => c.worker_pid(),
+            Self::InProcess(_) => None,
+        }
+    }
+
+    pub(crate) fn telemetry_snapshot(&self) -> InferenceTelemetry {
+        match self {
+            Self::Isolated(c) => InferenceTelemetry {
+                requests_total: c.requests_total(),
+                ..InferenceTelemetry::default()
+            },
+            Self::InProcess(s) => s.telemetry_snapshot(),
+        }
+    }
+
+    pub(crate) async fn evict_now(&self) -> bool {
+        match self {
+            Self::Isolated(c) => c.evict_now().await,
+            Self::InProcess(s) => s.residency.evict_now().await,
+        }
+    }
+
     fn model_count(&self) -> usize {
         match self {
             Self::Isolated(c) => c.model_count(),
@@ -122,12 +172,7 @@ impl BackendHandle {
 /// Serialize the static packaged `PluginManifest` JSON for `mesh-llm` command-plugin probing
 /// (`--print-package-manifest`) and `plugin-manifest.json` release packaging.
 pub fn package_manifest_json() -> Result<String> {
-    let manifest = mesh_llm_plugin::plugin_manifest()
-        .item(capability("endpoint:inference"))
-        .item(capability("endpoint:inference/openai_compatible"))
-        .item(capability("backend:layerstream"))
-        .item(capability("backend:ssd-layer-streaming"))
-        .build();
+    let manifest = build_manifest(DEFAULT_PLUGIN_NAME, None);
     mesh_llm_plugin::package_manifest_json(&manifest)
 }
 
@@ -143,49 +188,66 @@ pub fn build_plugin(
     shutdown_rx_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     server_handle_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
     prep_handle_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
+    status_pub_handle: StatusPublisherHandle,
     deferred_pull: Option<DeferredPullPlan>,
     managed_startup: ManagedStartupConfig,
 ) -> SimplePlugin {
-    let plugin_name =
-        std::env::var("MESH_LLM_PLUGIN_NAME").unwrap_or_else(|_| DEFAULT_PLUGIN_NAME.to_string());
+    let plugin_name = std::env::var("MESH_LLM_PLUGIN_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PLUGIN_NAME.to_string());
+
+    let manifest = build_manifest(&plugin_name, Some(&endpoint_base));
+    let capabilities = manifest.capabilities.clone();
+    let metadata = PluginMetadata::new(
+        plugin_name.clone(),
+        VERSION,
+        plugin_server_info(
+            plugin_name.clone(),
+            VERSION,
+            "Layerstream GGUF NVMe Streaming Provider",
+            "Runs oversized dense & MoE GGUF models via GPU layer streaming with 0 MB idle model weights.",
+            Some(
+                "Configure [[models]] with provider = \"layerstream\" (uses mesh-llm's shared \
+                 Hugging Face cache via model_assets.v1), or pass args such as \
+                 [\"--model\", \"hf://org/repo:model.gguf\"].",
+            ),
+        ),
+    )
+    .with_startup_policy(PluginStartupPolicy::Any)
+    .with_capabilities(capabilities)
+    .with_manifest(manifest);
+
+    let cache_dir = deferred_pull
+        .as_ref()
+        .map(|p| p.cache_root.clone())
+        .unwrap_or_else(|| managed_startup.cache_root.clone());
+    let caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
+    let router = build_operation_router(
+        plugin_name,
+        endpoint_base.clone(),
+        state.clone(),
+        cache_dir,
+        caps.clone(),
+    );
+
     let startup_state = state.clone();
     let health_state = state;
     let health_handle = server_handle_slot.clone();
+    let health_endpoint = endpoint_base.clone();
     let deferred_slot = Arc::new(Mutex::new(deferred_pull));
     let has_managed_models = !managed_startup.plans.is_empty();
     let managed_config_error = managed_startup.config_error.clone();
     let managed_slot = Arc::new(Mutex::new(Some(managed_startup)));
+    let init_caps = caps;
 
-    mesh_llm_plugin::plugin! {
-        metadata: PluginMetadata::new(
-            plugin_name.clone(),
-            VERSION,
-            plugin_server_info(
-                plugin_name,
-                VERSION,
-                "Layerstream GGUF NVMe Streaming Provider",
-                "Runs oversized dense & MoE GGUF models via GPU layer streaming with 0 MB idle model weights.",
-                Some(
-                    "Configure [[models]] with provider = \"layerstream\" (uses mesh-llm's shared \
-                     Hugging Face cache via model_assets.v1), or pass args such as \
-                     [\"--model\", \"hf://org/repo:model.gguf\"].",
-                ),
-            ),
-        ),
-        startup_policy: PluginStartupPolicy::Any,
-        provides: [
-            capability("endpoint:inference"),
-            capability("endpoint:inference/openai_compatible"),
-            capability("backend:layerstream"),
-            capability("backend:ssd-layer-streaming"),
-        ],
-        inference: [
-            mesh_llm_plugin::inference::provider(ENDPOINT_ID, endpoint_base.clone()),
-        ],
-        health: move |_context| {
+    SimplePlugin::new(metadata)
+        .with_operation_router(router)
+        .with_health(move |_context| {
             let health_state = health_state.clone();
             let health_handle = health_handle.clone();
-            let endpoint_base = endpoint_base.clone();
+            let endpoint_base = health_endpoint.clone();
             Box::pin(async move {
                 if let Some(handle) = health_handle.lock().await.as_ref()
                     && handle.is_finished()
@@ -212,8 +274,43 @@ pub fn build_plugin(
                     health_state.model_count()
                 ))
             })
-        },
-        on_initialized: move |context| {
+        })
+        .on_initialize(move |request, _| {
+            let managed_config_error = managed_config_error.clone();
+            let init_caps = init_caps.clone();
+            Box::pin(async move {
+                if request.host_protocol_version != PROTOCOL_VERSION {
+                    return Err(PluginError::startup_disabled(format!(
+                        "incompatible Mesh plugin protocol: host={}, plugin={PROTOCOL_VERSION}",
+                        request.host_protocol_version
+                    )));
+                }
+                if let Some(err) = managed_config_error {
+                    return Err(PluginError::startup_disabled(format!(
+                        "invalid managed model configuration: {err}"
+                    )));
+                }
+                if !has_cli_model_sources && !has_managed_models {
+                    return Err(PluginError::startup_disabled(
+                        "no models configured; configure [[models]] with provider = \"layerstream\", \
+                         or pass --model <GGUF_OR_HF> / --models-dir <DIR>",
+                    ));
+                }
+                let has_cap = |c: &str| request.host_capabilities.iter().any(|hc| hc == c);
+                let supports_assets = has_cap(ASSET_CAPABILITY);
+                if has_managed_models && !supports_assets {
+                    return Err(PluginError::startup_disabled(format!(
+                        "managed models require host capability {ASSET_CAPABILITY}; \
+                         upgrade mesh-llm or pass --model/--models-dir"
+                    )));
+                }
+                let mut guard = init_caps.lock().await;
+                guard.model_assets = supports_assets;
+                guard.plugin_status = has_cap(host_capabilities::PLUGIN_STATUS);
+                Ok(())
+            })
+        })
+        .on_initialized(move |context| {
             let startup_state = startup_state.clone();
             let listener_slot = listener_slot.clone();
             let shutdown_rx_slot = shutdown_rx_slot.clone();
@@ -221,8 +318,21 @@ pub fn build_plugin(
             let prep_handle_slot = prep_handle_slot.clone();
             let deferred_slot = deferred_slot.clone();
             let managed_slot = managed_slot.clone();
+            let status_pub_handle = status_pub_handle.clone();
+            let endpoint_base = endpoint_base.clone();
             let owned_ctx = context.owned();
             Box::pin(async move {
+                if owned_ctx.host_supports(host_capabilities::PLUGIN_STATUS) {
+                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                    let pub_handle = spawn_status_publisher(
+                        owned_ctx.clone(),
+                        startup_state.clone(),
+                        endpoint_base,
+                        stop_rx,
+                    );
+                    status_pub_handle.install(stop_tx, pub_handle).await;
+                }
+
                 let Some(listener) = listener_slot.lock().await.take() else {
                     return Ok(());
                 };
@@ -244,13 +354,10 @@ pub fn build_plugin(
                             "preparing {} host-managed model(s) via {ASSET_CAPABILITY}",
                             managed.plans.len()
                         ),
-                        (Some(cli_plan), None) => {
-                            if cli_plan.models.is_empty() {
-                                "preparing models from directory".to_string()
-                            } else {
-                                format!("preparing {} model(s)", cli_plan.models.len())
-                            }
-                        }
+                        (Some(cli_plan), None) => format!(
+                            "pulling {} model(s) from Hugging Face",
+                            cli_plan.models.len()
+                        ),
                         (None, None) => unreachable!(),
                     };
                     startup_state.set_loading_status(Some(initial_status));
@@ -329,42 +436,7 @@ pub fn build_plugin(
                 }
                 Ok(())
             })
-        },
-    }
-    .on_initialize(move |request, _| {
-        let managed_config_error = managed_config_error.clone();
-        Box::pin(async move {
-            if request.host_protocol_version != PROTOCOL_VERSION {
-                return Err(PluginError::startup_disabled(format!(
-                    "incompatible Mesh plugin protocol: host={}, plugin={PROTOCOL_VERSION}",
-                    request.host_protocol_version
-                )));
-            }
-            if let Some(err) = managed_config_error {
-                return Err(PluginError::startup_disabled(format!(
-                    "invalid managed model configuration: {err}"
-                )));
-            }
-            if !has_cli_model_sources && !has_managed_models {
-                return Err(PluginError::startup_disabled(
-                    "no models configured; configure [[models]] with provider = \"layerstream\", \
-                     or pass --model <GGUF_OR_HF> / --models-dir <DIR>",
-                ));
-            }
-            if has_managed_models
-                && !request
-                    .host_capabilities
-                    .iter()
-                    .any(|cap| cap == ASSET_CAPABILITY)
-            {
-                return Err(PluginError::startup_disabled(format!(
-                    "managed models require host capability {ASSET_CAPABILITY}; \
-                     upgrade mesh-llm or pass --model/--models-dir"
-                )));
-            }
-            Ok(())
         })
-    })
 }
 
 pub async fn run_mesh_plugin(
@@ -390,6 +462,7 @@ pub async fn run_mesh_plugin(
     let shutdown_rx_slot = Arc::new(Mutex::new(Some(shutdown_rx)));
     let server_handle_slot = Arc::new(Mutex::new(None));
     let prep_handle_slot = Arc::new(Mutex::new(None));
+    let status_pub_handle = StatusPublisherHandle::default();
 
     let plugin = build_plugin(
         endpoint_base,
@@ -399,6 +472,7 @@ pub async fn run_mesh_plugin(
         shutdown_rx_slot,
         server_handle_slot.clone(),
         prep_handle_slot.clone(),
+        status_pub_handle.clone(),
         deferred_pull,
         managed_startup,
     );
@@ -408,6 +482,7 @@ pub async fn run_mesh_plugin(
         _ = shutdown_signal() => Ok(()),
     };
 
+    status_pub_handle.shutdown().await;
     if let Some(prep_handle) = prep_handle_slot.lock().await.take() {
         prep_handle.abort();
     }
@@ -437,68 +512,4 @@ pub(crate) async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use layerstream_core::KvCacheType;
-    use layerstream_server::ModelRegistry;
-    use mesh_llm_plugin::Plugin;
-
-    use super::*;
-
-    #[test]
-    fn manifest_registers_managed_openai_compatible_provider() {
-        let cfg = ServerConfig {
-            registry: ModelRegistry::default(),
-            n_ctx: 512,
-            n_batch: 128,
-            n_threads: 2,
-            resident_layers: Some(0),
-            vram_budget_bytes: 0,
-            vram_budget_auto: false,
-            kv_cache_type: KvCacheType::Q8_0,
-            use_gpu: false,
-            allow_slow: false,
-            prefer_direct_io: true,
-            cpu_embeddings: false,
-            cpu_head: false,
-            stream_head: false,
-            moe_active_streaming: true,
-            io_threads: None,
-            expert_cache_bytes: None,
-            idle_timeout: Duration::ZERO,
-            enable_ngram_speculation: true,
-            max_draft_tokens: 8,
-            max_queued_requests: 4,
-        };
-        let plugin = build_plugin(
-            "http://127.0.0.1:1/v1".to_string(),
-            BackendHandle::InProcess(AppState::new(cfg)),
-            true,
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            None,
-            ManagedStartupConfig::default(),
-        );
-        let manifest = plugin.manifest().unwrap();
-        assert_eq!(manifest.endpoints.len(), 1);
-        assert!(manifest.endpoints[0].managed_by_plugin);
-        assert_eq!(
-            manifest.endpoints[0].protocol.as_deref(),
-            Some("openai_compatible")
-        );
-    }
-
-    #[test]
-    fn package_manifest_json_serializes_valid_object() {
-        let raw = package_manifest_json().expect("serialize package manifest");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&raw).expect("valid package manifest json");
-        assert!(parsed.is_object(), "expected JSON object, got {parsed}");
-    }
 }

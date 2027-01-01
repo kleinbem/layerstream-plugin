@@ -277,9 +277,10 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
     let py_cuda_ver = read_manifest_version(root, "bindings/python-cuda13/pyproject.toml", false)?;
     let node_cargo_ver = read_manifest_version(root, "bindings/node/Cargo.toml", false)?;
     let node_pkg_ver = read_manifest_version(root, "bindings/node/package.json", true)?;
+    let web_ui_pkg_ver = read_manifest_version(root, "web-ui/package.json", true)?;
 
     println!(
-        "Cargo={cargo_ver} plugin={plugin_ver} py={py_proj_ver} py_cuda={py_cuda_ver} node={node_pkg_ver}"
+        "Cargo={cargo_ver} plugin={plugin_ver} py={py_proj_ver} py_cuda={py_cuda_ver} node={node_pkg_ver} web_ui={web_ui_pkg_ver}"
     );
     let checks = [
         ("plugin.toml", &plugin_ver),
@@ -288,6 +289,7 @@ fn cmd_check_versions(root: &Path) -> Result<(), String> {
         ("bindings/python-cuda13/pyproject.toml", &py_cuda_ver),
         ("bindings/node/Cargo.toml", &node_cargo_ver),
         ("bindings/node/package.json", &node_pkg_ver),
+        ("web-ui/package.json", &web_ui_pkg_ver),
     ];
     for (name, ver) in checks {
         if *ver != cargo_ver {
@@ -304,7 +306,7 @@ fn cmd_check_loc(root: &Path) -> Result<(), String> {
     let git_out = Command::new("git")
         .current_dir(root)
         .args([
-            "ls-files", "-z", "*.rs", "*.cpp", "*.hpp", "*.py", "*.js", "*.ts",
+            "ls-files", "-z", "*.rs", "*.cpp", "*.hpp", "*.py", "*.js", "*.ts", "*.svelte",
         ])
         .output();
     let files: Vec<String> = match git_out {
@@ -325,6 +327,7 @@ fn cmd_check_loc(root: &Path) -> Result<(), String> {
                     "glob:**/*.py",
                     "glob:**/*.js",
                     "glob:**/*.ts",
+                    "glob:**/*.svelte",
                 ])
                 .output()
                 .map_err(|e| format!("git ls-files and jj file list failed: {e}"))?;
@@ -340,6 +343,10 @@ fn cmd_check_loc(root: &Path) -> Result<(), String> {
     };
     let mut bad = Vec::new();
     for rel in &files {
+        // Compiled Vite Web UI bundle is a generated artifact, not hand-written source.
+        if rel.starts_with("bundle/") {
+            continue;
+        }
         let path = root.join(rel);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -474,9 +481,8 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
         pending_writes.push((p, updated));
     }
 
-    // Update `"version": "<ver>"` in bindings/node/package.json
-    {
-        let rel = "bindings/node/package.json";
+    // Update `"version": "<ver>"` in Node & Web UI package.json manifests
+    for rel in ["bindings/node/package.json", "web-ui/package.json"] {
         let p = root.join(rel);
         let text = fs::read_to_string(&p).map_err(|e| format!("read {rel}: {e}"))?;
         let updated = replace_line_prefix(&text, "  \"version\": \"", "\"", ver)

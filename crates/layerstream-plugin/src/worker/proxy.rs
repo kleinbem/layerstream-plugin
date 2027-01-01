@@ -15,7 +15,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use layerstream_server::{
-    MAX_REQUEST_BODY_BYTES, WORKER_TOKEN_HEADER, api_error, models_list_json, with_api_key_auth,
+    InferenceTelemetry, MAX_REQUEST_BODY_BYTES, WORKER_TOKEN_HEADER, api_error,
+    format_prometheus_metrics, models_list_json, with_api_key_auth,
 };
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,12 +30,32 @@ use super::coordinator::{
 fn build_coordinator_router(state: WorkerCoordinator) -> Router {
     Router::new()
         .route("/health", get(coord_health))
+        .route("/metrics", get(coord_metrics))
         .route("/v1/models", get(coord_list_models))
         .route("/v1/unload", post(coord_unload))
         .route("/v1/chat/completions", post(coord_proxy_inference))
         .route("/v1/completions", post(coord_proxy_inference))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
+}
+
+async fn coord_metrics(State(state): State<WorkerCoordinator>) -> impl IntoResponse {
+    let body = format_prometheus_metrics(
+        state.is_loaded(),
+        state.model_count(),
+        true,
+        &InferenceTelemetry {
+            requests_total: state.requests_total(),
+            ..InferenceTelemetry::default()
+        },
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 fn build_coordinator_router_with_api_key(

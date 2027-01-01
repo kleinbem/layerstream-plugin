@@ -246,6 +246,7 @@ pub(crate) async fn chat_completions(
                     return;
                 }
 
+                let t0 = std::time::Instant::now();
                 let mut tag_parser = StreamTagParser::new();
                 let res = pair.target.generate_stream_with_cancel(
                     &prompt,
@@ -301,6 +302,12 @@ pub(crate) async fn chat_completions(
                         if summary.finish_reason == "cancelled" {
                             false
                         } else {
+                            state_load.record_inference(
+                                &model_bg,
+                                &summary,
+                                t0.elapsed(),
+                                &pair.target,
+                            );
                             let flushed_ok = if !expects_json {
                                 let flushed: Vec<_> = if allow_tool_calls {
                                     tag_parser.flush()
@@ -418,6 +425,7 @@ pub(crate) async fn chat_completions(
             let pair = lease.get_or_load(&residency_key(&entry), || state_bg.load_pair(&entry))?;
             let prompt = pair.target.apply_chat_template(&messages, true)?;
             let mut raw_output = String::new();
+            let t0 = std::time::Instant::now();
             let summary = pair.target.generate_stream_with_cancel(
                 &prompt,
                 &opts,
@@ -431,6 +439,9 @@ pub(crate) async fn chat_completions(
                     true
                 },
             )?;
+            if summary.finish_reason != "cancelled" {
+                state_bg.record_inference(&entry.id, &summary, t0.elapsed(), &pair.target);
+            }
             Ok((raw_output, summary))
         },
     )

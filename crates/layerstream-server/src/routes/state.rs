@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use layerstream_core::{DraftModelProposer, EngineConfig, KvCacheType, Residency, StreamEngine};
+use layerstream_core::{
+    DraftModelProposer, EngineConfig, GenerateSummary, KvCacheType, Residency, StreamEngine,
+};
 use parking_lot::{Mutex as StdMutex, RwLock};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::registry::{ModelEntry, ModelRegistry};
 
@@ -133,6 +135,65 @@ pub struct LoadedPair {
     pub draft: Option<DraftModelProposer>,
 }
 
+/// Snapshot of cumulative request count and most recent completed inference metrics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InferenceTelemetry {
+    pub requests_total: u64,
+    pub last_model_id: Option<String>,
+    pub last_prompt_tokens: usize,
+    pub last_completion_tokens: usize,
+    pub last_elapsed_secs: f64,
+    pub last_decode_tok_s: f64,
+    pub last_io_mib_s: f64,
+    pub last_resident_layers: u32,
+    pub last_total_layers: u32,
+    pub last_finish_reason: Option<String>,
+    pub last_updated_unix_secs: Option<u64>,
+}
+
+/// Formats LayerStream runtime gauges/counters in Prometheus text exposition format (`0.0.4`).
+pub fn format_prometheus_metrics(
+    loaded: bool,
+    models_registered: usize,
+    worker_isolated: bool,
+    telemetry: &InferenceTelemetry,
+) -> String {
+    format!(
+        "# HELP layerstream_model_loaded Whether a model/worker is currently resident (1) or at 0 MB idle VRAM (0).\n\
+         # TYPE layerstream_model_loaded gauge\n\
+         layerstream_model_loaded {}\n\
+         # HELP layerstream_models_registered Number of models currently registered.\n\
+         # TYPE layerstream_models_registered gauge\n\
+         layerstream_models_registered {}\n\
+         # HELP layerstream_worker_isolated Whether isolated GPU worker mode is active (1) or in-process (0).\n\
+         # TYPE layerstream_worker_isolated gauge\n\
+         layerstream_worker_isolated {}\n\
+         # HELP layerstream_requests_total Total completed inference requests served.\n\
+         # TYPE layerstream_requests_total counter\n\
+         layerstream_requests_total {}\n\
+         # HELP layerstream_last_decode_tok_s Tokens per second of the most recent completed generation.\n\
+         # TYPE layerstream_last_decode_tok_s gauge\n\
+         layerstream_last_decode_tok_s {:.4}\n\
+         # HELP layerstream_last_io_mib_s Sustained NVMe streaming throughput (MiB/s) of the loaded engine.\n\
+         # TYPE layerstream_last_io_mib_s gauge\n\
+         layerstream_last_io_mib_s {:.2}\n\
+         # HELP layerstream_resident_layers GPU-resident layers in the most recent loaded engine.\n\
+         # TYPE layerstream_resident_layers gauge\n\
+         layerstream_resident_layers {}\n\
+         # HELP layerstream_total_layers Total transformer layers in the most recent loaded engine.\n\
+         # TYPE layerstream_total_layers gauge\n\
+         layerstream_total_layers {}\n",
+        u8::from(loaded),
+        models_registered,
+        u8::from(worker_isolated),
+        telemetry.requests_total,
+        telemetry.last_decode_tok_s,
+        telemetry.last_io_mib_s,
+        telemetry.last_resident_layers,
+        telemetry.last_total_layers,
+    )
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
@@ -142,6 +203,7 @@ pub struct AppState {
     pub shutdown: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
+    telemetry: Arc<StdMutex<InferenceTelemetry>>,
 }
 
 impl AppState {
@@ -160,7 +222,72 @@ impl AppState {
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             active_cancel: Arc::new(StdMutex::new(None)),
+            telemetry: Arc::new(StdMutex::new(InferenceTelemetry::default())),
         }
+    }
+
+    pub fn telemetry_snapshot(&self) -> InferenceTelemetry {
+        self.telemetry.lock().clone()
+    }
+
+    pub(crate) fn record_inference(
+        &self,
+        model_id: &str,
+        summary: &GenerateSummary,
+        elapsed: Duration,
+        engine: &StreamEngine,
+    ) {
+        let eng_stats = engine.stats();
+        let io = engine.io_stats();
+        let io_mib_s = if io.pread_us > 0 {
+            (io.bytes_read as f64 / (1024.0 * 1024.0)) / (io.pread_us as f64 / 1_000_000.0)
+        } else {
+            0.0
+        };
+        self.record_inference_metrics(
+            model_id,
+            summary.prompt_tokens,
+            summary.completion_tokens,
+            elapsed.as_secs_f64(),
+            io_mib_s,
+            eng_stats.resident_layers,
+            eng_stats.n_layers,
+            &summary.finish_reason,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper records flat telemetry snapshot fields"
+    )]
+    pub(crate) fn record_inference_metrics(
+        &self,
+        model_id: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        elapsed_secs: f64,
+        io_mib_s: f64,
+        resident_layers: u32,
+        total_layers: u32,
+        finish_reason: &str,
+    ) {
+        let decode_tok_s = if elapsed_secs > 1e-6 && completion_tokens > 0 {
+            completion_tokens as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+        let mut t = self.telemetry.lock();
+        t.requests_total = t.requests_total.saturating_add(1);
+        t.last_model_id = Some(model_id.to_string());
+        t.last_prompt_tokens = prompt_tokens;
+        t.last_completion_tokens = completion_tokens;
+        t.last_elapsed_secs = elapsed_secs;
+        t.last_decode_tok_s = decode_tok_s;
+        t.last_io_mib_s = io_mib_s;
+        t.last_resident_layers = resident_layers;
+        t.last_total_layers = total_layers;
+        t.last_finish_reason = Some(finish_reason.to_string());
+        t.last_updated_unix_secs = Some(unix_now());
     }
 
     pub fn request_shutdown(&self) {
