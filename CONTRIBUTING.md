@@ -54,10 +54,11 @@ cargo xtask test-rust
 - Rust formatting (`cargo fmt --check`), Python linting/typing (`ruff`,
   `pyright`), Node linting (`biome`), and Nix formatting (`nix fmt -- --ci`).
 
-If you touch the Mesh-LLM Web UI (`web-ui/`):
+If you touch the Mesh-LLM Web UI (`web-ui/`), run the Web UI checks and commit
+the rebuilt `bundle/register-mesh-plugin-ui.js`:
 
 ```bash
-(cd web-ui && npm ci && npm run check && npm test && npm run build)
+(cd web-ui && npm ci && npm audit --audit-level=high && npm run check && npm test && npm run build)
 ```
 
 To test a local binary + Web UI bundle inside a live `mesh-llm` console, package a preview tarball containing `layerstream`, `plugin.toml`, `plugin-manifest.json` (`./layerstream --print-package-manifest`), `bundle/`, and `skills/` and install it with:
@@ -130,6 +131,8 @@ and [`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml)
 ## Pull Requests
 
 - Fork the repository and open a pull request against `main`.
+- First-time fork pull requests require maintainer approval before GitHub Actions
+  runs.
 - Pull requests are squash-merged, so the PR title becomes the commit subject
   on `main`. Keep PRs focused on one logical change with tests covering new or
   fixed behavior.
