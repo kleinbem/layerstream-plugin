@@ -427,6 +427,8 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
         return Err(format!("invalid semver: {ver}"));
     }
 
+    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
+
     let toml_files = [
         "Cargo.toml",
         "plugin.toml",
@@ -438,19 +440,14 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
     for rel in toml_files {
         let p = root.join(rel);
         let text = fs::read_to_string(&p).map_err(|e| format!("read {rel}: {e}"))?;
-        let updated = replace_line_prefix(&text, "version = \"", "\"", ver)
+        let mut updated = replace_line_prefix(&text, "version = \"", "\"", ver)
             .ok_or_else(|| format!("version line not found in {rel}"))?;
-        fs::write(&p, updated).map_err(|e| format!("write {rel}: {e}"))?;
-    }
-
-    // Update pinned `layerstream-cuda13==<ver>` in bindings/python/pyproject.toml
-    {
-        let rel = "bindings/python/pyproject.toml";
-        let p = root.join(rel);
-        let text = fs::read_to_string(&p).map_err(|e| format!("read {rel}: {e}"))?;
-        let updated = replace_substring_delimited(&text, "layerstream-cuda13==", ver)
-            .ok_or_else(|| format!("layerstream-cuda13 pin not found in {rel}"))?;
-        fs::write(&p, updated).map_err(|e| format!("write {rel}: {e}"))?;
+        if rel == "bindings/python/pyproject.toml" {
+            // Update pinned `layerstream-cuda13==<ver>` in the same in-memory buffer
+            updated = replace_substring_delimited(&updated, "layerstream-cuda13==", ver)
+                .ok_or_else(|| format!("layerstream-cuda13 pin not found in {rel}"))?;
+        }
+        pending_writes.push((p, updated));
     }
 
     // Update internal path-dependency version in crates/hf-gguf/Cargo.toml
@@ -464,7 +461,7 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
             ver,
         )
         .ok_or_else(|| format!("gguf-direct-io path-dep version not found in {rel}"))?;
-        fs::write(&p, updated).map_err(|e| format!("write {rel}: {e}"))?;
+        pending_writes.push((p, updated));
     }
 
     // Update `__version__ = "<ver>"` in python-cuda13
@@ -474,7 +471,7 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
         let text = fs::read_to_string(&p).map_err(|e| format!("read {rel}: {e}"))?;
         let updated = replace_line_prefix(&text, "__version__ = \"", "\"", ver)
             .ok_or_else(|| format!("__version__ not found in {rel}"))?;
-        fs::write(&p, updated).map_err(|e| format!("write {rel}: {e}"))?;
+        pending_writes.push((p, updated));
     }
 
     // Update `"version": "<ver>"` in bindings/node/package.json
@@ -484,7 +481,11 @@ fn cmd_bump(root: &Path, ver: &str) -> Result<(), String> {
         let text = fs::read_to_string(&p).map_err(|e| format!("read {rel}: {e}"))?;
         let updated = replace_line_prefix(&text, "  \"version\": \"", "\"", ver)
             .ok_or_else(|| format!("version field not found in {rel}"))?;
-        fs::write(&p, updated).map_err(|e| format!("write {rel}: {e}"))?;
+        pending_writes.push((p, updated));
+    }
+
+    for (p, updated) in pending_writes {
+        fs::write(&p, updated).map_err(|e| format!("write {}: {e}", p.display()))?;
     }
 
     for subdir in [".", "bindings/python", "bindings/node"] {
@@ -609,7 +610,7 @@ fn cmd_coverage_cpp(root: &Path) -> Result<(), String> {
         r#"export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/layerstream-cpp-cov}"
 export LAYERSTREAM_CPP_COVERAGE=1
 find "$CARGO_TARGET_DIR" -name "*.gcda" -delete 2>/dev/null || true
-chrt --idle 0 ionice -c3 cargo test --locked --target x86_64-unknown-linux-gnu -p layerstream-core -j 4 -- --test-threads 1
+chrt --idle 0 ionice -c3 cargo test --locked -p layerstream-core -j 4 -- --test-threads 1
 python3 - <<'PY'
 import os, subprocess, pathlib, json
 root = pathlib.Path(os.environ["CARGO_TARGET_DIR"])

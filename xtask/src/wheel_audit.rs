@@ -36,7 +36,7 @@ fn extract_bracketed_after(line: &str, marker: &str) -> Option<String> {
     let rest = &line[idx + marker.len()..];
     let open = rest.find('[')?;
     let after = &rest[open + 1..];
-    let close = after.find(']')?;
+    let close = after.rfind(']')?;
     Some(after[..close].to_string())
 }
 
@@ -104,6 +104,14 @@ pub fn check_elf_metadata(
                     "ERROR: forbidden build path '{bad}' in RUNPATH of {member}: {rp}"
                 ));
             }
+        }
+    }
+
+    for lib in &needed {
+        if lib.contains('/') {
+            return Err(format!(
+                "ERROR: path-bearing DT_NEEDED entry in {member}: {lib}"
+            ));
         }
     }
 
@@ -285,6 +293,7 @@ fn run_readelf(flag: &str, path: &Path) -> Result<String, String> {
     let out = Command::new("readelf")
         .arg(flag)
         .arg(path)
+        .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("failed running readelf {flag} {}: {e}", path.display()))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -436,5 +445,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_elf_metadata_rejects_path_bearing_dt_needed() {
+        let dyn_path_needed = "\
+ 0x0000000000000001 (NEEDED)             Shared library: [/tmp/build/libdependency.so]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+";
+        let err = check_elf_metadata(
+            "layerstream/_layerstream.abi3.so",
+            false,
+            dyn_path_needed,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.contains("path-bearing DT_NEEDED"), "{err}");
+
+        let dyn_bracket_path = "\
+ 0x0000000000000001 (NEEDED)             Shared library: [libgood]bad/path.so]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+";
+        let err_bracket = check_elf_metadata(
+            "layerstream/_layerstream.abi3.so",
+            false,
+            dyn_bracket_path,
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            err_bracket.contains("path-bearing DT_NEEDED"),
+            "{err_bracket}"
+        );
     }
 }
