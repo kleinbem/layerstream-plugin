@@ -345,7 +345,9 @@ impl StreamEngine {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
-            bail!("failed to create layerstream engine: {msg}");
+            let enriched =
+                enrich_engine_create_error(msg, cfg.use_gpu, Self::probe_gpu_memory(cfg.use_gpu));
+            bail!("failed to create layerstream engine: {enriched}");
         };
 
         let engine = Self {
@@ -821,6 +823,27 @@ pub fn effective_mtp_draft_cap(
     }
 }
 
+fn enrich_engine_create_error(raw: String, use_gpu: bool, gpu_mem: Option<(u64, u64)>) -> String {
+    if !raw.starts_with("failed to allocate ") {
+        return raw;
+    }
+    if use_gpu {
+        if let Some((free_bytes, total_bytes)) = gpu_mem {
+            let free_mib = free_bytes / (1024 * 1024);
+            let total_mib = total_bytes / (1024 * 1024);
+            return format!(
+                "{raw}: insufficient free GPU memory (~{free_mib} MiB free of {total_mib} MiB); \
+                 free GPU memory, reduce --ctx-size, or select a smaller model"
+            );
+        }
+        return format!(
+            "{raw}: insufficient free GPU/unified memory; \
+             free GPU memory, reduce --ctx-size, or select a smaller model"
+        );
+    }
+    format!("{raw}: insufficient host memory; reduce --ctx-size or select a smaller model")
+}
+
 mod callbacks;
 use callbacks::{
     Utf8PieceAssembler, rust_load_layer_direct_cb, rust_load_slices_cb, rust_load_tensors_cb,
@@ -861,5 +884,41 @@ mod mtp_guard_tests {
         // Explicit ceiling that cannot accommodate the draft fails closed.
         assert!(resolve_target_vram_budget(GIB, false, 2 * GIB).is_err());
         assert!(resolve_target_vram_budget(GIB, false, GIB).is_err());
+    }
+
+    #[test]
+    fn enrich_engine_create_error_adds_actionable_gpu_and_host_memory_guidance() {
+        const MIB: u64 = 1024 * 1024;
+        let with_probe = enrich_engine_create_error(
+            "failed to allocate resident backend buffer (608.6 MiB)".to_string(),
+            true,
+            Some((477 * MIB, 7414 * MIB)),
+        );
+        assert!(with_probe.contains("608.6 MiB"), "{with_probe}");
+        assert!(
+            with_probe.contains("~477 MiB free of 7414 MiB"),
+            "{with_probe}"
+        );
+        assert!(with_probe.contains("reduce --ctx-size"), "{with_probe}");
+
+        let no_probe = enrich_engine_create_error(
+            "failed to allocate ping-pong GPU slot buffer (128.0 MiB)".to_string(),
+            true,
+            None,
+        );
+        assert!(
+            no_probe.contains("insufficient free GPU/unified memory"),
+            "{no_probe}"
+        );
+
+        let cpu_oom = enrich_engine_create_error(
+            "failed to allocate CPU resident backend buffer".to_string(),
+            false,
+            None,
+        );
+        assert!(cpu_oom.contains("insufficient host memory"), "{cpu_oom}");
+
+        let other = enrich_engine_create_error("invalid gguf header".to_string(), true, None);
+        assert_eq!(other, "invalid gguf header");
     }
 }
