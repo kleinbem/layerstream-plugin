@@ -36,5 +36,7 @@ Out-of-core GGUF layer-streaming inference provider (`endpoint:inference/openai_
 | HF quant recommendation | `recommend` | `layerstream recommend <repo> --json` |
 | Storage I/O profile & benchmark | `tune` | `layerstream tune --json` |
 | Cached GGUF inventory & cleanup | `cache_list`, `cache_delete` | `$XDG_CACHE_HOME/layerstream/models` |
+| Download HF GGUF into cache | `pull` | `layerstream pull <hf://...>` |
+| Quick inference smoke test | `smoke_test` | `POST /v1/chat/completions` |
 
 Use `layerstream <subcommand> --help` for full CLI flags rather than guessing flag names.

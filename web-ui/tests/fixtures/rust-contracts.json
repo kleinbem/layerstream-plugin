@@ -7,7 +7,9 @@
     "recommend",
     "tune",
     "cache_list",
-    "cache_delete"
+    "cache_delete",
+    "pull",
+    "smoke_test"
   ],
   "status": {
     "plugin_name": "layerstream",
@@ -209,5 +211,24 @@
     "deleted": "old--model@main/stale.gguf",
     "freed_bytes": 4294967296,
     "freed_gib": 4.0
+  },
+  "pull": {
+    "spec": "hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m.gguf",
+    "local_path": "/home/user/.cache/layerstream/models/Qwen--Qwen2.5-14B-Instruct-GGUF@main/qwen2.5-14b-instruct-q4_k_m.gguf",
+    "shard_count": 1,
+    "total_bytes": 8988115328,
+    "total_gib": 8.37
+  },
+  "smoke_test": {
+    "model": "qwen2.5-14b-q4_k_m",
+    "reply": "Hello! LayerStream is streaming cleanly.",
+    "prompt_tokens": 18,
+    "completion_tokens": 9,
+    "finish_reason": "stop",
+    "elapsed_secs": 0.72,
+    "decode_tok_s": 12.5,
+    "io_mib_s": 3150.0,
+    "resident_layers": 18,
+    "total_layers": 48
   }
 }

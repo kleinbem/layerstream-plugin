@@ -8,6 +8,7 @@
     formatUnixTime,
     metricsUrlFromEndpoint,
     type CheckResponse,
+    type SmokeTestResponse,
     type StatusResponse,
   } from "../lib/api";
   import type { UiViewMode } from "../lib/view-mode";
@@ -15,20 +16,62 @@
   let {
     status,
     check,
+    smokeTest,
     viewMode,
     busyOp,
     onUnload,
     onRunCheck,
+    onRunSmokeTest,
     onCopySnippet,
   }: {
     status: StatusResponse | null;
     check: CheckResponse | null;
+    smokeTest: SmokeTestResponse | null;
     viewMode: UiViewMode;
     busyOp: string | null;
     onUnload: () => void;
     onRunCheck: () => void;
+    onRunSmokeTest: (args: {
+      model?: string;
+      prompt: string;
+      max_tokens: number;
+      temperature: number;
+    }) => void;
     onCopySnippet: (label: string, text: string) => void;
   } = $props();
+
+  let selectedModel = $state("");
+  let smokePrompt = $state("Say hello in one short sentence.");
+  let smokeMaxTokens = $state<number | null>(32);
+  let smokeTemperature = $state<number | null>(0);
+
+  const effectiveModel = $derived.by<string>(() => {
+    const models = status?.models ?? [];
+    if (selectedModel && models.some((m) => m.id === selectedModel)) {
+      return selectedModel;
+    }
+    return models[0]?.id ?? "";
+  });
+
+  function submitSmokeTest(event: SubmitEvent): void {
+    event.preventDefault();
+    const prompt = smokePrompt.trim();
+    if (!prompt || !effectiveModel) return;
+    const maxTokens =
+      typeof smokeMaxTokens === "number" && Number.isFinite(smokeMaxTokens)
+        ? Math.min(256, Math.max(1, Math.trunc(smokeMaxTokens)))
+        : 32;
+    const temperature =
+      typeof smokeTemperature === "number" && Number.isFinite(smokeTemperature)
+        ? Math.min(2, Math.max(0, smokeTemperature))
+        : 0;
+    onRunSmokeTest({
+      model: effectiveModel,
+      prompt,
+      max_tokens: maxTokens,
+      temperature,
+    });
+  }
 
   const gpuUsedPct = $derived.by<number | null>(() => {
     if (!check || check.gpu_total_mib == null || check.gpu_total_mib <= 0 || check.gpu_free_mib == null) {
@@ -117,6 +160,86 @@
         </div>
       {/if}
     </section>
+
+    {#if status.models.length > 0}
+      <section class="panel" aria-label="Quick inference smoke test">
+        <div class="panel-hdr">
+          <div>
+            <h2>Quick Inference Smoke Test</h2>
+            <p class="sub">
+              Send a short prompt to a registered model to verify streaming inference and populate live telemetry.
+            </p>
+          </div>
+          {#if smokeTest}
+            <span class="pill good">{smokeTest.decode_tok_s.toFixed(1)} tok/s</span>
+          {/if}
+        </div>
+
+        <form class="smoke-form" onsubmit={submitSmokeTest}>
+          <div class="smoke-row">
+            <label class="field model-field">
+              <span>Model</span>
+              <select
+                value={effectiveModel}
+                onchange={(e) => (selectedModel = e.currentTarget.value)}
+              >
+                {#each status.models as m (m.id)}
+                  <option value={m.id}>{m.id}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="field num-field">
+              <span>Max Tokens</span>
+              <input type="number" min="1" max="256" step="1" bind:value={smokeMaxTokens} />
+            </label>
+            <label class="field num-field">
+              <span>Temp</span>
+              <input type="number" min="0" max="2" step="0.1" bind:value={smokeTemperature} />
+            </label>
+          </div>
+          <div class="smoke-prompt-row">
+            <input
+              type="text"
+              aria-label="Smoke test prompt"
+              placeholder="Say hello in one short sentence."
+              bind:value={smokePrompt}
+              required
+            />
+            <button
+              type="submit"
+              class="btn primary"
+              disabled={busyOp !== null || !smokePrompt.trim() || !effectiveModel}
+            >
+              {busyOp === "Smoke test" ? "Generating…" : "Run Smoke Test"}
+            </button>
+          </div>
+        </form>
+
+        {#if smokeTest}
+          <div class="smoke-result">
+            <div class="smoke-meta">
+              <span class="pill neutral">{smokeTest.model}</span>
+              <span class="pill neutral">
+                {smokeTest.prompt_tokens} in / {smokeTest.completion_tokens} out tok
+              </span>
+              <span class="pill neutral">{smokeTest.elapsed_secs.toFixed(2)}s</span>
+              {#if smokeTest.io_mib_s > 0}
+                <span class="pill neutral">{formatSpeed(smokeTest.io_mib_s)}</span>
+              {/if}
+              {#if smokeTest.total_layers > 0}
+                <span class="pill neutral">
+                  {smokeTest.resident_layers}/{smokeTest.total_layers} layers pinned
+                </span>
+              {/if}
+              {#if smokeTest.finish_reason}
+                <span class="pill neutral">finish: {smokeTest.finish_reason}</span>
+              {/if}
+            </div>
+            <pre class="smoke-reply">{smokeTest.reply || "(empty response)"}</pre>
+          </div>
+        {/if}
+      </section>
+    {/if}
   {/if}
 
   {#if check}
@@ -454,5 +577,71 @@
     font-size: 0.85rem;
     margin: 2px 0 0;
     word-break: break-all;
+  }
+  .smoke-form {
+    display: grid;
+    gap: 10px;
+  }
+  .smoke-row {
+    align-items: end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .smoke-prompt-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .smoke-prompt-row input {
+    flex: 1 1 280px;
+  }
+  .field {
+    display: grid;
+    font-size: 0.85rem;
+    gap: 4px;
+  }
+  .model-field {
+    flex: 2 1 220px;
+  }
+  .num-field {
+    flex: 0 1 110px;
+  }
+  input[type="text"],
+  input[type="number"],
+  select {
+    background: var(--ls-panel-strong);
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius);
+    color: var(--ls-fg);
+    font: inherit;
+    font-size: 0.85rem;
+    min-width: 0;
+    padding: 6px 10px;
+  }
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--ls-accent);
+    outline-offset: 2px;
+  }
+  .smoke-result {
+    display: grid;
+    gap: 8px;
+  }
+  .smoke-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .smoke-reply {
+    background: var(--ls-panel-strong);
+    border: 1px solid var(--ls-border-soft);
+    border-radius: var(--ls-radius);
+    font-family: inherit;
+    font-size: 0.85rem;
+    margin: 0;
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 </style>

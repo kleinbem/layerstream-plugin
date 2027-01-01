@@ -2,7 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, header};
+use hyper_util::rt::TokioIo;
 use layerstream_core::{
     HardwareProfile, ProfileOverride, StreamEngine, TunedProfile, default_tuning_dir,
     hardware_fingerprint, hf, probe_dir_storage_mib_per_s, probe_storage_mib_per_s,
@@ -14,19 +19,24 @@ use layerstream_server::{
 use mesh_llm_plugin::{OperationRouter, PluginError, json_schema_operation};
 use parking_lot::RwLock as StdRwLock;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use super::BackendHandle;
 use super::VERSION;
 use super::args::{
     CacheDeleteOpArgs, CheckModelVerdict, CheckResponse, EmptyArgs, HardwareProfileSummary,
-    InspectOpArgs, ModelStatusEntry, NegotiatedCaps, RecommendOpArgs, RecommendResponse,
-    StatusResponse, TuneMode, TuneOpArgs, TuneResponse, UnloadResponse, trim_non_blank,
+    InspectOpArgs, ModelStatusEntry, NegotiatedCaps, PullOpArgs, PullResponse, RecommendOpArgs,
+    RecommendResponse, SmokeTestOpArgs, SmokeTestResponse, StatusResponse, TuneMode, TuneOpArgs,
+    TuneResponse, UnloadResponse, trim_non_blank,
 };
 use super::cache::{delete_cached_model, list_cached_models};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const MAX_SMOKE_PROMPT_CHARS: usize = 4096;
+const MAX_SMOKE_TOKENS: u32 = 256;
+const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Collects every on-disk GGUF file required by currently registered models, including
 /// primary weights, every shard of split GGUFs, and optional speculative draft models.
@@ -165,6 +175,7 @@ pub(super) fn build_operation_router(
 
     // 1. status
     {
+        let endpoint_url = endpoint_url.clone();
         let state = state.clone();
         let cache_dir = cache_dir.clone();
         let profile_override = profile_override.clone();
@@ -559,6 +570,8 @@ pub(super) fn build_operation_router(
 
     // 8. cache_delete
     {
+        let state = state.clone();
+        let cache_dir = cache_dir.clone();
         router.add_json::<CacheDeleteOpArgs, Value, _>(
             json_schema_operation::<CacheDeleteOpArgs>(
                 "cache_delete",
@@ -582,5 +595,273 @@ pub(super) fn build_operation_router(
         );
     }
 
+    // 9. pull
+    {
+        router.add_json::<PullOpArgs, Value, _>(
+            json_schema_operation::<PullOpArgs>(
+                "pull",
+                "Download and verify a Hugging Face GGUF model (and all sibling shards) into cache_dir.",
+            ),
+            move |args, _ctx| {
+                let cache_dir = cache_dir.read().clone();
+                Box::pin(async move {
+                    let spec = args.spec.trim().to_string();
+                    if !spec.starts_with("hf://") {
+                        return Err(PluginError::invalid_params(
+                            "spec must be a Hugging Face URI starting with 'hf://'",
+                        ));
+                    }
+                    hf::HfSpec::parse(&spec)
+                        .map_err(|e| PluginError::invalid_params(format!("{e:#}")))?;
+
+                    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<PullResponse> {
+                        let local_path = hf::ensure_hf_downloaded(&spec, &cache_dir)?;
+                        let (shard_count, total_bytes) = measure_downloaded_shards(&local_path);
+                        Ok(PullResponse {
+                            spec,
+                            local_path: local_path.display().to_string(),
+                            shard_count,
+                            total_bytes,
+                            total_gib: total_bytes as f64 / BYTES_PER_GIB,
+                        })
+                    })
+                    .await
+                    .map_err(|e| PluginError::internal(format!("pull join failed: {e}")))?
+                    .map_err(|e| PluginError::internal(format!("{e:#}")))?;
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    // 10. smoke_test
+    {
+        router.add_json::<SmokeTestOpArgs, Value, _>(
+            json_schema_operation::<SmokeTestOpArgs>(
+                "smoke_test",
+                "Run a bounded chat-completion smoke test against a registered model and return the reply alongside live decode tok/s and streaming I/O telemetry.",
+            ),
+            move |args, _ctx| {
+                let endpoint_url = endpoint_url.clone();
+                let state = state.clone();
+                Box::pin(async move {
+                    let prompt = args.prompt.trim().to_string();
+                    if prompt.is_empty() {
+                        return Err(PluginError::invalid_params("prompt must not be empty"));
+                    }
+                    if prompt.chars().count() > MAX_SMOKE_PROMPT_CHARS {
+                        return Err(PluginError::invalid_params(format!(
+                            "prompt exceeds maximum length of {MAX_SMOKE_PROMPT_CHARS} characters"
+                        )));
+                    }
+                    let max_tokens = args.max_tokens.unwrap_or(32).clamp(1, MAX_SMOKE_TOKENS);
+                    let temperature = args.temperature.unwrap_or(0.0);
+                    if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+                        return Err(PluginError::invalid_params(
+                            "temperature must be between 0.0 and 2.0",
+                        ));
+                    }
+
+                    let registry = state.registry_snapshot();
+                    let requested = trim_non_blank(args.model);
+                    let model_id = match requested {
+                        Some(id) => {
+                            if registry.get(&id).is_none() {
+                                return Err(PluginError::invalid_params(format!(
+                                    "model '{id}' is not registered"
+                                )));
+                            }
+                            id
+                        }
+                        None => registry
+                            .list()
+                            .first()
+                            .map(|m| m.id.clone())
+                            .ok_or_else(|| {
+                                PluginError::invalid_params(
+                                    "no models are registered for smoke_test",
+                                )
+                            })?,
+                    };
+
+                    let resp = run_loopback_smoke_test(
+                        &endpoint_url,
+                        &state,
+                        &model_id,
+                        &prompt,
+                        max_tokens,
+                        temperature,
+                    )
+                    .await
+                    .map_err(|e| PluginError::internal(format!("{e:#}")))?;
+
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
     router
+}
+
+fn measure_downloaded_shards(primary: &Path) -> (usize, u64) {
+    let Some(parent) = primary.parent() else {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        return (1, len);
+    };
+    let Some(fname) = primary.file_name().and_then(|s| s.to_str()) else {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        return (1, len);
+    };
+    let expanded = hf::expand_gguf_shard_filename(fname);
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for shard in expanded {
+        if let Ok(meta) = std::fs::metadata(parent.join(shard)) {
+            count += 1;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    if count == 0 {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        (1, len)
+    } else {
+        (count, total)
+    }
+}
+
+fn parse_loopback_host_port(endpoint_url: &str) -> anyhow::Result<String> {
+    let rest = endpoint_url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("endpoint_url must use http:// loopback"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if !(host_port.starts_with("127.0.0.1:") || host_port.starts_with("[::1]:")) {
+        anyhow::bail!("refusing non-loopback smoke_test endpoint '{host_port}'");
+    }
+    Ok(host_port.to_string())
+}
+
+async fn run_loopback_smoke_test(
+    endpoint_url: &str,
+    state: &BackendHandle,
+    model_id: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f32,
+) -> anyhow::Result<SmokeTestResponse> {
+    let host_port = parse_loopback_host_port(endpoint_url)?;
+    let started = Instant::now();
+    let payload = serde_json::to_vec(&json!({
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": false
+    }))?;
+
+    let (status_code, body_bytes) = tokio::time::timeout(SMOKE_TEST_TIMEOUT, async move {
+        let stream = TcpStream::connect(&host_port).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::HOST, &host_port)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(payload)))?;
+        let res = sender.send_request(req).await?;
+        let status = res.status();
+        let body = res.into_body().collect().await?.to_bytes();
+        Ok::<_, anyhow::Error>((status, body))
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "smoke_test timed out after {}s",
+            SMOKE_TEST_TIMEOUT.as_secs()
+        )
+    })??;
+
+    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(
+        |_| json!({ "error": { "message": String::from_utf8_lossy(&body_bytes).to_string() } }),
+    );
+    if !status_code.is_success() {
+        let msg = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("inference request failed");
+        anyhow::bail!("HTTP {}: {msg}", status_code.as_u16());
+    }
+
+    let reply = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let finish_reason = parsed
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let prompt_tokens = parsed
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = parsed
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let telemetry = state.telemetry_snapshot();
+    let decode_tok_s = if telemetry.last_decode_tok_s > 0.0 {
+        telemetry.last_decode_tok_s
+    } else if elapsed_secs > 0.0 && completion_tokens > 0 {
+        completion_tokens as f64 / elapsed_secs
+    } else {
+        0.0
+    };
+
+    Ok(SmokeTestResponse {
+        model: model_id.to_string(),
+        reply,
+        prompt_tokens,
+        completion_tokens,
+        finish_reason,
+        elapsed_secs,
+        decode_tok_s,
+        io_mib_s: telemetry.last_io_mib_s,
+        resident_layers: telemetry.last_resident_layers,
+        total_layers: telemetry.last_total_layers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{measure_downloaded_shards, parse_loopback_host_port};
+
+    #[test]
+    fn loopback_endpoint_parser_rejects_remote_hosts() {
+        assert_eq!(
+            parse_loopback_host_port("http://127.0.0.1:41234/v1").unwrap(),
+            "127.0.0.1:41234"
+        );
+        assert_eq!(
+            parse_loopback_host_port("http://[::1]:41234/v1").unwrap(),
+            "[::1]:41234"
+        );
+        assert!(parse_loopback_host_port("https://127.0.0.1:41234/v1").is_err());
+        assert!(parse_loopback_host_port("http://example.com:80/v1").is_err());
+    }
+
+    #[test]
+    fn measure_downloaded_shards_sums_multipart_ggufs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = dir.path().join("model-00001-of-00002.gguf");
+        let s2 = dir.path().join("model-00002-of-00002.gguf");
+        std::fs::write(&s1, vec![0u8; 1024]).unwrap();
+        std::fs::write(&s2, vec![0u8; 2048]).unwrap();
+        assert_eq!(measure_downloaded_shards(&s1), (2, 3072));
+    }
 }

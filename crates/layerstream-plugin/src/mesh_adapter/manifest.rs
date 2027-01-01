@@ -8,7 +8,10 @@ use mesh_llm_plugin::{
 };
 use serde_json::json;
 
-use super::args::{CacheDeleteOpArgs, EmptyArgs, InspectOpArgs, RecommendOpArgs, TuneOpArgs};
+use super::args::{
+    CacheDeleteOpArgs, EmptyArgs, InspectOpArgs, PullOpArgs, RecommendOpArgs, SmokeTestOpArgs,
+    TuneOpArgs,
+};
 
 pub const ENDPOINT_ID: &str = "layerstream";
 
@@ -141,6 +144,14 @@ pub fn build_manifest(plugin_name: &str, endpoint_base: Option<&str>) -> proto::
         .item(operation::<CacheDeleteOpArgs>(
             "cache_delete",
             "Safely delete a cached GGUF file strictly inside cache_dir (refuses traversal or active registered models) to reclaim NVMe space.",
+        ))
+        .item(operation::<PullOpArgs>(
+            "pull",
+            "Download and verify a Hugging Face GGUF model (and all sibling shards) into cache_dir.",
+        ))
+        .item(operation::<SmokeTestOpArgs>(
+            "smoke_test",
+            "Run a bounded chat-completion smoke test against a registered model and return the reply alongside live decode tok/s and streaming I/O telemetry.",
         ));
 
     if let Some(addr) = endpoint_base {
