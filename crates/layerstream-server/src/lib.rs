@@ -51,6 +51,11 @@ pub async fn serve_with_state_and_api_key(
     Ok(())
 }
 
+/// Serves the OpenAI-compatible HTTP/SSE router until `shutdown` resolves, then waits up to
+/// 5 seconds for in-flight connections to drain before returning and evicting loaded residency.
+///
+/// Note: dropping `axum::serve`'s future stops accepting new connections, while already-stalled
+/// connection tasks close once their clients disconnect or the caller's Tokio runtime shuts down.
 pub async fn serve_with_state_until<F>(
     listener: TcpListener,
     state: AppState,
@@ -102,7 +107,7 @@ where
                 Err(_) => {
                     tracing::warn!(
                         timeout_ms = drain_timeout.as_millis() as u64,
-                        "graceful shutdown drain timed out; forcing close"
+                        "graceful shutdown drain timed out; returning without waiting for remaining connections"
                     );
                     Ok(())
                 }

@@ -339,6 +339,52 @@ mod tests {
         .unwrap();
         assert!(!sent);
         drop(rx);
+
+        // #1641: Subscribers attaching after `request_shutdown()` with 0 prior receivers must
+        // immediately observe `true` (via `send_replace`) instead of blocking on a full channel.
+        let late_state = AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 2048,
+            n_batch: 256,
+            n_threads: 1,
+            resident_layers: None,
+            vram_budget_bytes: 0,
+            vram_budget_auto: false,
+            kv_cache_type: KvCacheType::F16,
+            use_gpu: false,
+            allow_slow: false,
+            prefer_direct_io: false,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: false,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::ZERO,
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        });
+        late_state.request_shutdown();
+        let mut late_rx = late_state.subscribe_shutdown();
+        assert!(*late_rx.borrow());
+        let (tx_late, _rx_late) = mpsc::channel(1);
+        tx_late
+            .send(Ok(Event::default().data("fill")))
+            .await
+            .unwrap();
+        let late_cancel = Arc::new(AtomicBool::new(false));
+        let sent_late = tokio::task::spawn_blocking(move || {
+            send_sse_event(
+                &tx_late,
+                Event::default().data("late"),
+                &late_cancel,
+                &mut late_rx,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!sent_late);
     }
 
     #[test]

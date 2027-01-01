@@ -1225,3 +1225,30 @@ fn multi_shard_download_pins_mutable_revision_to_single_commit_sha() {
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
 }
+
+#[test]
+fn post_lock_cache_hit_returns_sidecar_commit_and_rejects_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spec = HfSpec::parse("hf://Org/Race:model-00001-of-00002.gguf@main").unwrap();
+    let dest = spec.cache_path(tmp.path());
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, b"shard-bytes").unwrap();
+    let commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let commit_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    write_shard_commit(&dest, commit_a).unwrap();
+
+    // Post-lock cache hit with no expected commit must return the sidecar commit (#1611).
+    let got = download_with_resume(&spec, &dest, None, None, 1, 2, None).unwrap();
+    assert_eq!(got.as_deref(), Some(commit_a));
+
+    // Matching expected commit succeeds.
+    let got_match = download_with_resume(&spec, &dest, None, Some(commit_a), 1, 2, None).unwrap();
+    assert_eq!(got_match.as_deref(), Some(commit_a));
+
+    // Mismatched expected commit fails closed without returning a mixed checkpoint.
+    let err = download_with_resume(&spec, &dest, None, Some(commit_b), 1, 2, None).unwrap_err();
+    assert!(
+        err.to_string().contains("belongs to commit"),
+        "unexpected error: {err}"
+    );
+}

@@ -108,6 +108,30 @@ async fn start_plugin(model: &Path, extra: &[&str]) -> Result<Running> {
         .trim_start_matches("http://127.0.0.1:")
         .trim_end_matches("/v1")
         .parse()?;
+
+    // Wait for background preflight/model preparation to finish before running inference.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)).await {
+            let req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            if sock.write_all(req.as_bytes()).await.is_ok() {
+                let mut raw = String::new();
+                if sock.read_to_string(&mut raw).await.is_ok() {
+                    if raw.starts_with("HTTP/1.1 200") {
+                        break;
+                    }
+                    if raw.starts_with("HTTP/1.1 500") {
+                        bail!("plugin background preparation failed: {raw}");
+                    }
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= ready_deadline {
+            bail!("plugin /health did not become 200 OK within 15s on port {port}");
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
     Ok(Running {
         child,
         ipc: Some(stream),
@@ -334,9 +358,86 @@ async fn hf_model_download_does_not_block_host_connect() -> Result<()> {
     let connected = timeout(HOST_CONNECT_TIMEOUT, listener.accept()).await;
     let _ = child.kill().await;
     server.abort();
+    let _stream = connected.with_context(|| {
+        format!(
+            "plugin did not connect to host within {HOST_CONNECT_TIMEOUT:?} while hf:// pull was pending"
+        )
+    })??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_connects_to_host_before_local_model_preflight_finishes() -> Result<()> {
+    // A FIFO blocks any synchronous open/read until a writer attaches; if plugin startup probed
+    // local model storage before connecting to the host, `listener.accept()` would time out.
+    let dir = tempfile::tempdir()?;
+    let fifo_path = dir.path().join("slow-local.gguf");
+    let c_path = std::ffi::CString::new(fifo_path.to_str().context("utf8 fifo path")?)?;
+    // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    anyhow::ensure!(
+        rc == 0,
+        "mkfifo failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let listener = HostListener::bind(dir.path())?;
+    let mut child = plugin_command(&listener)
+        .args([
+            "--no-gpu",
+            "--allow-slow",
+            "--model",
+            &fifo_path.display().to_string(),
+        ])
+        .spawn()?;
+
+    let connected = timeout(HOST_CONNECT_TIMEOUT, listener.accept()).await;
+    let mut stream = match connected {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            bail!("host listener accept failed while local-model preflight was pending: {err:#}");
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!(
+                "plugin did not connect within {HOST_CONNECT_TIMEOUT:?} while local-model preflight was pending"
+            );
+        }
+    };
+
+    let init = exchange(
+        &mut stream,
+        1,
+        proto::envelope::Payload::InitializeRequest(proto::InitializeRequest {
+            host_protocol_version: PROTOCOL_VERSION,
+            host_version: "layerstream-lifecycle-test".into(),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let proto::envelope::Payload::InitializeResponse(resp) = init else {
+        let _ = child.kill().await;
+        bail!("unexpected initialize response: {init:?}");
+    };
+    let url = resp.manifest.context("manifest")?.endpoints[0]
+        .address
+        .clone()
+        .context("endpoint address")?;
+    let port: u16 = url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches("/v1")
+        .parse()?;
+
+    // Inference must stay gated (503 Service Unavailable) while background preflight is blocked.
+    let mut sock = post(port, "/v1/chat/completions", &chat_body(4, false)).await?;
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).await?;
+    let _ = child.kill().await;
     assert!(
-        connected.is_ok(),
-        "plugin did not connect to host within {HOST_CONNECT_TIMEOUT:?} while hf:// pull was pending"
+        raw.starts_with("HTTP/1.1 503"),
+        "expected 503 while local preflight is still pending, got: {raw}"
     );
     Ok(())
 }

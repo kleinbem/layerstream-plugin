@@ -1504,4 +1504,24 @@ fn rejects_dynamic_ref_bounds_oneof_pairs_and_preserves_untyped_alternatives() {
     });
     let g_lit = json_schema_to_gbnf(&empty_lit_allof).unwrap();
     assert_eq!(g_lit.lines().next(), Some("root ::= ws json-string"));
+
+    // #1612: Large disjoint `allOf` enum intersections hit the comparison budget instead of O(N*M) DoS.
+    let enum_a: Vec<Value> = (0..300).map(|i| json!(i)).collect();
+    let enum_b: Vec<Value> = (300..600).map(|i| json!(i)).collect();
+    let dos_err = json_schema_to_gbnf(&json!({
+        "allOf": [{"enum": enum_a}, {"enum": enum_b}]
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        dos_err.contains("comparison budget"),
+        "unexpected error: {dos_err}"
+    );
+
+    // Valid overlapping enums with duplicates still intersect cleanly within budget.
+    let ok_enum = json_schema_to_gbnf(&json!({
+        "allOf": [{"enum": [1, 2, 2, 3]}, {"enum": [2, 3, 4]}]
+    }))
+    .unwrap();
+    assert_all_gbnf_rules_defined(&ok_enum);
 }

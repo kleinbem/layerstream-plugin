@@ -244,10 +244,13 @@ pub fn build_plugin(
                             "preparing {} host-managed model(s) via {ASSET_CAPABILITY}",
                             managed.plans.len()
                         ),
-                        (Some(cli_plan), None) => format!(
-                            "pulling {} model(s) from Hugging Face",
-                            cli_plan.models.len()
-                        ),
+                        (Some(cli_plan), None) => {
+                            if cli_plan.models.is_empty() {
+                                "preparing models from directory".to_string()
+                            } else {
+                                format!("preparing {} model(s)", cli_plan.models.len())
+                            }
+                        }
                         (None, None) => unreachable!(),
                     };
                     startup_state.set_loading_status(Some(initial_status));

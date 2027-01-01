@@ -141,7 +141,7 @@ impl LoadedSession {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
 
         let vram_budget_auto = opts.vram_budget_auto && opts.resident_layers.is_none();
-        let (mut draft_proposer, mut draft_path, mut draft_reserve) = if let Some(draft_spec) =
+        let (mut draft_proposer, mut draft_path, draft_reserve) = if let Some(draft_spec) =
             opts.draft_model
         {
             if is_auto_draft {
@@ -228,12 +228,14 @@ impl LoadedSession {
         cfg.n_threads = n_threads.max(1);
         cfg.resident_layers = opts.resident_layers;
         cfg.vram_budget_auto = vram_budget_auto;
+        // Draft is already loaded onto GPU above, so automatic mode's post-load free-VRAM probe
+        // already reflects its footprint; only subtract `draft_reserve` from an explicit budget.
+        let target_draft_reserve = if vram_budget_auto { 0 } else { draft_reserve };
         cfg.vram_budget_bytes = crate::engine::resolve_target_vram_budget(
             opts.vram_budget_bytes,
             vram_budget_auto,
-            draft_reserve,
+            target_draft_reserve,
         )?;
-        let _ = &mut draft_reserve;
         cfg.kv_cache_type = opts.kv_cache_type;
         cfg.use_gpu = opts.use_gpu;
         cfg.prefer_direct_io = opts.prefer_direct_io;
@@ -349,10 +351,11 @@ pub fn pull_model(
     let root = cache_dir.unwrap_or_else(hf::default_cache_dir);
     let trimmed = spec.trim();
     if trimmed.starts_with("hf://")
-        && let Ok(mut parsed) = hf::HfSpec::parse(trimmed)
+        && let Ok((mut parsed, has_explicit_revision)) =
+            hf::HfSpec::parse_with_explicit_revision(trimmed)
     {
         if let Some(rev) = revision.as_deref().filter(|s| !s.trim().is_empty())
-            && !trimmed.contains('@')
+            && !has_explicit_revision
         {
             parsed.revision = rev.trim().to_string();
         }

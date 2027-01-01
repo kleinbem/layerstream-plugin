@@ -117,7 +117,19 @@ impl HfSpec {
         Self::parse_with_explicit_revision(uri).map(|(spec, _)| spec)
     }
 
-    pub(crate) fn parse_with_explicit_revision(uri: &str) -> Result<(Self, bool)> {
+    /// Parses `hf://org/repo:path/to/file.gguf[@revision]`,
+    /// `hf://org/repo/path/to/file.gguf[@revision]`, or
+    /// `hf://org/repo/resolve/<revision>/path/to/file.gguf`, returning `(spec, has_explicit_revision)`.
+    ///
+    /// `has_explicit_revision` is `true` whenever the URI specifies a revision via `@revision` or
+    /// `/resolve/<revision>/` (including an explicit `main`), and `false` when the default `"main"`
+    /// revision was assumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HfError::InvalidSpec`] if `uri` does not start with `hf://`, lacks a valid
+    /// `org/repo` and filename, contains invalid percent-encoding, or fails repo/path safety checks.
+    pub fn parse_with_explicit_revision(uri: &str) -> Result<(Self, bool)> {
         let Some(rest) = uri.strip_prefix(HF_PREFIX) else {
             return Err(HfError::InvalidSpec(format!("not an hf:// URI: {uri}")));
         };
@@ -786,8 +798,17 @@ pub fn ensure_hf_downloaded_with_progress(
             shard_count,
             on_progress,
         )?;
-        if observed_commit.is_none() {
-            observed_commit = shard_commit;
+        if let Some(commit) = shard_commit {
+            if let Some(ref expected) = observed_commit {
+                if *expected != commit {
+                    return Err(HfError::DownloadFailed(format!(
+                        "shard hf://{}:{} belongs to commit {commit}, expected {expected}",
+                        shard.repo_id, shard.filename
+                    )));
+                }
+            } else {
+                observed_commit = Some(commit);
+            }
         }
     }
 
@@ -1242,6 +1263,15 @@ fn download_with_resume(
     if is_complete_cached_file(dest) {
         #[cfg(test)]
         tests::record_post_lock_cache_hit();
+        let cached_commit = read_shard_commit(dest);
+        if let (Some(expected), Some(actual)) = (expected_commit, cached_commit.as_deref())
+            && expected != actual
+        {
+            return Err(HfError::DownloadFailed(format!(
+                "cached shard hf://{}:{} belongs to commit {actual}, expected {expected}",
+                spec.repo_id, spec.filename
+            )));
+        }
         if let Some(cb) = on_progress {
             let sz = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
             cb(&DownloadProgress {
@@ -1256,7 +1286,7 @@ fn download_with_resume(
                 done: true,
             })?;
         }
-        return Ok(None);
+        return Ok(cached_commit);
     }
 
     let part_path = part_path_for(dest);

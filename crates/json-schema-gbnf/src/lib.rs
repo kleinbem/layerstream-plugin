@@ -36,6 +36,7 @@ const MAX_COMPILE_DEPTH: usize = 64;
 const MAX_GRAMMAR_RULES: usize = 4096;
 const MAX_INTERSECT_DEPTH: usize = MAX_COMPILE_DEPTH;
 const MAX_INTERSECT_OPS: usize = 2048;
+const MAX_ENUM_INTERSECT_COMPARISONS: usize = 65_536;
 const MAX_LITERAL_VALIDATE_OPS: usize = 4096;
 const MAX_DISJOINT_PAIR_CHECKS: usize = 16_384;
 
@@ -43,6 +44,7 @@ const MAX_DISJOINT_PAIR_CHECKS: usize = 16_384;
 struct IntersectState {
     depth: usize,
     ops: usize,
+    enum_comparisons: usize,
 }
 
 impl IntersectState {
@@ -51,6 +53,16 @@ impl IntersectState {
         if self.ops > MAX_INTERSECT_OPS {
             bail!(
                 "JSON Schema intersection at '{hint}' exceeds complexity budget ({MAX_INTERSECT_OPS})"
+            );
+        }
+        Ok(())
+    }
+
+    fn charge_enum_cmp(&mut self, hint: &str) -> Result<()> {
+        self.enum_comparisons += 1;
+        if self.enum_comparisons > MAX_ENUM_INTERSECT_COMPARISONS {
+            bail!(
+                "JSON Schema enum intersection at '{hint}' exceeds comparison budget ({MAX_ENUM_INTERSECT_COMPARISONS})"
             );
         }
         Ok(())
@@ -1125,9 +1137,26 @@ impl<'a> SchemaCompiler<'a> {
                 (Some(la), Some(lb)) => {
                     let mut common = Vec::new();
                     for x in &la {
-                        if lb.iter().any(|y| json_values_schema_equal(x, y))
-                            && !common.iter().any(|y| json_values_schema_equal(x, y))
-                        {
+                        let mut in_b = false;
+                        for y in &lb {
+                            state.charge_enum_cmp(hint)?;
+                            if json_values_schema_equal(x, y) {
+                                in_b = true;
+                                break;
+                            }
+                        }
+                        if !in_b {
+                            continue;
+                        }
+                        let mut seen = false;
+                        for y in &common {
+                            state.charge_enum_cmp(hint)?;
+                            if json_values_schema_equal(x, y) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if !seen {
                             common.push(x.clone());
                         }
                     }

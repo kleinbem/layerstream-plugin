@@ -155,7 +155,12 @@ char *layerstream_engine_chat_stream(
 /** Clear the KV cache. Returns 0 on success, -1 on error. */
 int layerstream_engine_kv_clear(LayerStreamEngine *engine);
 
-/** Trim KV cache from pos_min onward. Returns 1 if trimmed, 0 if no-op, -1 on error. */
+/**
+ * Trim KV cache from pos_min onward.
+ * Returns 1 if the backend accepted the trim (including when no tokens were removed),
+ * 0 if the backend refused partial-range removal (caller should fall back to kv_clear),
+ * or -1 on error.
+ */
 int layerstream_engine_kv_trim(LayerStreamEngine *engine, int32_t pos_min);
 
 /** Save KV cache state to @p path. Returns committed token count (>= 0) on success, -1 on error. */

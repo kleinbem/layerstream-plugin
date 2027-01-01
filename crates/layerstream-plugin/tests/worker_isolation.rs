@@ -150,6 +150,7 @@ async fn real_serve_isolated_mode_keeps_zero_workers_when_idle() -> Result<()> {
             &models_dir.display().to_string(),
         ])
         .env("RUST_LOG", "warn")
+        .env_remove("LAYERSTREAM_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
