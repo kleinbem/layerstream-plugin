@@ -15,7 +15,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use layerstream_server::{
-    MAX_REQUEST_BODY_BYTES, WORKER_TOKEN_HEADER, api_error, models_list_json, with_api_key_auth,
+    MAX_REQUEST_BODY_BYTES, WORKER_TOKEN_HEADER, api_error, format_prometheus_metrics,
+    models_list_json, with_api_key_auth,
 };
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,12 +30,25 @@ use super::coordinator::{
 fn build_coordinator_router(state: WorkerCoordinator) -> Router {
     Router::new()
         .route("/health", get(coord_health))
+        .route("/metrics", get(coord_metrics))
         .route("/v1/models", get(coord_list_models))
         .route("/v1/unload", post(coord_unload))
         .route("/v1/chat/completions", post(coord_proxy_inference))
         .route("/v1/completions", post(coord_proxy_inference))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
+}
+
+async fn coord_metrics(State(state): State<WorkerCoordinator>) -> impl IntoResponse {
+    let snap = state.telemetry_snapshot();
+    let body = format_prometheus_metrics(state.is_loaded(), state.model_count(), true, &snap);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 fn build_coordinator_router_with_api_key(
@@ -141,9 +155,10 @@ impl Drop for EvictOnAbnormalDrop {
             && self.activity.in_flight.load(Ordering::SeqCst) <= 1
         {
             let loaded = self.loaded.clone();
+            let worker_pid = self.activity.worker_pid.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    stop_worker_locked(&mut guard, &loaded).await;
+                    stop_worker_locked(&mut guard, &loaded, &worker_pid).await;
                 });
             }
         }
@@ -237,7 +252,7 @@ async fn coord_proxy_inference(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "layerstream shutting down");
     }
 
-    let evict_immediately = state.config.idle_timeout.is_zero();
+    let evict_immediately = state.config_snapshot().idle_timeout.is_zero();
     let mut guard_holder = EvictOnAbnormalDrop {
         guard: Some(worker_guard),
         loaded: state.loaded.clone(),
@@ -269,6 +284,7 @@ async fn coord_proxy_inference(
             stop_worker_locked(
                 guard_holder.guard.as_mut().expect("guard present"),
                 &state.loaded,
+                &state.activity.worker_pid,
             )
             .await;
             return api_error(
@@ -297,7 +313,7 @@ async fn coord_proxy_inference(
         .uri(&path_and_query)
         .header(header::HOST, format!("127.0.0.1:{}", worker_addr.port()))
         .header(header::CONTENT_TYPE, content_type)
-        .header(WORKER_TOKEN_HEADER, worker_token)
+        .header(WORKER_TOKEN_HEADER, &worker_token)
         .body(Full::new(body_bytes))
     {
         Ok(r) => r,
@@ -321,6 +337,7 @@ async fn coord_proxy_inference(
                 stop_worker_locked(
                     guard_holder.guard.as_mut().expect("guard present"),
                     &state.loaded,
+                    &state.activity.worker_pid,
                 )
                 .await;
                 return api_error(
@@ -346,12 +363,15 @@ async fn coord_proxy_inference(
         let mut worker_guard = guard_holder.take();
         let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
         let state_bg = state.clone();
+        let telemetry_addr = worker_addr;
+        let telemetry_token = worker_token.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _driver = conn_driver;
             let mut body = upstream_resp.into_body();
             let mut client_disconnected = false;
             let mut shutdown_hit = false;
+            let mut stream_err = false;
 
             loop {
                 tokio::select! {
@@ -385,6 +405,7 @@ async fn coord_proxy_inference(
                                 }
                             }
                             Some(Err(err)) => {
+                                stream_err = true;
                                 tokio::select! {
                                     biased;
                                     _ = state_bg.wait_shutdown() => {
@@ -400,9 +421,15 @@ async fn coord_proxy_inference(
                 }
             }
 
-            // Close upstream connection before tearing down worker.
+            // Close upstream connection before syncing telemetry / tearing down worker.
             drop(body);
             drop(_driver);
+
+            if status.is_success() && !client_disconnected && !shutdown_hit && !stream_err {
+                state_bg
+                    .sync_telemetry_from_worker(telemetry_addr, &telemetry_token)
+                    .await;
+            }
 
             // For `--idle-timeout-secs 0` (when no other request is queued behind us),
             // synchronously reap the worker BEFORE dropping `tx` (HTTP chunked EOF) so
@@ -411,7 +438,12 @@ async fn coord_proxy_inference(
             if (evict_immediately && state_bg.activity.in_flight.load(Ordering::SeqCst) <= 1)
                 || shutdown_hit
             {
-                stop_worker_locked(&mut worker_guard, &state_bg.loaded).await;
+                stop_worker_locked(
+                    &mut worker_guard,
+                    &state_bg.loaded,
+                    &state_bg.activity.worker_pid,
+                )
+                .await;
             } else if client_disconnected {
                 tracing::debug!("SSE client disconnected; worker generation cancelled");
             }
@@ -431,8 +463,8 @@ async fn coord_proxy_inference(
             });
     }
 
-    // Non-streaming response: buffer full response, reap worker if idle_timeout == 0,
-    // then return the HTTP response so VRAM is guaranteed free before client receives it.
+    // Non-streaming response: buffer full response, pull worker telemetry, reap worker if
+    // idle_timeout == 0, then return the HTTP response so VRAM is guaranteed free before client receives it.
     let collected = tokio::select! {
         biased;
         _ = state.wait_shutdown() => {
@@ -444,6 +476,7 @@ async fn coord_proxy_inference(
                 stop_worker_locked(
                     guard_holder.guard.as_mut().expect("guard present"),
                     &state.loaded,
+                    &state.activity.worker_pid,
                 )
                 .await;
                 return api_error(
@@ -456,8 +489,13 @@ async fn coord_proxy_inference(
 
     drop(conn_driver);
     let mut worker_guard = guard_holder.take();
+    if status.is_success() {
+        state
+            .sync_telemetry_from_worker(worker_addr, &worker_token)
+            .await;
+    }
     if evict_immediately && state.activity.in_flight.load(Ordering::SeqCst) <= 1 {
-        stop_worker_locked(&mut worker_guard, &state.loaded).await;
+        stop_worker_locked(&mut worker_guard, &state.loaded, &state.activity.worker_pid).await;
     }
     drop(worker_guard);
     drop(permit);

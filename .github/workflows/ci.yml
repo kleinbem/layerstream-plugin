@@ -89,12 +89,44 @@ jobs:
           done
           cp plugin.toml README.md LICENSE "$root/"
           cp -r licenses "$root/licenses"
+          cp -r bundle "$root/bundle"
+          cp -r skills "$root/skills"
           tar czf "${stage}.tar.gz" -C "$stage" layerstream
           mkdir -p smoke-extract
           tar xzf "${stage}.tar.gz" -C smoke-extract
           test -f smoke-extract/layerstream/plugin-manifest.json
+          test -f smoke-extract/layerstream/bundle/register-mesh-plugin-ui.js
+          test -f smoke-extract/layerstream/skills/layerstream/SKILL.md
           ./smoke-extract/layerstream/layerstream --help
           ./smoke-extract/layerstream/layerstream --print-package-manifest > /dev/null
+
+  web-ui:
+    name: Web UI (Svelte)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Audit, check, test, and build Svelte bundle
+        working-directory: web-ui
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm run check
+          npm test
+          npm run build
+
+      - name: Verify committed bundle is up to date
+        run: git diff --exit-code bundle/register-mesh-plugin-ui.js
 
   plugin-protocol:
     strategy:

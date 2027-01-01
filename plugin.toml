@@ -1,5 +1,5 @@
 name = "layerstream"
-version = "0.6.5"
+version = "0.7.0"
 description = "Out-of-core GGUF layer-streaming inference plugin for mesh-llm."
 command = "layerstream"
 min_host_version = "0.80.0"

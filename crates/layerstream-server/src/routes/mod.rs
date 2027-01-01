@@ -13,8 +13,8 @@ pub use auth::{
     with_api_key_auth,
 };
 pub use state::{
-    AppState, LoadedPair, MIN_STREAMING_STORAGE_MIB_S, OVERSIZE_GUARD_BYTES, ServerConfig,
-    VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
+    AppState, InferenceTelemetry, LoadedPair, MIN_STREAMING_STORAGE_MIB_S, OVERSIZE_GUARD_BYTES,
+    ServerConfig, VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard, format_prometheus_metrics,
 };
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -35,12 +35,29 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/unload", post(unload_model))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(text_completions))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
+}
+
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    let body = format_prometheus_metrics(
+        state.residency.is_loaded(),
+        state.model_count(),
+        false,
+        &state.telemetry_snapshot(),
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 async fn unload_model(State(state): State<AppState>) -> impl IntoResponse {
@@ -553,5 +570,79 @@ mod tests {
         );
         assert_eq!(gpu_probes.load(Ordering::Relaxed), 0);
         assert_eq!(storage_probes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_exports_prometheus_gauges_and_respects_api_key() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let state = AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 512,
+            n_batch: 64,
+            n_threads: 2,
+            resident_layers: Some(0),
+            vram_budget_bytes: 0,
+            vram_budget_auto: true,
+            kv_cache_type: KvCacheType::Q8_0,
+            use_gpu: false,
+            allow_slow: false,
+            prefer_direct_io: true,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: true,
+            io_threads: None,
+            expert_cache_bytes: None,
+            idle_timeout: Duration::from_secs(60),
+            enable_ngram_speculation: false,
+            max_draft_tokens: 0,
+            max_queued_requests: 1,
+        });
+        state.record_inference_metrics("demo-14b", 120, 40, 2.0, 2500.0, 12, 48, "stop");
+        let snap = state.telemetry_snapshot();
+        assert_eq!(snap.requests_total, 1);
+        assert_eq!(snap.last_model_id.as_deref(), Some("demo-14b"));
+        assert!((snap.last_decode_tok_s - 20.0).abs() < 1e-6);
+
+        let app = super::build_router_with_api_key(state, Some("secret-key".to_string()));
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("layerstream_requests_total 1"), "{text}");
+        assert!(
+            text.contains("layerstream_last_decode_tok_s 20.0000"),
+            "{text}"
+        );
+        assert!(text.contains("layerstream_last_io_mib_s 2500.00"), "{text}");
+        assert!(text.contains("layerstream_resident_layers 12"), "{text}");
+        assert!(text.contains("layerstream_total_layers 48"), "{text}");
+        assert!(text.contains("layerstream_worker_isolated 0"), "{text}");
     }
 }

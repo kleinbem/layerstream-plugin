@@ -113,20 +113,29 @@ pub fn build_router_with_api_key(state: AppState, api_key: Option<String>) -> Ro
 /// Builds the worker router requiring a matching `x-layerstream-worker-token` header on every request.
 pub fn build_router_with_token(state: AppState, expected_token: String) -> Router {
     let expected = Arc::new(expected_token.into_bytes());
-    build_router(state).layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
-            let expected = expected.clone();
-            async move {
-                let authorized = req
-                    .headers()
-                    .get(WORKER_TOKEN_HEADER)
-                    .map(|v| ct_eq(v.as_bytes(), &expected))
-                    .unwrap_or(false);
-                if !authorized {
-                    return api_error(StatusCode::FORBIDDEN, "missing or invalid worker token");
+    let telemetry_state = state.clone();
+    build_router(state)
+        .route(
+            "/_telemetry",
+            axum::routing::get(move || {
+                let snap = telemetry_state.telemetry_snapshot();
+                async move { Json(snap) }
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let expected = expected.clone();
+                async move {
+                    let authorized = req
+                        .headers()
+                        .get(WORKER_TOKEN_HEADER)
+                        .map(|v| ct_eq(v.as_bytes(), &expected))
+                        .unwrap_or(false);
+                    if !authorized {
+                        return api_error(StatusCode::FORBIDDEN, "missing or invalid worker token");
+                    }
+                    next.run(req).await
                 }
-                next.run(req).await
-            }
-        },
-    ))
+            },
+        ))
 }

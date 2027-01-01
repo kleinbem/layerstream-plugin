@@ -158,6 +158,7 @@ pub(crate) async fn text_completions(
                         return;
                     }
                 };
+                let t0 = std::time::Instant::now();
                 match pair.target.generate_stream_with_cancel(
                     &prompt,
                     &opts,
@@ -187,6 +188,12 @@ pub(crate) async fn text_completions(
                     },
                 ) {
                     Ok(summary) if summary.finish_reason != "cancelled" => {
+                        state_load.record_inference(
+                            &model_bg,
+                            &summary,
+                            t0.elapsed(),
+                            &pair.target,
+                        );
                         let final_chunk = json!({
                             "id": req_id_bg,
                             "object": "text_completion",
@@ -263,6 +270,7 @@ pub(crate) async fn text_completions(
             }
             let pair = lease.get_or_load(&residency_key(&entry), || state_bg.load_pair(&entry))?;
             let mut text = String::new();
+            let t0 = std::time::Instant::now();
             let summary = pair.target.generate_stream_with_cancel(
                 &prompt,
                 &opts,
@@ -276,6 +284,9 @@ pub(crate) async fn text_completions(
                     true
                 },
             )?;
+            if summary.finish_reason != "cancelled" {
+                state_bg.record_inference(&entry.id, &summary, t0.elapsed(), &pair.target);
+            }
             Ok((text, summary))
         },
     )

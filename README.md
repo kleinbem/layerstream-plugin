@@ -49,6 +49,7 @@ Measured bare-metal on an 8 GB NVIDIA Jetson Orin Nano with **INA3221 hardware p
 * **Sparse MoE streaming + TinyLFU hot-expert cache:** Inspects MoE router indices per layer, caches hot experts in a scan-resistant TinyLFU-LRU RAM cache (**15.8×–17.9× speedup** on `OLMoE-1B-7B`), reads scattered expert misses in parallel on Linux via `POSIX_FADV_RANDOM` + immediate `POSIX_FADV_DONTNEED` (`1,266 MiB/s`, `~0 MiB` page-cache growth, zero Tegra NVMe IRQ stalls), and switches to a single sequential full-layer `O_DIRECT` read when >50% of experts are active (e.g., during prompt prefill).
 * **Speculative verification (greedy & sampled):** Zero-VRAM n-gram speculation is built in, and `--draft-model` pairs a tiny resident draft GGUF (`0.5B`–`0.6B` on 8 GB GPUs) with adaptive draft depth (`6..20`) and Leviathan rejection sampling for `temperature > 0`.
 * **Fail-closed preflight advisor (`check`):** Run `layerstream check` to validate GPU availability, `O_DIRECT`, NVMe bandwidth, draft tokenizer compatibility, and expected throughput before serving.
+* **Native Mesh-LLM v3 Svelte 5 Web UI, typed operations & Prometheus `/metrics`:** Ships a compiled Svelte 5 UI bundle (`bundle/register-mesh-plugin-ui.js`, built from `web-ui/`) with Simple/Advanced modes, live residency & telemetry cards, Hugging Face quant advisor with resident-vs-streamed split bars, ~256 KiB GGUF header inspector, NVMe cache management, I/O tuning runner, a live Mesh-LLM **Settings -> Integrations** section (`config_schema`), 8 typed MCP/plugin operations (`status`, `check`, `unload`, `inspect`, `recommend`, `tune`, `cache_list`, `cache_delete`), `plugin_status.v1` heartbeats, an operator skill (`skills/layerstream/SKILL.md`), and a `GET /metrics` Prometheus exposition endpoint. See [docs/COMPARISON.md](docs/COMPARISON.md) for a side-by-side comparison against `llama-server`, `llama-swap`, Ollama, LM Studio, AirLLM, and KTransformers.
 
 ## Usage with Mesh-LLM
 
@@ -135,6 +136,7 @@ layerstream serve \
 
 Endpoints:
 * `GET /health`
+* `GET /metrics` (Prometheus text exposition: residency, registered models, worker isolation, request count, last decode tok/s, last NVMe I/O MiB/s, and pinned vs total layers; protected by `LAYERSTREAM_API_KEY` when set)
 * `GET /v1/models`
 * `POST /v1/unload` (immediately terminates and reaps any idle/warm GPU worker, returning 100% of VRAM/UMA and driver contexts to the OS)
 * `POST /v1/chat/completions` (SSE streaming, stateful `<think>` → `reasoning_content` and `<tool_call>` → `tool_calls`, stop-sequence holdback, client-disconnect cancellation, `503` backpressure when queue is full)
@@ -195,5 +197,7 @@ cargo build --release -p layerstream-plugin --features cuda,dynamic-backends
 * [CONTRIBUTING.md](CONTRIBUTING.md) — Prerequisites, local verification commands (`cargo xtask preflight` / `test-rust`), CI gates, and zero-patch `llama.cpp` conventions.
 * [SECURITY.md](SECURITY.md) — Private vulnerability reporting policy and security scope.
 * [docs/DETAILS.md](docs/DETAILS.md) — Zero-patch architecture, full `orin-nano` 4-engine benchmark tables, tuning ablations, honest limitations, Jetson platform findings, and future opportunities (including `mesh-llm` and Next-Concept Modeling).
+* [docs/COMPARISON.md](docs/COMPARISON.md) — Feature and architecture comparison against `llama-server`, `llama-swap`, Ollama, LM Studio, AirLLM, KTransformers, and PowerInfer.
+* [skills/layerstream/SKILL.md](skills/layerstream/SKILL.md) — Agent & operator workflow guide for the Mesh-LLM v3 plugin tools and standalone CLI.
 * [Interactive Benchmark Explorer & Hardware Estimator (HF Space)](https://huggingface.co/spaces/kleinbem/layerstream-benchmarks) ([source](benchmarks/hf-space/)) — 4-engine charts, Round 2 → Round 8 tuning story, browser hardware estimator, and searchable 130-run table.
 * [Hugging Face Benchmark Dataset](https://huggingface.co/datasets/kleinbem/layerstream-orin-nano-benchmarks) ([HF Collection](https://huggingface.co/collections/kleinbem/layerstream-edge-out-of-core-llm-benchmarks-6b00a3f994c2e1c552883a46) · [local bundle](benchmarks/hf-dataset/)) — Published **130-run** normalized dataset (`train-00000-of-00001.parquet`, `benchmarks.json`, `benchmarks.jsonl`, `scripts/`, and Dataset Card).
