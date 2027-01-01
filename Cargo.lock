@@ -794,6 +794,7 @@ dependencies = [
  "libc",
  "mesh-llm-plugin",
  "parking_lot",
+ "rmcp",
  "schemars",
  "serde",
  "serde_json",

@@ -6,6 +6,7 @@ Compiles into the single self-contained ES module [`../bundle/register-mesh-plug
 
 - **Primary page:** `/plugins/layerstream/streaming` (`LayerStreamPage.svelte`)
 - **Settings section:** Settings -> Integrations -> **LayerStream Settings** (`SettingsSection.svelte`)
+- **Host Logs contribution:** `logs_request` slot (`LogsStreamingContribution.svelte`)
 
 ## Development & Verification
 

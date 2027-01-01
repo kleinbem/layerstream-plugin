@@ -64,6 +64,11 @@ pub struct EngineArgs {
     #[arg(long, env = "LAYERSTREAM_EXPERT_CACHE_MB")]
     pub expert_cache_mb: Option<usize>,
 
+    /// Attach plugin mode to an already-running `layerstream serve` OpenAI endpoint URL
+    /// (e.g. `http://127.0.0.1:8080/v1`) instead of spawning a local managed server.
+    #[arg(long, env = "LAYERSTREAM_ATTACH_URL", value_name = "URL")]
+    pub url: Option<String>,
+
     // Hidden internal/CI flags kept out of normal `--help` to prevent footguns.
     #[arg(long, hide = true)]
     pub batch_size: Option<u32>,
@@ -527,6 +532,7 @@ mod tests {
             allow_slow: true,
             profile: "auto".to_string(),
             expert_cache_mb: None,
+            url: None,
             batch_size: Some(256),
             threads: None,
             no_gpu: true,

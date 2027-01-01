@@ -22,8 +22,9 @@ use layerstream_server::{
 };
 use mesh_llm_plugin::models::ASSET_CAPABILITY;
 use mesh_llm_plugin::{
-    PROTOCOL_VERSION, PluginError, PluginMetadata, PluginRuntime, PluginStartupPolicy,
-    SimplePlugin, host_capabilities, plugin_server_info,
+    PROTOCOL_VERSION, Plugin, PluginContext, PluginError, PluginInitializeRequest, PluginMetadata,
+    PluginResult, PluginRuntime, PluginStartupPolicy, SimplePlugin, async_trait, host_capabilities,
+    plugin_server_info, proto,
 };
 use parking_lot::RwLock as StdRwLock;
 use tokio::net::TcpListener;
@@ -35,7 +36,7 @@ use crate::managed_models::{ManagedModelPlan, prepare_managed_models};
 use crate::worker::{WorkerCoordinator, serve_with_coordinator};
 
 use args::NegotiatedCaps;
-use manifest::build_manifest;
+use manifest::{build_manifest, build_manifest_with_mode};
 use ops::build_operation_router;
 use telemetry::{StatusPublisherHandle, spawn_status_publisher};
 
@@ -189,6 +190,77 @@ impl BackendHandle {
             }
         }
     }
+}
+
+/// Normalizes and validates an external `layerstream serve` URL for attach mode.
+///
+/// Enforces `http://` or `https://`, a non-empty host, no embedded credentials, no query or
+/// fragment components, and ensures the returned base URL ends with `/v1`.
+pub fn normalize_attach_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("attach URL must not be empty");
+    }
+    if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
+        anyhow::bail!("attach URL must not contain whitespace or control characters");
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        anyhow::bail!("attach URL must not contain query parameters or fragments");
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http://", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        anyhow::bail!("attach URL must start with http:// or https://");
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.starts_with(':') {
+        anyhow::bail!("attach URL must include a host");
+    }
+    if authority.contains('@') {
+        anyhow::bail!("attach URL must not include embedded credentials");
+    }
+    let clean_path = path.trim_end_matches('/');
+    let base = format!("{scheme}{authority}{clean_path}");
+    if base.ends_with("/v1") {
+        Ok(base)
+    } else {
+        Ok(format!("{base}/v1"))
+    }
+}
+
+pub(crate) fn extract_settings_attach_url(
+    raw: &str,
+) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid plugin settings_json: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("plugin settings_json must be a JSON object".to_string());
+    };
+    let Some(val) = obj.get("url") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| "invalid url setting: expected string".to_string())?
+        .trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    normalize_attach_url(s)
+        .map(Some)
+        .map_err(|e| format!("invalid url setting: {e}"))
 }
 
 /// Validates and applies saved Mesh-LLM `[plugin.settings]` delivered in `InitializeRequest.settings_json`
@@ -671,43 +743,250 @@ pub fn build_plugin(
         })
 }
 
+/// Builds a non-managed `SimplePlugin` attached to an already-running `layerstream serve` URL.
+pub fn build_attached_plugin(
+    attach_url: String,
+    state: BackendHandle,
+    cache_root: PathBuf,
+    status_pub_handle: StatusPublisherHandle,
+) -> SimplePlugin {
+    let plugin_name = std::env::var("MESH_LLM_PLUGIN_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PLUGIN_NAME.to_string());
+
+    let manifest = build_manifest_with_mode(&plugin_name, Some(&attach_url), false);
+    let capabilities = manifest.capabilities.clone();
+    let metadata = PluginMetadata::new(
+        plugin_name.clone(),
+        VERSION,
+        plugin_server_info(
+            plugin_name.clone(),
+            VERSION,
+            "Layerstream GGUF NVMe Streaming Provider (Attached)",
+            "Attached to an already-running layerstream serve OpenAI-compatible endpoint.",
+            Some(
+                "Attached via --url or [plugin.settings] url. LayerStream will not start or stop the external server.",
+            ),
+        ),
+    )
+    .with_capabilities(capabilities)
+    .with_manifest(manifest)
+    .with_startup_policy(PluginStartupPolicy::Any);
+
+    let negotiated_caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
+    let cache_dir = Arc::new(StdRwLock::new(cache_root));
+    let profile_override = Arc::new(StdRwLock::new(ProfileOverride::Auto));
+    let op_router = build_operation_router(
+        plugin_name,
+        attach_url.clone(),
+        state.clone(),
+        cache_dir.clone(),
+        profile_override.clone(),
+        negotiated_caps.clone(),
+    );
+
+    let init_caps = negotiated_caps;
+    let init_state = state.clone();
+    let init_cache_dir = cache_dir;
+    let init_profile = profile_override;
+    let health_url = attach_url.clone();
+    let startup_url = attach_url;
+    let startup_state = state;
+
+    SimplePlugin::new(metadata)
+        .with_operation_router(op_router)
+        .with_health(move |_| {
+            let health_url = health_url.clone();
+            Box::pin(async move { Ok(format!("external_url={health_url} state=attached")) })
+        })
+        .on_initialize(move |request, _| {
+            let init_caps = init_caps.clone();
+            let init_state = init_state.clone();
+            let init_cache_dir = init_cache_dir.clone();
+            let init_profile = init_profile.clone();
+            Box::pin(async move {
+                if request.host_protocol_version != PROTOCOL_VERSION {
+                    return Err(PluginError::startup_disabled(format!(
+                        "incompatible Mesh plugin protocol: host={}, plugin={PROTOCOL_VERSION}",
+                        request.host_protocol_version
+                    )));
+                }
+                let mut no_managed = None;
+                let mut no_deferred = None;
+                apply_settings_json(
+                    &request.settings_json,
+                    &init_state,
+                    &init_cache_dir,
+                    &init_profile,
+                    &mut no_managed,
+                    &mut no_deferred,
+                )
+                .map_err(PluginError::startup_disabled)?;
+                let has_cap = |c: &str| request.host_capabilities.iter().any(|hc| hc == c);
+                let mut guard = init_caps.lock().await;
+                guard.model_assets = has_cap(ASSET_CAPABILITY);
+                guard.plugin_status = has_cap(host_capabilities::PLUGIN_STATUS);
+                Ok(())
+            })
+        })
+        .on_initialized(move |context| {
+            let startup_state = startup_state.clone();
+            let status_pub_handle = status_pub_handle.clone();
+            let startup_url = startup_url.clone();
+            let owned_ctx = context.owned();
+            Box::pin(async move {
+                if owned_ctx.host_supports(host_capabilities::PLUGIN_STATUS) {
+                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                    let pub_handle =
+                        spawn_status_publisher(owned_ctx, startup_state, startup_url, stop_rx);
+                    status_pub_handle.install(stop_tx, pub_handle).await;
+                }
+                Ok(())
+            })
+        })
+}
+
+/// Delegating `Plugin` wrapper that switches cleanly to attach mode when `[plugin.settings].url`
+/// is delivered in `InitializeRequest.settings_json` (in addition to CLI `--url`).
+#[derive(Clone)]
+struct LayerstreamPlugin {
+    plugin_id: String,
+    inner: Arc<StdRwLock<SimplePlugin>>,
+    has_cli_model_sources: bool,
+    cli_attach_url: Option<String>,
+    state: BackendHandle,
+    cache_root: PathBuf,
+    status_pub_handle: StatusPublisherHandle,
+}
+
+#[async_trait]
+impl Plugin for LayerstreamPlugin {
+    fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn plugin_version(&self) -> String {
+        VERSION.to_string()
+    }
+
+    fn server_info(&self) -> rmcp::model::ServerConfig {
+        Plugin::server_info(&*self.inner.read())
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        Plugin::capabilities(&*self.inner.read())
+    }
+
+    fn manifest(&self) -> Option<proto::PluginManifest> {
+        Plugin::manifest(&*self.inner.read())
+    }
+
+    async fn initialize(
+        &mut self,
+        request: PluginInitializeRequest,
+        context: &mut PluginContext<'_>,
+    ) -> PluginResult<()> {
+        if let Some(settings_url) = extract_settings_attach_url(&request.settings_json)
+            .map_err(PluginError::startup_disabled)?
+        {
+            if self.has_cli_model_sources {
+                return Err(PluginError::startup_disabled(
+                    "cannot combine [plugin.settings].url (attach mode) with --model or --models-dir",
+                ));
+            }
+            if self.cli_attach_url.is_none() {
+                let attached = build_attached_plugin(
+                    settings_url,
+                    self.state.clone(),
+                    self.cache_root.clone(),
+                    self.status_pub_handle.clone(),
+                );
+                *self.inner.write() = attached;
+            }
+        }
+        let mut inner = self.inner.read().clone();
+        Plugin::initialize(&mut inner, request, context).await
+    }
+
+    async fn on_initialized(&mut self, context: &mut PluginContext<'_>) -> Result<()> {
+        let mut inner = self.inner.read().clone();
+        Plugin::on_initialized(&mut inner, context).await
+    }
+
+    async fn health(&mut self, context: &mut PluginContext<'_>) -> Result<String> {
+        let mut inner = self.inner.read().clone();
+        Plugin::health(&mut inner, context).await
+    }
+
+    async fn invoke_service(
+        &mut self,
+        request: proto::InvokeServiceRequest,
+        context: &mut PluginContext<'_>,
+    ) -> PluginResult<Option<proto::InvokeServiceResponse>> {
+        let mut inner = self.inner.read().clone();
+        Plugin::invoke_service(&mut inner, request, context).await
+    }
+}
+
 pub async fn run_mesh_plugin(
     server_config: ServerConfig,
     in_process: bool,
     has_cli_model_sources: bool,
     deferred_pull: Option<DeferredPullPlan>,
     managed_startup: ManagedStartupConfig,
+    attach_url: Option<String>,
 ) -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind ephemeral loopback port for layerstream plugin")?;
-    let port = listener.local_addr()?.port();
-    let endpoint_base = format!("http://127.0.0.1:{port}/v1");
-
     let state = if in_process {
         BackendHandle::in_process(AppState::new(server_config))
     } else {
         BackendHandle::Isolated(WorkerCoordinator::new(server_config)?)
     };
-    let listener_slot = Arc::new(Mutex::new(Some(listener)));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let shutdown_rx_slot = Arc::new(Mutex::new(Some(shutdown_rx)));
     let server_handle_slot = Arc::new(Mutex::new(None));
     let prep_handle_slot = Arc::new(Mutex::new(None));
     let status_pub_handle = StatusPublisherHandle::default();
+    let cache_root = managed_startup.cache_root.clone();
 
-    let plugin = build_plugin(
-        endpoint_base,
-        state.clone(),
+    let initial_plugin = if let Some(ref ext_url) = attach_url {
+        build_attached_plugin(
+            ext_url.clone(),
+            state.clone(),
+            cache_root.clone(),
+            status_pub_handle.clone(),
+        )
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind ephemeral loopback port for layerstream plugin")?;
+        let port = listener.local_addr()?.port();
+        let endpoint_base = format!("http://127.0.0.1:{port}/v1");
+        let listener_slot = Arc::new(Mutex::new(Some(listener)));
+        build_plugin(
+            endpoint_base,
+            state.clone(),
+            has_cli_model_sources,
+            listener_slot,
+            shutdown_rx_slot,
+            server_handle_slot.clone(),
+            prep_handle_slot.clone(),
+            status_pub_handle.clone(),
+            deferred_pull,
+            managed_startup,
+        )
+    };
+
+    let plugin = LayerstreamPlugin {
+        plugin_id: initial_plugin.plugin_id().to_string(),
+        inner: Arc::new(StdRwLock::new(initial_plugin)),
         has_cli_model_sources,
-        listener_slot,
-        shutdown_rx_slot,
-        server_handle_slot.clone(),
-        prep_handle_slot.clone(),
-        status_pub_handle.clone(),
-        deferred_pull,
-        managed_startup,
-    );
+        cli_attach_url: attach_url,
+        state: state.clone(),
+        cache_root,
+        status_pub_handle: status_pub_handle.clone(),
+    };
 
     let result = tokio::select! {
         res = PluginRuntime::run(plugin) => res,

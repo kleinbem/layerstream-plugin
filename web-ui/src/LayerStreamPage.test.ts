@@ -119,11 +119,14 @@ describe("LayerStreamPage", () => {
       expect(screen.getByText("Hardware & Storage Preflight")).toBeInTheDocument();
     });
 
+    await fireEvent.click(screen.getByLabelText("Disable thinking"));
     await fireEvent.click(screen.getByRole("button", { name: "Run Smoke Test" }));
     await waitFor(() => {
       expect(screen.getByText(rustContracts.smoke_test.reply)).toBeInTheDocument();
     });
-    expect(calls.some((c) => c.tool === "smoke_test")).toBe(true);
+    expect(
+      calls.some((c) => c.tool === "smoke_test" && c.args.enable_thinking === false),
+    ).toBe(true);
 
     await fireEvent.click(screen.getByRole("button", { name: "Unload to 0 MB VRAM" }));
     await waitFor(() => {

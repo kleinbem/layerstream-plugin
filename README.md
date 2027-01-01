@@ -49,7 +49,7 @@ Measured bare-metal on an 8 GB NVIDIA Jetson Orin Nano with **INA3221 hardware p
 * **Sparse MoE streaming + TinyLFU hot-expert cache:** Inspects MoE router indices per layer, caches hot experts in a scan-resistant TinyLFU-LRU RAM cache (**15.8×–17.9× speedup** on `OLMoE-1B-7B`), reads scattered expert misses in parallel on Linux via `POSIX_FADV_RANDOM` + immediate `POSIX_FADV_DONTNEED` (`1,266 MiB/s`, `~0 MiB` page-cache growth, zero Tegra NVMe IRQ stalls), and switches to a single sequential full-layer `O_DIRECT` read when >50% of experts are active (e.g., during prompt prefill).
 * **Speculative verification (greedy & sampled):** Zero-VRAM n-gram speculation is built in, and `--draft-model` pairs a tiny resident draft GGUF (`0.5B`–`0.6B` on 8 GB GPUs) with adaptive draft depth (`6..20`) and Leviathan rejection sampling for `temperature > 0`.
 * **Fail-closed preflight advisor (`check`):** Run `layerstream check` to validate GPU availability, `O_DIRECT`, NVMe bandwidth, draft tokenizer compatibility, and expected throughput before serving.
-* **Native Mesh-LLM v3 Svelte 5 Web UI, typed operations & Prometheus `/metrics`:** Ships a compiled Svelte 5 UI bundle (`bundle/register-mesh-plugin-ui.js`, built from `web-ui/`) with Simple/Advanced modes, live residency & telemetry cards, Hugging Face quant advisor with resident-vs-streamed split bars, ~256 KiB GGUF header inspector, NVMe cache management, I/O tuning runner, a live Mesh-LLM **Configuration -> Plugins** section (`config_schema`), 8 typed MCP/plugin operations (`status`, `check`, `unload`, `inspect`, `recommend`, `tune`, `cache_list`, `cache_delete`), `plugin_status.v1` heartbeats, an operator skill (`skills/layerstream/SKILL.md`), an AI agent guide ([docs/ai-agents.md](docs/ai-agents.md)), and a `GET /metrics` Prometheus exposition endpoint. See [docs/COMPARISON.md](docs/COMPARISON.md) for a side-by-side comparison against `llama-server`, `llama-swap`, Ollama, LM Studio, AirLLM, and KTransformers.
+* **Native Mesh-LLM v3 Svelte 5 Web UI, typed operations & Prometheus `/metrics`:** Ships a compiled Svelte 5 UI bundle (`bundle/register-mesh-plugin-ui.js`, built from `web-ui/`) with Simple/Advanced modes, live residency & telemetry cards, Readiness Checklist, live Hugging Face GGUF search, Quant Advisor with one-click `Pull` and resident-vs-streamed split bars, ~256 KiB GGUF header inspector, NVMe cache management with runtime `Activate` (0 MB idle VRAM), Quick Inference Smoke Test with thinking-mode toggle & run history, live Prometheus `/metrics` viewer, a Mesh-LLM **Logs** tab contribution (`logs_request`), a live **Configuration -> Plugins** section (`config_schema`), 13 typed MCP/plugin operations (`status`, `check`, `unload`, `inspect`, `recommend`, `tune`, `cache_list`, `cache_delete`, `pull`, `smoke_test`, `search_hf`, `register_cached`, `metrics`), `plugin_status.v1` heartbeats, an operator skill (`skills/layerstream/SKILL.md`), an AI agent guide ([docs/ai-agents.md](docs/ai-agents.md)), and a `GET /metrics` Prometheus exposition endpoint. See [docs/COMPARISON.md](docs/COMPARISON.md) for a side-by-side comparison against `llama-server`, `llama-swap`, Ollama, LM Studio, AirLLM, and KTransformers.
 
 ## Mesh-LLM Console Web UI
 
@@ -67,9 +67,12 @@ mesh-llm plugins install Mesh-LLM/layerstream-plugin
 
 ### Recommended: Host-managed `[[models]]` (`model_assets.v1`, shared Hugging Face cache)
 
-On Mesh-LLM `>= 0.80.0`, configure `[[models]]` with `provider = "layerstream"` so `layerstream-plugin` shares `mesh-llm`'s Hugging Face cache, credentials, `HF_HUB_OFFLINE` policy, and `[models.source]` overrides (`repo`, `revision`, or `local_dir`) automatically — no duplicate GGUF download directory required:
+On Mesh-LLM `>= 0.80.0`, configure `[[models]]` with `provider = "layerstream"` so `layerstream-plugin` shares `mesh-llm`'s Hugging Face cache, credentials, `HF_HUB_OFFLINE` policy, and `[models.source]` overrides (`repo`, `revision`, or `local_dir`) automatically — no duplicate GGUF download directory required. Setting `[runtime] mode = "on_demand"` prevents Mesh-LLM from also keeping its built-in Skippy model resident in VRAM beside LayerStream:
 
 ```toml
+[runtime]
+mode = "on_demand"   # don't also keep a built-in model resident beside LayerStream
+
 [[plugin]]
 name = "layerstream"
 args = [
@@ -114,6 +117,24 @@ args = [
 ```
 
 *(Note: when passing `hf://` URIs via `--model`, pre-download with `layerstream pull` or let background pull finish before sending the first request.)*
+
+### Attach Mode (connect Mesh-LLM to a remote or already-running `layerstream serve`)
+
+To connect a laptop Mesh node (macOS/Windows/Linux) to an existing `layerstream serve` endpoint on a GPU workstation, Jetson Orin, or WSL 2 host without starting a local managed server, set `[plugin.settings] url` (or pass `--url`):
+
+```toml
+[[plugin]]
+name = "layerstream"
+
+[plugin.settings]
+url = "http://127.0.0.1:8080/v1"
+```
+
+Attach mode registers the endpoint as non-managed and never starts or stops the upstream server.
+
+### OpenAI Thinking / Reasoning Controls
+
+On thinking GGUF models (Qwen3, DeepSeek-R1, QwQ), `/v1/chat/completions` accepts `enable_thinking: false`, `chat_template_kwargs: { "enable_thinking": false }` (the form Mesh-LLM forwards), or `reasoning_effort: "none"` to emit direct assistant content without spending tokens on `<think>` blocks.
 
 ## Standalone CLI Mode (No Mesh-LLM Required)
 

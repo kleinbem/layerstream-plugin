@@ -66,6 +66,59 @@ pub(crate) struct ChatCompletionRequest {
     stop: Option<StopSpec>,
     #[serde(default)]
     response_format: Option<Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Map<String, Value>>,
+}
+
+/// Resolves whether reasoning/thinking tokens should be suppressed for this request.
+///
+/// Precedence:
+/// 1. Explicit top-level `enable_thinking` boolean.
+/// 2. `chat_template_kwargs.enable_thinking` boolean (the form Mesh-LLM forwards).
+/// 3. `reasoning_effort` (`"none"` / `"off"` / `"disabled"` disables thinking;
+///    `"low"` / `"medium"` / `"high"` keeps thinking enabled).
+pub(crate) fn resolve_disable_thinking(
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    chat_template_kwargs: Option<&serde_json::Map<String, Value>>,
+) -> std::result::Result<bool, String> {
+    if let Some(enabled) = enable_thinking {
+        return Ok(!enabled);
+    }
+    if let Some(kwargs) = chat_template_kwargs
+        && let Some(val) = kwargs.get("enable_thinking")
+        && !val.is_null()
+    {
+        let enabled = val
+            .as_bool()
+            .ok_or_else(|| "chat_template_kwargs.enable_thinking must be a boolean".to_string())?;
+        return Ok(!enabled);
+    }
+    if let Some(effort) = reasoning_effort {
+        match effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => return Ok(true),
+            "low" | "medium" | "high" => return Ok(false),
+            other => {
+                return Err(format!(
+                    "unsupported reasoning_effort '{other}'; expected none, low, medium, or high"
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Appends an empty `<think></think>` prefill block when thinking is disabled so
+/// Qwen3 / DeepSeek-R1 style thinking models emit direct assistant content immediately.
+pub(crate) fn apply_thinking_prefill(mut prompt: String, disable_thinking: bool) -> String {
+    if disable_thinking && !prompt.ends_with("</think>\n") {
+        prompt.push_str("<think>\n\n</think>\n");
+    }
+    prompt
 }
 
 pub(crate) async fn chat_completions(
@@ -105,6 +158,14 @@ pub(crate) async fn chat_completions(
     if let Err(msg) = sample.validate() {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
+    let disable_thinking = match resolve_disable_thinking(
+        req.enable_thinking,
+        req.reasoning_effort.as_deref(),
+        req.chat_template_kwargs.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
     // Acquire queue admission permit SYNCHRONOUSLY before returning 200 OK SSE headers so
     // queue saturation always returns HTTP 503 Service Unavailable (never 200 OK + [DONE]).
     let permit = match state.residency.try_acquire_admission() {
@@ -210,7 +271,7 @@ pub(crate) async fn chat_completions(
                 };
 
                 let prompt = match pair.target.apply_chat_template(&messages, true) {
-                    Ok(p) => p,
+                    Ok(p) => apply_thinking_prefill(p, disable_thinking),
                     Err(err) => {
                         tracing::error!("chat template error: {err:#}");
                         let err_chunk =
@@ -423,7 +484,10 @@ pub(crate) async fn chat_completions(
                 return Err(CancelledError.into());
             }
             let pair = lease.get_or_load(&residency_key(&entry), || state_bg.load_pair(&entry))?;
-            let prompt = pair.target.apply_chat_template(&messages, true)?;
+            let prompt = apply_thinking_prefill(
+                pair.target.apply_chat_template(&messages, true)?,
+                disable_thinking,
+            );
             let mut raw_output = String::new();
             let t0 = std::time::Instant::now();
             let summary = pair.target.generate_stream_with_cancel(
@@ -515,5 +579,44 @@ pub(crate) async fn chat_completions(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("worker panicked: {err}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{apply_thinking_prefill, resolve_disable_thinking};
+
+    #[test]
+    fn resolve_disable_thinking_honors_precedence_and_validates_inputs() {
+        assert!(!resolve_disable_thinking(None, None, None).unwrap());
+        assert!(resolve_disable_thinking(Some(false), Some("high"), None).unwrap());
+        assert!(!resolve_disable_thinking(Some(true), Some("none"), None).unwrap());
+
+        let mut kwargs = Map::new();
+        kwargs.insert("enable_thinking".into(), json!(false));
+        assert!(resolve_disable_thinking(None, Some("high"), Some(&kwargs)).unwrap());
+
+        kwargs.insert("enable_thinking".into(), json!("nope"));
+        assert!(resolve_disable_thinking(None, None, Some(&kwargs)).is_err());
+
+        assert!(resolve_disable_thinking(None, Some("none"), None).unwrap());
+        assert!(resolve_disable_thinking(None, Some("OFF"), None).unwrap());
+        assert!(!resolve_disable_thinking(None, Some("medium"), None).unwrap());
+        assert!(resolve_disable_thinking(None, Some("turbo"), None).is_err());
+
+        let mut null_kwargs = Map::new();
+        null_kwargs.insert("enable_thinking".into(), Value::Null);
+        assert!(resolve_disable_thinking(None, Some("disabled"), Some(&null_kwargs)).unwrap());
+    }
+
+    #[test]
+    fn apply_thinking_prefill_appends_empty_think_block_once() {
+        let base = "<|im_start|>assistant\n".to_string();
+        assert_eq!(apply_thinking_prefill(base.clone(), false), base);
+        let disabled = apply_thinking_prefill(base, true);
+        assert!(disabled.ends_with("<think>\n\n</think>\n"));
+        assert_eq!(apply_thinking_prefill(disabled.clone(), true), disabled);
     }
 }

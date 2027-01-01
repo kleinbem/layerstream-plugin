@@ -296,6 +296,7 @@
     prompt: string;
     max_tokens: number;
     temperature: number;
+    enable_thinking?: boolean;
   }): void {
     void runAction("Smoke test", async () => {
       const res = await callTool<SmokeTestResponse>(host, "smoke_test", args);

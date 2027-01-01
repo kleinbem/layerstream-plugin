@@ -60,6 +60,14 @@ If you touch the Mesh-LLM Web UI (`web-ui/`):
 (cd web-ui && npm ci && npm run check && npm test && npm run build)
 ```
 
+To test a local binary + Web UI bundle inside a live `mesh-llm` console, package a preview tarball containing `layerstream`, `plugin.toml`, `plugin-manifest.json` (`./layerstream --print-package-manifest`), `bundle/`, and `skills/` and install it with:
+
+```bash
+mesh-llm plugins install --archive layerstream-preview.tar.gz --name layerstream
+```
+
+For release cutting and interrupted-release recovery, see [`RELEASING.md`](RELEASING.md).
+
 If you touch Python bindings or CUDA wheel packaging:
 
 ```bash
