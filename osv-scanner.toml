@@ -1,0 +1,7 @@
+# chrono is flagged as unmaintained, not as vulnerable; it comes in only through
+# rmcp and schemars via mesh-llm-plugin, so dropping it waits on those crates.
+# background: chronotope/chrono#1768 (closed), tracking: kleinbem/layerstream-plugin#234
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-11
+reason = "chrono unmaintained (no vulnerability); transitive via rmcp and schemars (mesh-llm-plugin); tracking: kleinbem/layerstream-plugin#234"
