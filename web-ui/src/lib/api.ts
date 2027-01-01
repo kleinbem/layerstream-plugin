@@ -219,6 +219,27 @@ export type CacheDeleteResponse = {
   readonly freed_gib: number;
 };
 
+export type PullResponse = {
+  readonly spec: string;
+  readonly local_path: string;
+  readonly shard_count: number;
+  readonly total_bytes: number;
+  readonly total_gib: number;
+};
+
+export type SmokeTestResponse = {
+  readonly model: string;
+  readonly reply: string;
+  readonly prompt_tokens: number;
+  readonly completion_tokens: number;
+  readonly finish_reason: string | null;
+  readonly elapsed_secs: number;
+  readonly decode_tok_s: number;
+  readonly io_mib_s: number;
+  readonly resident_layers: number;
+  readonly total_layers: number;
+};
+
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;

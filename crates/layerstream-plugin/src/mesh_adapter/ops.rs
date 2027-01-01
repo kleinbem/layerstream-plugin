@@ -2,7 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, header};
+use hyper_util::rt::TokioIo;
 use layerstream_core::{
     HardwareProfile, ProfileOverride, StreamEngine, TunedProfile, default_tuning_dir,
     hardware_fingerprint, hf, probe_dir_storage_mib_per_s, probe_storage_mib_per_s,
@@ -14,19 +19,24 @@ use layerstream_server::{
 use mesh_llm_plugin::{OperationRouter, PluginError, json_schema_operation};
 use parking_lot::RwLock as StdRwLock;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use super::BackendHandle;
 use super::VERSION;
 use super::args::{
     CacheDeleteOpArgs, CheckModelVerdict, CheckResponse, EmptyArgs, HardwareProfileSummary,
-    InspectOpArgs, ModelStatusEntry, NegotiatedCaps, RecommendOpArgs, RecommendResponse,
-    StatusResponse, TuneMode, TuneOpArgs, TuneResponse, UnloadResponse, trim_non_blank,
+    InspectOpArgs, ModelStatusEntry, NegotiatedCaps, PullOpArgs, PullResponse, RecommendOpArgs,
+    RecommendResponse, SmokeTestOpArgs, SmokeTestResponse, StatusResponse, TuneMode, TuneOpArgs,
+    TuneResponse, UnloadResponse, trim_non_blank,
 };
 use super::cache::{delete_cached_model, list_cached_models};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const MAX_SMOKE_PROMPT_CHARS: usize = 4096;
+const MAX_SMOKE_TOKENS: u32 = 256;
+const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Collects every on-disk GGUF file required by currently registered models, including
 /// primary weights, every shard of split GGUFs, and optional speculative draft models.
@@ -165,6 +175,7 @@ pub(super) fn build_operation_router(
 
     // 1. status
     {
+        let endpoint_url = endpoint_url.clone();
         let state = state.clone();
         let cache_dir = cache_dir.clone();
         let profile_override = profile_override.clone();
@@ -559,6 +570,8 @@ pub(super) fn build_operation_router(
 
     // 8. cache_delete
     {
+        let state = state.clone();
+        let cache_dir = cache_dir.clone();
         router.add_json::<CacheDeleteOpArgs, Value, _>(
             json_schema_operation::<CacheDeleteOpArgs>(
                 "cache_delete",
@@ -582,5 +595,424 @@ pub(super) fn build_operation_router(
         );
     }
 
+    // 9. pull
+    {
+        router.add_json::<PullOpArgs, Value, _>(
+            json_schema_operation::<PullOpArgs>(
+                "pull",
+                "Download and verify a Hugging Face GGUF model (and all sibling shards) into cache_dir.",
+            ),
+            move |args, _ctx| {
+                let cache_dir = cache_dir.read().clone();
+                Box::pin(async move {
+                    let spec = args.spec.trim().to_string();
+                    if !spec.starts_with("hf://") {
+                        return Err(PluginError::invalid_params(
+                            "spec must be a Hugging Face URI starting with 'hf://'",
+                        ));
+                    }
+                    hf::HfSpec::parse(&spec)
+                        .map_err(|e| PluginError::invalid_params(format!("{e:#}")))?;
+
+                    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<PullResponse> {
+                        let local_path = hf::ensure_hf_downloaded(&spec, &cache_dir)?;
+                        let (shard_count, total_bytes) = measure_downloaded_shards(&local_path);
+                        Ok(PullResponse {
+                            spec,
+                            local_path: local_path.display().to_string(),
+                            shard_count,
+                            total_bytes,
+                            total_gib: total_bytes as f64 / BYTES_PER_GIB,
+                        })
+                    })
+                    .await
+                    .map_err(|e| PluginError::internal(format!("pull join failed: {e}")))?
+                    .map_err(|e| PluginError::internal(format!("{e:#}")))?;
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    // 10. smoke_test
+    {
+        router.add_json::<SmokeTestOpArgs, Value, _>(
+            json_schema_operation::<SmokeTestOpArgs>(
+                "smoke_test",
+                "Run a bounded chat-completion smoke test against a registered model and return the reply alongside live decode tok/s and streaming I/O telemetry.",
+            ),
+            move |args, _ctx| {
+                let endpoint_url = endpoint_url.clone();
+                let state = state.clone();
+                Box::pin(async move {
+                    let prompt = args.prompt.trim().to_string();
+                    if prompt.is_empty() {
+                        return Err(PluginError::invalid_params("prompt must not be empty"));
+                    }
+                    if prompt.chars().count() > MAX_SMOKE_PROMPT_CHARS {
+                        return Err(PluginError::invalid_params(format!(
+                            "prompt exceeds maximum length of {MAX_SMOKE_PROMPT_CHARS} characters"
+                        )));
+                    }
+                    let max_tokens = args.max_tokens.unwrap_or(32).clamp(1, MAX_SMOKE_TOKENS);
+                    let temperature = args.temperature.unwrap_or(0.0);
+                    if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+                        return Err(PluginError::invalid_params(
+                            "temperature must be between 0.0 and 2.0",
+                        ));
+                    }
+
+                    let registry = state.registry_snapshot();
+                    let requested = trim_non_blank(args.model);
+                    let model_id = match requested {
+                        Some(id) => {
+                            if registry.get(&id).is_none() {
+                                return Err(PluginError::invalid_params(format!(
+                                    "model '{id}' is not registered"
+                                )));
+                            }
+                            id
+                        }
+                        None => registry
+                            .list()
+                            .first()
+                            .map(|m| m.id.clone())
+                            .ok_or_else(|| {
+                                PluginError::invalid_params(
+                                    "no models are registered for smoke_test",
+                                )
+                            })?,
+                    };
+
+                    let resp = run_loopback_smoke_test(
+                        &endpoint_url,
+                        &state,
+                        &model_id,
+                        &prompt,
+                        max_tokens,
+                        temperature,
+                    )
+                    .await
+                    .map_err(|e| PluginError::internal(format!("{e:#}")))?;
+
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
     router
+}
+
+fn measure_downloaded_shards(primary: &Path) -> (usize, u64) {
+    let Some(parent) = primary.parent() else {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        return (1, len);
+    };
+    let Some(fname) = primary.file_name().and_then(|s| s.to_str()) else {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        return (1, len);
+    };
+    let expanded = hf::expand_gguf_shard_filename(fname);
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for shard in expanded {
+        if let Ok(meta) = std::fs::metadata(parent.join(shard)) {
+            count += 1;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    if count == 0 {
+        let len = std::fs::metadata(primary).map(|m| m.len()).unwrap_or(0);
+        (1, len)
+    } else {
+        (count, total)
+    }
+}
+
+fn parse_loopback_host_port(endpoint_url: &str) -> anyhow::Result<String> {
+    let rest = endpoint_url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("endpoint_url must use http:// loopback"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if !(host_port.starts_with("127.0.0.1:") || host_port.starts_with("[::1]:")) {
+        anyhow::bail!("refusing non-loopback smoke_test endpoint '{host_port}'");
+    }
+    Ok(host_port.to_string())
+}
+
+async fn run_loopback_smoke_test(
+    endpoint_url: &str,
+    state: &BackendHandle,
+    model_id: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f32,
+) -> anyhow::Result<SmokeTestResponse> {
+    let host_port = parse_loopback_host_port(endpoint_url)?;
+    let started = Instant::now();
+    let payload = serde_json::to_vec(&json!({
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": false
+    }))?;
+
+    let (status_code, body_bytes) = tokio::time::timeout(SMOKE_TEST_TIMEOUT, async move {
+        let stream = TcpStream::connect(&host_port).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::HOST, &host_port)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(payload)))?;
+        let res = sender.send_request(req).await?;
+        let status = res.status();
+        let body = res.into_body().collect().await?.to_bytes();
+        Ok::<_, anyhow::Error>((status, body))
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "smoke_test timed out after {}s",
+            SMOKE_TEST_TIMEOUT.as_secs()
+        )
+    })??;
+
+    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(
+        |_| json!({ "error": { "message": String::from_utf8_lossy(&body_bytes).to_string() } }),
+    );
+    if !status_code.is_success() {
+        let msg = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("inference request failed");
+        anyhow::bail!("HTTP {}: {msg}", status_code.as_u16());
+    }
+
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reasoning = parsed
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply = if !content.is_empty() {
+        content.to_string()
+    } else if !reasoning.is_empty() {
+        format!("[reasoning] {reasoning}")
+    } else {
+        String::new()
+    };
+    let finish_reason = parsed
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let prompt_tokens = parsed
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = parsed
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let telemetry = state.telemetry_snapshot();
+    let decode_tok_s = if telemetry.last_decode_tok_s > 0.0 {
+        telemetry.last_decode_tok_s
+    } else if elapsed_secs > 0.0 && completion_tokens > 0 {
+        completion_tokens as f64 / elapsed_secs
+    } else {
+        0.0
+    };
+
+    Ok(SmokeTestResponse {
+        model: model_id.to_string(),
+        reply,
+        prompt_tokens,
+        completion_tokens,
+        finish_reason,
+        elapsed_secs,
+        decode_tok_s,
+        io_mib_s: telemetry.last_io_mib_s,
+        resident_layers: telemetry.last_resident_layers,
+        total_layers: telemetry.last_total_layers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use layerstream_core::KvCacheType;
+    use layerstream_server::{AppState, ModelRegistry, ServerConfig};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+
+    use super::{
+        BackendHandle, measure_downloaded_shards, parse_loopback_host_port, run_loopback_smoke_test,
+    };
+
+    fn test_backend_handle() -> BackendHandle {
+        BackendHandle::in_process(AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 4096,
+            n_batch: 512,
+            n_threads: 2,
+            resident_layers: Some(0),
+            vram_budget_bytes: 0,
+            vram_budget_auto: true,
+            kv_cache_type: KvCacheType::Q8_0,
+            use_gpu: false,
+            allow_slow: false,
+            prefer_direct_io: true,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: true,
+            io_threads: Some(4),
+            expert_cache_bytes: None,
+            idle_timeout: Duration::from_secs(60),
+            enable_ngram_speculation: true,
+            max_draft_tokens: 8,
+            max_queued_requests: 4,
+        }))
+    }
+
+    #[test]
+    fn loopback_endpoint_parser_rejects_remote_hosts() {
+        assert_eq!(
+            parse_loopback_host_port("http://127.0.0.1:41234/v1").expect("ipv4 loopback"),
+            "127.0.0.1:41234"
+        );
+        assert_eq!(
+            parse_loopback_host_port("http://[::1]:41234/v1").expect("ipv6 loopback"),
+            "[::1]:41234"
+        );
+        assert!(parse_loopback_host_port("https://127.0.0.1:41234/v1").is_err());
+        assert!(parse_loopback_host_port("http://example.com:80/v1").is_err());
+    }
+
+    #[test]
+    fn measure_downloaded_shards_sums_multipart_and_single_ggufs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s1 = dir.path().join("model-00001-of-00002.gguf");
+        let s2 = dir.path().join("model-00002-of-00002.gguf");
+        std::fs::write(&s1, vec![0u8; 1024]).expect("write s1");
+        std::fs::write(&s2, vec![0u8; 2048]).expect("write s2");
+        assert_eq!(measure_downloaded_shards(&s1), (2, 3072));
+
+        let single = dir.path().join("single.gguf");
+        std::fs::write(&single, vec![0u8; 512]).expect("write single");
+        assert_eq!(measure_downloaded_shards(&single), (1, 512));
+
+        let missing = dir.path().join("missing.gguf");
+        assert_eq!(measure_downloaded_shards(&missing), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn run_loopback_smoke_test_handles_content_reasoning_empty_and_errors() {
+        async fn mock_chat(Json(body): Json<Value>) -> (StatusCode, String) {
+            match body["model"].as_str().unwrap_or("") {
+                "content-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": "4"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+                    })
+                    .to_string(),
+                ),
+                "thinking-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": "", "reasoning_content": "2+2=4"}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })
+                    .to_string(),
+                ),
+                "empty-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 0}
+                    })
+                    .to_string(),
+                ),
+                "err-model" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": {"message": "worker OOM"}}).to_string(),
+                ),
+                _ => (StatusCode::BAD_GATEWAY, "upstream died".to_string()),
+            }
+        }
+
+        let app = Router::new().route("/v1/chat/completions", post(mock_chat));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}/v1");
+        let state = test_backend_handle();
+
+        let ok = run_loopback_smoke_test(&endpoint, &state, "content-model", "2+2?", 8, 0.0)
+            .await
+            .expect("content smoke test");
+        assert_eq!(ok.reply, "4");
+        assert_eq!(ok.prompt_tokens, 10);
+        assert_eq!(ok.completion_tokens, 1);
+        assert_eq!(ok.finish_reason.as_deref(), Some("stop"));
+        assert!(ok.decode_tok_s > 0.0);
+
+        let think = run_loopback_smoke_test(&endpoint, &state, "thinking-model", "2+2?", 4, 0.0)
+            .await
+            .expect("thinking smoke test");
+        assert_eq!(think.reply, "[reasoning] 2+2=4");
+        assert_eq!(think.completion_tokens, 4);
+
+        let empty = run_loopback_smoke_test(&endpoint, &state, "empty-model", "hi", 4, 0.0)
+            .await
+            .expect("empty smoke test");
+        assert_eq!(empty.reply, "");
+        assert_eq!(empty.decode_tok_s, 0.0);
+
+        let err = run_loopback_smoke_test(&endpoint, &state, "err-model", "hi", 4, 0.0)
+            .await
+            .expect_err("500 error");
+        assert!(err.to_string().contains("HTTP 500: worker OOM"), "{err}");
+
+        let bad_json = run_loopback_smoke_test(&endpoint, &state, "bad-json", "hi", 4, 0.0)
+            .await
+            .expect_err("502 error");
+        assert!(
+            bad_json.to_string().contains("HTTP 502: upstream died"),
+            "{bad_json}"
+        );
+
+        let remote_err = run_loopback_smoke_test(
+            "http://example.com:80/v1",
+            &state,
+            "content-model",
+            "hi",
+            4,
+            0.0,
+        )
+        .await
+        .expect_err("non-loopback error");
+        assert!(
+            remote_err.to_string().contains("non-loopback"),
+            "{remote_err}"
+        );
+
+        srv.abort();
+    }
 }

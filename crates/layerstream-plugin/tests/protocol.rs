@@ -709,7 +709,7 @@ async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<
     let manifest = init_resp.manifest.context("missing manifest")?;
     let web_ui = manifest.web_ui.as_ref().context("missing web_ui")?;
     assert_eq!(web_ui.pages[0].id, "streaming");
-    assert_eq!(manifest.operations.len(), 8);
+    assert_eq!(manifest.operations.len(), 10);
 
     // 1. status (wait briefly for background model registration to finish)
     let mut req_id = 2u64;
@@ -846,6 +846,100 @@ async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<
     req_id += 1;
     assert_eq!(cd["deleted"], "stale.gguf");
     assert!(!stale_gguf.exists());
+
+    // 9. pull (scheme & spec validation + offline cache hit)
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "pull",
+        json!({ "spec": "/local/model.gguf" }),
+        "must be a Hugging Face URI",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "pull",
+        json!({ "spec": "hf://invalid-no-slash" }),
+        "invalid",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    let cached_hf_gguf =
+        layerstream_core::hf::HfSpec::parse("hf://demo/repo:model.gguf")?.cache_path(&cache_dir);
+    if let Some(parent) = cached_hf_gguf.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&cached_hf_gguf, vec![0u8; 1024])?;
+    let pulled = invoke_op(
+        &mut stream,
+        req_id,
+        "pull",
+        json!({ "spec": "hf://demo/repo:model.gguf" }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(pulled["spec"], "hf://demo/repo:model.gguf");
+    assert_eq!(pulled["shard_count"], 1);
+    assert_eq!(pulled["total_bytes"], 1024);
+
+    // 10. smoke_test (validation guards + loopback dispatch)
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "smoke_test",
+        json!({ "prompt": "   " }),
+        "prompt must not be empty",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "smoke_test",
+        json!({ "prompt": "a".repeat(4097) }),
+        "exceeds maximum length",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "smoke_test",
+        json!({ "prompt": "hi", "temperature": 3.5 }),
+        "temperature must be between 0.0 and 2.0",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "smoke_test",
+        json!({ "prompt": "hi", "model": "nonexistent" }),
+        "is not registered",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    // Dispatching smoke_test against the synthetic minimal GGUF exercises the full
+    // default-model resolution and loopback HTTP path, returning an HTTP error cleanly.
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "smoke_test",
+        json!({ "prompt": "hi", "max_tokens": 2 }),
+        "HTTP ",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
 
     // Clean shutdown
     let shutdown = exchange_handling_status(

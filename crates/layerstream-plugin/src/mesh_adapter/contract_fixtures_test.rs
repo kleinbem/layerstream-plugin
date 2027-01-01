@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::args::{
     CacheDeleteResponse, CacheEntry, CacheListResponse, CheckModelVerdict, CheckResponse,
-    HardwareProfileSummary, ModelStatusEntry, NegotiatedCaps, RecommendResponse, StatusResponse,
-    TuneResponse, UnloadResponse,
+    HardwareProfileSummary, ModelStatusEntry, NegotiatedCaps, PullResponse, RecommendResponse,
+    SmokeTestResponse, StatusResponse, TuneResponse, UnloadResponse,
 };
 use super::manifest::build_manifest;
 use super::{
@@ -118,6 +118,8 @@ fn manifest_registers_inference_provider_web_ui_config_schema_and_all_ops() {
         "tune",
         "cache_list",
         "cache_delete",
+        "pull",
+        "smoke_test",
     ] {
         assert!(op_names.contains(&expected), "missing operation {expected}");
     }
@@ -303,6 +305,25 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         freed_bytes: 4_294_967_296,
         freed_gib: 4.0,
     };
+    let pull = PullResponse {
+        spec: "hf://Qwen/Qwen2.5-14B-Instruct-GGUF:qwen2.5-14b-instruct-q4_k_m.gguf".to_string(),
+        local_path: "/home/user/.cache/layerstream/models/Qwen--Qwen2.5-14B-Instruct-GGUF@main/qwen2.5-14b-instruct-q4_k_m.gguf".to_string(),
+        shard_count: 1,
+        total_bytes: 8_988_115_328,
+        total_gib: 8.37,
+    };
+    let smoke_test = SmokeTestResponse {
+        model: "qwen2.5-14b-q4_k_m".to_string(),
+        reply: "Hello! LayerStream is streaming cleanly.".to_string(),
+        prompt_tokens: 18,
+        completion_tokens: 9,
+        finish_reason: Some("stop".to_string()),
+        elapsed_secs: 0.72,
+        decode_tok_s: 12.5,
+        io_mib_s: 3150.0,
+        resident_layers: 18,
+        total_layers: 48,
+    };
 
     let bundle = json!({
         "manifest_ops": build_manifest("layerstream", None)
@@ -317,6 +338,8 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "tune": tune,
         "cache_list": cache_list,
         "cache_delete": cache_delete,
+        "pull": pull,
+        "smoke_test": smoke_test,
     });
 
     fn assert_json_shape_eq(path: &str, expected: &Value, actual: &Value) {
@@ -369,6 +392,8 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "tune",
         "cache_list",
         "cache_delete",
+        "pull",
+        "smoke_test",
     ] {
         assert_json_shape_eq(key, &bundle[key], &existing[key]);
     }

@@ -12,13 +12,16 @@
   let {
     recommendation,
     inspection,
+    pullingUri,
     busyOp,
     onRecommend,
     onInspect,
+    onPull,
     onCopySnippet,
   }: {
     recommendation: RecommendResponse | null;
     inspection: InspectResponse | null;
+    pullingUri: string | null;
     busyOp: string | null;
     onRecommend: (args: {
       repo: string;
@@ -28,6 +31,7 @@
       no_draft: boolean;
     }) => void;
     onInspect: (spec: string) => void;
+    onPull: (spec: string, quant: string) => void;
     onCopySnippet: (label: string, text: string) => void;
   } = $props();
 
@@ -155,7 +159,9 @@
       <div class="summary-bar">
         <span><strong>{recommendation.repo_id}@{recommendation.revision}</strong></span>
         <span>
-          VRAM: {recommendation.free_vram_gib.toFixed(1)} GiB{#if recommendation.vram_fallback}{" "}(default — override above){/if}
+          VRAM: {recommendation.free_vram_gib.toFixed(1)} GiB{recommendation.vram_fallback
+            ? " (default — override above)"
+            : ""}
         </span>
         <span>Storage: {formatSpeed(recommendation.storage_mib_s)}</span>
         <span>Draft: {recommendation.draft_enabled ? "enabled" : "off"}</span>
@@ -215,6 +221,14 @@
                 </td>
                 <td class="nowrap">
                   <div class="row-actions">
+                    <button
+                      type="button"
+                      class="btn primary small-btn"
+                      disabled={busyOp !== null}
+                      onclick={() => onPull(rec.hf_uri, rec.candidate.quant)}
+                    >
+                      {pullingUri === rec.hf_uri ? "Pulling…" : "Pull"}
+                    </button>
                     <button
                       type="button"
                       class="btn small-btn"

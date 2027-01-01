@@ -95,6 +95,29 @@ pub struct CacheDeleteOpArgs {
     pub relative_path: String,
 }
 
+/// Arguments for the `pull` operation (download a Hugging Face GGUF artifact into `cache_dir`).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct PullOpArgs {
+    /// Hugging Face GGUF URI (`hf://org/repo:file.gguf[@rev]`).
+    pub spec: String,
+}
+
+/// Arguments for the `smoke_test` operation (send a bounded chat completion to a registered model).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SmokeTestOpArgs {
+    /// Registered model ID (defaults to the first registered model when omitted).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// User prompt to send (max 4,096 characters).
+    pub prompt: String,
+    /// Maximum tokens to generate (clamped to `1..=256`, default `32`).
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Sampling temperature (`0.0..=2.0`, default `0.0` greedy).
+    #[serde(default)]
+    pub temperature: Option<f32>,
+}
+
 /// Negotiated optional host capabilities observed during `initialize`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct NegotiatedCaps {
@@ -248,6 +271,31 @@ pub struct CacheDeleteResponse {
     pub deleted: String,
     pub freed_bytes: u64,
     pub freed_gib: f64,
+}
+
+/// Response payload for `pull`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullResponse {
+    pub spec: String,
+    pub local_path: String,
+    pub shard_count: usize,
+    pub total_bytes: u64,
+    pub total_gib: f64,
+}
+
+/// Response payload for `smoke_test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmokeTestResponse {
+    pub model: String,
+    pub reply: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub finish_reason: Option<String>,
+    pub elapsed_secs: f64,
+    pub decode_tok_s: f64,
+    pub io_mib_s: f64,
+    pub resident_layers: u32,
+    pub total_layers: u32,
 }
 
 pub(super) fn trim_non_blank(raw: Option<String>) -> Option<String> {

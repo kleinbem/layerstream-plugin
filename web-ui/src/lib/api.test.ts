@@ -16,7 +16,9 @@ import {
   type CacheDeleteResponse,
   type CacheListResponse,
   type CheckResponse,
+  type PullResponse,
   type RecommendResponse,
+  type SmokeTestResponse,
   type StatusResponse,
   type TuneResponse,
   type UnloadResponse,
@@ -106,6 +108,8 @@ describe("api formatting & status helpers", () => {
     const tune: TuneResponse = rustContracts.tune;
     const cacheList: CacheListResponse = rustContracts.cache_list;
     const cacheDelete: CacheDeleteResponse = rustContracts.cache_delete;
+    const pull: PullResponse = rustContracts.pull;
+    const smokeTest: SmokeTestResponse = rustContracts.smoke_test;
 
     expect(rustContracts.manifest_ops).toEqual([
       "status",
@@ -116,6 +120,8 @@ describe("api formatting & status helpers", () => {
       "tune",
       "cache_list",
       "cache_delete",
+      "pull",
+      "smoke_test",
     ]);
     expect(status.plugin_name).toBe("layerstream");
     expect(check.hardware_fingerprint).toBe(tune.hardware_fingerprint);
@@ -123,5 +129,7 @@ describe("api formatting & status helpers", () => {
     expect(recommend.candidates.length).toBeGreaterThan(0);
     expect(cacheList.entries[0]?.active).toBe(true);
     expect(cacheDelete.freed_gib).toBe(4.0);
+    expect(pull.shard_count).toBe(1);
+    expect(smokeTest.decode_tok_s).toBeGreaterThan(0);
   });
 });

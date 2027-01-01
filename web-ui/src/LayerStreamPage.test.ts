@@ -97,6 +97,7 @@ describe("LayerStreamPage", () => {
         };
       }
       if (tool === "check") return rustContracts.check;
+      if (tool === "smoke_test") return rustContracts.smoke_test;
       if (tool === "unload") {
         loaded = false;
         return rustContracts.unload;
@@ -109,13 +110,19 @@ describe("LayerStreamPage", () => {
     await waitFor(() => {
       expect(screen.getByText("edge-unified-cuda-nvme")).toBeInTheDocument();
     });
-    expect(screen.getByText("qwen2.5-14b-q4_k_m")).toBeInTheDocument();
+    expect(screen.getAllByText("qwen2.5-14b-q4_k_m").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/PID 4242/)).toBeInTheDocument();
 
     await fireEvent.click(screen.getByRole("button", { name: "Run Preflight Check" }));
     await waitFor(() => {
       expect(screen.getByText("Hardware & Storage Preflight")).toBeInTheDocument();
     });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Run Smoke Test" }));
+    await waitFor(() => {
+      expect(screen.getByText(rustContracts.smoke_test.reply)).toBeInTheDocument();
+    });
+    expect(calls.some((c) => c.tool === "smoke_test")).toBe(true);
 
     await fireEvent.click(screen.getByRole("button", { name: "Unload to 0 MB VRAM" }));
     await waitFor(() => {
@@ -136,6 +143,8 @@ describe("LayerStreamPage", () => {
     const { host, calls } = createMockHost(async (tool) => {
       if (tool === "status") return rustContracts.status;
       if (tool === "recommend") return rustContracts.recommend;
+      if (tool === "pull") return rustContracts.pull;
+      if (tool === "cache_list") return rustContracts.cache_list;
       if (tool === "inspect") {
         return {
           gguf_version: 3,
@@ -196,6 +205,12 @@ describe("LayerStreamPage", () => {
     await waitFor(() => {
       expect(calls.some((c) => c.tool === "inspect")).toBe(true);
       expect(screen.getByText(/MTP 1 heads/)).toBeInTheDocument();
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.tool === "pull")).toBe(true);
+      expect(calls.some((c) => c.tool === "cache_list")).toBe(true);
     });
   });
 

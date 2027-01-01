@@ -14,7 +14,9 @@
     type CheckResponse,
     type HardwareProfileOverride,
     type InspectResponse,
+    type PullResponse,
     type RecommendResponse,
+    type SmokeTestResponse,
     type StatusResponse,
     type TuneResponse,
     type UnloadResponse,
@@ -54,8 +56,10 @@
 
   let status = $state.raw<StatusResponse | null>(null);
   let check = $state.raw<CheckResponse | null>(null);
+  let smokeTest = $state.raw<SmokeTestResponse | null>(null);
   let recommendation = $state.raw<RecommendResponse | null>(null);
   let inspection = $state.raw<InspectResponse | null>(null);
+  let pullingUri = $state<string | null>(null);
   let cache = $state.raw<CacheListResponse | null>(null);
   let tune = $state.raw<TuneResponse | null>(null);
 
@@ -207,6 +211,45 @@
       if (!mounted) return;
       inspection = res;
       notifyFeedback("good", "GGUF header inspected", res.summary_line ?? res.architecture);
+    });
+  }
+
+  function handlePull(spec: string, quant: string): void {
+    void runAction(`Pull ${quant}`, async () => {
+      pullingUri = spec;
+      try {
+        const res = await callTool<PullResponse>(host, "pull", { spec });
+        if (!mounted) return;
+        await loadCache();
+        if (!mounted) return;
+        notifyFeedback(
+          "good",
+          `Downloaded ${quant}`,
+          `${formatGiB(res.total_gib)} (${res.shard_count} shard${res.shard_count === 1 ? "" : "s"}) -> ${res.local_path}`,
+        );
+      } finally {
+        if (mounted) pullingUri = null;
+      }
+    });
+  }
+
+  function handleRunSmokeTest(args: {
+    model?: string;
+    prompt: string;
+    max_tokens: number;
+    temperature: number;
+  }): void {
+    void runAction("Smoke test", async () => {
+      const res = await callTool<SmokeTestResponse>(host, "smoke_test", args);
+      if (!mounted) return;
+      smokeTest = res;
+      await refreshStatus(false);
+      if (!mounted) return;
+      notifyFeedback(
+        "good",
+        "Smoke test complete",
+        `${res.model} · ${res.completion_tokens} tok in ${res.elapsed_secs.toFixed(2)}s (${res.decode_tok_s.toFixed(1)} tok/s)`,
+      );
     });
   }
 
@@ -531,19 +574,23 @@
     <OverviewTab
       {status}
       {check}
+      {smokeTest}
       {viewMode}
       {busyOp}
       onUnload={handleUnload}
       onRunCheck={handleRunCheck}
+      onRunSmokeTest={handleRunSmokeTest}
       onCopySnippet={handleCopySnippet}
     />
   {:else if tab === "advisor"}
     <AdvisorTab
       {recommendation}
       {inspection}
+      {pullingUri}
       {busyOp}
       onRecommend={handleRecommend}
       onInspect={handleInspect}
+      onPull={handlePull}
       onCopySnippet={handleCopySnippet}
     />
   {:else if tab === "cache"}
