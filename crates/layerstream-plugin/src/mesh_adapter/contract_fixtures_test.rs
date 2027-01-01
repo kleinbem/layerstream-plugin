@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 
 use super::args::{
     CacheDeleteResponse, CacheEntry, CacheListResponse, CheckModelVerdict, CheckResponse,
-    HardwareProfileSummary, ModelStatusEntry, NegotiatedCaps, PullResponse, RecommendResponse,
-    SmokeTestResponse, StatusResponse, TuneResponse, UnloadResponse,
+    HardwareProfileSummary, MetricsResponse, ModelStatusEntry, NegotiatedCaps, PullResponse,
+    RecommendResponse, RegisterCachedResponse, SearchHfResponse, SmokeTestResponse, StatusResponse,
+    TuneResponse, UnloadResponse,
 };
 use super::manifest::build_manifest;
 use super::{
@@ -82,6 +83,9 @@ fn manifest_registers_inference_provider_web_ui_config_schema_and_all_ops() {
         web_ui.config_sections[0].parent_tab.as_deref(),
         Some("integrations")
     );
+    assert_eq!(web_ui.contributions.len(), 1);
+    assert_eq!(web_ui.contributions[0].id, "logs-streaming");
+    assert_eq!(web_ui.contributions[0].slot, "logs_request");
 
     let schema = manifest
         .config_schema
@@ -120,6 +124,9 @@ fn manifest_registers_inference_provider_web_ui_config_schema_and_all_ops() {
         "cache_delete",
         "pull",
         "smoke_test",
+        "search_hf",
+        "register_cached",
+        "metrics",
     ] {
         assert!(op_names.contains(&expected), "missing operation {expected}");
     }
@@ -324,6 +331,30 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         resident_layers: 18,
         total_layers: 48,
     };
+    let search_hf = SearchHfResponse {
+        query: "Qwen2.5".to_string(),
+        items: vec![hf::HfSearchItem {
+            id: "Qwen/Qwen2.5-14B-Instruct-GGUF".to_string(),
+            downloads: 125_000,
+            likes: 850,
+            pipeline_tag: Some("text-generation".to_string()),
+            gated: false,
+            url: "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-GGUF".to_string(),
+        }],
+    };
+    let register_cached = RegisterCachedResponse {
+        model: status.models[0].clone(),
+        already_registered: false,
+    };
+    let metrics = MetricsResponse {
+        endpoint_url: "http://127.0.0.1:41234/v1".to_string(),
+        metrics_url: "http://127.0.0.1:41234/metrics".to_string(),
+        text: "layerstream_requests_total 12\n".to_string(),
+        requests_total: 12,
+        loaded: false,
+        worker_isolated: true,
+        worker_pid: None,
+    };
 
     let bundle = json!({
         "manifest_ops": build_manifest("layerstream", None)
@@ -340,6 +371,9 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "cache_delete": cache_delete,
         "pull": pull,
         "smoke_test": smoke_test,
+        "search_hf": search_hf,
+        "register_cached": register_cached,
+        "metrics": metrics,
     });
 
     fn assert_json_shape_eq(path: &str, expected: &Value, actual: &Value) {
@@ -394,6 +428,9 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "cache_delete",
         "pull",
         "smoke_test",
+        "search_hf",
+        "register_cached",
+        "metrics",
     ] {
         assert_json_shape_eq(key, &bundle[key], &existing[key]);
     }

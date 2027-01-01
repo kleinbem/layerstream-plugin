@@ -1731,5 +1731,8 @@ fn download_with_resume(
 mod hub;
 pub use hub::*;
 
+mod search;
+pub use search::*;
+
 #[cfg(test)]
 mod tests;

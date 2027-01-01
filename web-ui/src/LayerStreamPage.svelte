@@ -13,9 +13,14 @@
     type CacheListResponse,
     type CheckResponse,
     type HardwareProfileOverride,
+    type HfSearchItem,
     type InspectResponse,
+    type MetricsResponse,
     type PullResponse,
     type RecommendResponse,
+    type RegisterCachedResponse,
+    type SearchHfResponse,
+    type SmokeHistoryEntry,
     type SmokeTestResponse,
     type StatusResponse,
     type TuneResponse,
@@ -57,13 +62,18 @@
   let status = $state.raw<StatusResponse | null>(null);
   let check = $state.raw<CheckResponse | null>(null);
   let smokeTest = $state.raw<SmokeTestResponse | null>(null);
+  let smokeHistory = $state.raw<readonly SmokeHistoryEntry[]>([]);
+  let metrics = $state.raw<MetricsResponse | null>(null);
   let recommendation = $state.raw<RecommendResponse | null>(null);
   let inspection = $state.raw<InspectResponse | null>(null);
+  let hfSearchResults = $state.raw<readonly HfSearchItem[]>([]);
   let pullingUri = $state<string | null>(null);
+  let activatingPath = $state<string | null>(null);
   let cache = $state.raw<CacheListResponse | null>(null);
   let tune = $state.raw<TuneResponse | null>(null);
 
   let mounted = true;
+  let nextHistoryId = 1;
   let activeRefreshController: AbortController | null = null;
   let consecutivePollFailures = 0;
 
@@ -214,6 +224,19 @@
     });
   }
 
+  function handleSearchHf(query: string): void {
+    void runAction("Search Hugging Face", async () => {
+      const res = await callTool<SearchHfResponse>(host, "search_hf", { query, limit: 10 });
+      if (!mounted) return;
+      hfSearchResults = res.items;
+      if (res.items.length === 0) {
+        notifyFeedback("warn", "No GGUF repositories found", `Query: ${res.query}`);
+      } else {
+        notifyFeedback("good", `Found ${res.items.length} GGUF repo(s)`, res.query);
+      }
+    });
+  }
+
   function handlePull(spec: string, quant: string): void {
     void runAction(`Pull ${quant}`, async () => {
       pullingUri = spec;
@@ -225,11 +248,46 @@
         notifyFeedback(
           "good",
           `Downloaded ${quant}`,
-          `${formatGiB(res.total_gib)} (${res.shard_count} shard${res.shard_count === 1 ? "" : "s"}) -> ${res.local_path}`,
+          `${formatGiB(res.total_gib)} (${res.shard_count} shard${res.shard_count === 1 ? "" : "s"}) — open Model Cache to Activate`,
         );
       } finally {
         if (mounted) pullingUri = null;
       }
+    });
+  }
+
+  function handleActivateCache(relativePath: string): void {
+    void runAction("Activate cached model", async () => {
+      activatingPath = relativePath;
+      try {
+        const res = await callTool<RegisterCachedResponse>(host, "register_cached", {
+          relative_path: relativePath,
+        });
+        if (!mounted) return;
+        await Promise.all([refreshStatus(false), loadCache()]);
+        if (!mounted) return;
+        notifyFeedback(
+          "good",
+          res.already_registered ? "Model already active" : "Activated cached model",
+          `${res.model.id} (${res.model.architecture}, ${formatGiB(res.model.file_gib)}, 0 MB idle VRAM)`,
+        );
+      } finally {
+        if (mounted) activatingPath = null;
+      }
+    });
+  }
+
+  function handleInspectCache(fullPath: string): void {
+    tab = "advisor";
+    handleInspect(fullPath);
+  }
+
+  function handleRefreshMetrics(): void {
+    void runAction("Load metrics", async () => {
+      const res = await callTool<MetricsResponse>(host, "metrics", {});
+      if (!mounted) return;
+      metrics = res;
+      notifyFeedback("good", "Loaded Prometheus metrics", `${res.requests_total} request(s) served`);
     });
   }
 
@@ -243,6 +301,13 @@
       const res = await callTool<SmokeTestResponse>(host, "smoke_test", args);
       if (!mounted) return;
       smokeTest = res;
+      const entry: SmokeHistoryEntry = {
+        id: nextHistoryId++,
+        prompt: args.prompt,
+        result: res,
+        timestamp_ms: Date.now(),
+      };
+      smokeHistory = [entry, ...smokeHistory].slice(0, 10);
       await refreshStatus(false);
       if (!mounted) return;
       notifyFeedback(
@@ -251,6 +316,25 @@
         `${res.model} · ${res.completion_tokens} tok in ${res.elapsed_secs.toFixed(2)}s (${res.decode_tok_s.toFixed(1)} tok/s)`,
       );
     });
+  }
+
+  function handleClearSmokeHistory(): void {
+    smokeHistory = [];
+  }
+
+  function handleOpenAdvisor(): void {
+    selectTab("advisor");
+  }
+
+  function handleOpenTuning(): void {
+    if (viewMode !== "advanced") {
+      setViewMode("advanced");
+    }
+    selectTab("tuning");
+  }
+
+  function handleRunTuneSave(): void {
+    handleRunTune({ mode: "run", profile: "auto", no_save: false });
   }
 
   function handleCopySnippet(label: string, text: string): void {
@@ -575,19 +659,28 @@
       {status}
       {check}
       {smokeTest}
+      {smokeHistory}
+      {metrics}
       {viewMode}
       {busyOp}
       onUnload={handleUnload}
       onRunCheck={handleRunCheck}
       onRunSmokeTest={handleRunSmokeTest}
+      onClearSmokeHistory={handleClearSmokeHistory}
+      onRefreshMetrics={handleRefreshMetrics}
+      onOpenAdvisor={handleOpenAdvisor}
+      onRunTuneSave={handleRunTuneSave}
+      onOpenTuning={handleOpenTuning}
       onCopySnippet={handleCopySnippet}
     />
   {:else if tab === "advisor"}
     <AdvisorTab
       {recommendation}
       {inspection}
+      {hfSearchResults}
       {pullingUri}
       {busyOp}
+      onSearchHf={handleSearchHf}
       onRecommend={handleRecommend}
       onInspect={handleInspect}
       onPull={handlePull}
@@ -597,8 +690,12 @@
     <CacheTab
       {cache}
       {busyOp}
+      {activatingPath}
       onRefreshCache={() => void loadCache()}
+      onActivateCache={handleActivateCache}
+      onInspectCache={handleInspectCache}
       onDeleteCache={handleDeleteCache}
+      onCopySnippet={handleCopySnippet}
     />
   {:else}
     <TuningTab {tune} {busyOp} onRunTune={handleRunTune} />

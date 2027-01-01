@@ -709,7 +709,9 @@ async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<
     let manifest = init_resp.manifest.context("missing manifest")?;
     let web_ui = manifest.web_ui.as_ref().context("missing web_ui")?;
     assert_eq!(web_ui.pages[0].id, "streaming");
-    assert_eq!(manifest.operations.len(), 10);
+    assert_eq!(web_ui.contributions.len(), 1);
+    assert_eq!(web_ui.contributions[0].slot, "logs_request");
+    assert_eq!(manifest.operations.len(), 13);
 
     // 1. status (wait briefly for background model registration to finish)
     let mut req_id = 2u64;
@@ -940,6 +942,70 @@ async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<
     )
     .await?;
     req_id += 1;
+
+    // 11. search_hf (blank query validation)
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "search_hf",
+        json!({ "query": "   " }),
+        "query must not be empty",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+
+    // 12. register_cached (containment guard + new GGUF activation + idempotent re-register)
+    invoke_op_expect_error(
+        &mut stream,
+        req_id,
+        "register_cached",
+        json!({ "relative_path": "../escape.gguf" }),
+        "traversal",
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    let extra_gguf = cache_dir.join("extra.gguf");
+    write_minimal_gguf(&extra_gguf)?;
+    let reg = invoke_op(
+        &mut stream,
+        req_id,
+        "register_cached",
+        json!({ "relative_path": "extra.gguf", "model_id": "extra-runtime" }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(reg["already_registered"], false);
+    assert_eq!(reg["model"]["id"], "extra-runtime");
+    let reg_again = invoke_op(
+        &mut stream,
+        req_id,
+        "register_cached",
+        json!({ "relative_path": "extra.gguf" }),
+        &mut saw_status,
+    )
+    .await?;
+    req_id += 1;
+    assert_eq!(reg_again["already_registered"], true);
+    assert_eq!(reg_again["model"]["id"], "extra-runtime");
+
+    // 13. metrics (live Prometheus exposition snapshot)
+    let met = invoke_op(&mut stream, req_id, "metrics", json!({}), &mut saw_status).await?;
+    req_id += 1;
+    assert!(
+        met["metrics_url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/metrics")
+    );
+    assert!(
+        met["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("layerstream_requests_total")
+    );
 
     // Clean shutdown
     let shutdown = exchange_handling_status(

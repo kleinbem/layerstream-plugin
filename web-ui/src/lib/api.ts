@@ -240,6 +240,42 @@ export type SmokeTestResponse = {
   readonly total_layers: number;
 };
 
+export type HfSearchItem = {
+  readonly id: string;
+  readonly downloads: number;
+  readonly likes: number;
+  readonly pipeline_tag?: string | null;
+  readonly gated: boolean;
+  readonly url: string;
+};
+
+export type SearchHfResponse = {
+  readonly query: string;
+  readonly items: readonly HfSearchItem[];
+};
+
+export type RegisterCachedResponse = {
+  readonly model: ModelStatusEntry;
+  readonly already_registered: boolean;
+};
+
+export type MetricsResponse = {
+  readonly endpoint_url: string;
+  readonly metrics_url: string;
+  readonly text: string;
+  readonly requests_total: number;
+  readonly loaded: boolean;
+  readonly worker_isolated: boolean;
+  readonly worker_pid: number | null;
+};
+
+export type SmokeHistoryEntry = {
+  readonly id: number;
+  readonly prompt: string;
+  readonly result: SmokeTestResponse;
+  readonly timestamp_ms: number;
+};
+
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -400,4 +436,14 @@ export function buildMeshModelSnippet(
     lines.push(`revision = "${rev}"`);
   }
   return lines.join("\n");
+}
+
+export function joinCachePath(cacheDir: string, relativePath: string): string {
+  const base = cacheDir.replace(/[\\/]+$/, "");
+  return base ? `${base}/${relativePath}` : relativePath;
+}
+
+export function buildCachedModelTomlSnippet(cacheDir: string, relativePath: string): string {
+  const fullPath = joinCachePath(cacheDir, relativePath);
+  return `[[plugin]]\nname = "layerstream"\nargs = ["--model", "${fullPath}"]`;
 }

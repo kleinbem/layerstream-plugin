@@ -16,8 +16,11 @@ import {
   type CacheDeleteResponse,
   type CacheListResponse,
   type CheckResponse,
+  type MetricsResponse,
   type PullResponse,
   type RecommendResponse,
+  type RegisterCachedResponse,
+  type SearchHfResponse,
   type SmokeTestResponse,
   type StatusResponse,
   type TuneResponse,
@@ -110,6 +113,9 @@ describe("api formatting & status helpers", () => {
     const cacheDelete: CacheDeleteResponse = rustContracts.cache_delete;
     const pull: PullResponse = rustContracts.pull;
     const smokeTest: SmokeTestResponse = rustContracts.smoke_test;
+    const searchHf: SearchHfResponse = rustContracts.search_hf;
+    const registerCached: RegisterCachedResponse = rustContracts.register_cached;
+    const metrics: MetricsResponse = rustContracts.metrics;
 
     expect(rustContracts.manifest_ops).toEqual([
       "status",
@@ -122,6 +128,9 @@ describe("api formatting & status helpers", () => {
       "cache_delete",
       "pull",
       "smoke_test",
+      "search_hf",
+      "register_cached",
+      "metrics",
     ]);
     expect(status.plugin_name).toBe("layerstream");
     expect(check.hardware_fingerprint).toBe(tune.hardware_fingerprint);
@@ -131,5 +140,8 @@ describe("api formatting & status helpers", () => {
     expect(cacheDelete.freed_gib).toBe(4.0);
     expect(pull.shard_count).toBe(1);
     expect(smokeTest.decode_tok_s).toBeGreaterThan(0);
+    expect(searchHf.items[0]?.id).toContain("GGUF");
+    expect(registerCached.model.id).toBe("qwen2.5-14b-q4_k_m");
+    expect(metrics.metrics_url).toMatch(/\/metrics$/);
   });
 });

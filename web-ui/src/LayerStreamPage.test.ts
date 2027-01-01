@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import rustContracts from "../tests/fixtures/rust-contracts.json";
 import type { MeshPluginUiHost, PluginWebUiPageRaw } from "./host-contract";
 import LayerStreamPage from "./LayerStreamPage.svelte";
+import LogsStreamingContribution from "./components/LogsStreamingContribution.svelte";
 import { UI_MODE_STORAGE_KEY } from "./lib/view-mode";
 
 function createMockHost(
@@ -315,8 +316,9 @@ describe("LayerStreamPage", () => {
     await fireEvent.click(screen.getByRole("tab", { name: "Model Cache" }));
     await waitFor(() => expect(screen.getByText("stale.gguf")).toBeInTheDocument());
 
-    // Active entry is protected; stale entry requires two-step confirm.
-    expect(screen.getByText("In use")).toBeInTheDocument();
+    // Active entry omits Delete; stale entry requires two-step confirm.
+    expect(screen.getByText("Active")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Delete" })).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(calls.some((c) => c.tool === "cache_delete")).toBe(false);
 
@@ -329,5 +331,116 @@ describe("LayerStreamPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Saved Hardware Tuning Profile")).toBeInTheDocument();
     });
+  });
+
+  it("searches Hugging Face GGUF repos, activates cached models, shows readiness checklist, and loads live Prometheus metrics", async () => {
+    let tuned = false;
+    const { host, calls } = createMockHost(async (tool) => {
+      if (tool === "status") {
+        return {
+          ...rustContracts.status,
+          tuned_profile_loaded: tuned,
+          tuned_profile: tuned ? rustContracts.status.tuned_profile : null,
+        };
+      }
+      if (tool === "search_hf") return rustContracts.search_hf;
+      if (tool === "recommend") return rustContracts.recommend;
+      if (tool === "metrics") return rustContracts.metrics;
+      if (tool === "register_cached") return rustContracts.register_cached;
+      if (tool === "inspect") {
+        return {
+          gguf_version: 3,
+          tensor_count: 100,
+          kv_count: 24,
+          architecture: "qwen2",
+          name: "Qwen2.5-14B",
+          block_count: 48,
+          context_length: 32768,
+          embedding_length: 5120,
+          expert_count: null,
+          expert_used_count: null,
+          mtp_layers: 0,
+          has_mtp: false,
+          is_moe: false,
+          is_hybrid_ssm: false,
+          file_type: 15,
+          quantization_version: 2,
+          summary_line: "arch=qwen2 | layers=48",
+        };
+      }
+      if (tool === "cache_list") {
+        return {
+          ...rustContracts.cache_list,
+          entry_count: 1,
+          entries: [{ ...rustContracts.cache_list.entries[0], active: false }],
+        };
+      }
+      if (tool === "tune") {
+        tuned = true;
+        return rustContracts.tune;
+      }
+      throw new Error(`unexpected tool ${tool}`);
+    });
+
+    render(LayerStreamPage, { props: { host, page: PAGE } });
+    await waitFor(() => expect(screen.getByText("Readiness Checklist")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Run I/O Tuning Sweep" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.tool === "tune" && c.args.mode === "run")).toBe(true);
+    });
+
+    // Switch to Advanced and load live Prometheus /metrics snapshot.
+    await fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Load Live Metrics" }));
+    await waitFor(() => {
+      expect(screen.getByText(/layerstream_requests_total 12/)).toBeInTheDocument();
+    });
+
+    // Activate & inspect a cached GGUF from Model Cache.
+    await fireEvent.click(screen.getByRole("tab", { name: "Model Cache" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Activate" })).toBeInTheDocument());
+    await fireEvent.click(screen.getByRole("button", { name: "Activate" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.tool === "register_cached")).toBe(true);
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Inspect" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.tool === "inspect")).toBe(true);
+    });
+
+    // Search Hugging Face GGUF repos in Model Advisor and trigger recommend on click.
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Browse Hugging Face GGUF Repos/ }),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    await waitFor(() => {
+      expect(screen.getByText("Qwen/Qwen2.5-14B-Instruct-GGUF")).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Analyze Quants" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.tool === "recommend")).toBe(true);
+    });
+  });
+
+  it("renders LogsStreamingContribution pill and opens LayerStream page on click", async () => {
+    const { host } = createMockHost(async (tool) => {
+      if (tool === "status") return rustContracts.status;
+      throw new Error(`unexpected tool ${tool}`);
+    });
+
+    render(LogsStreamingContribution, {
+      props: {
+        host,
+        subject: { slot: "logs_request", requestId: "req-42", exchangeId: "ex-9" },
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "LayerStream · 0 MB Idle" })).toBeInTheDocument();
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "LayerStream · 0 MB Idle" }));
+    expect(host.navigation.openPluginPage).toHaveBeenCalledWith("streaming");
   });
 });

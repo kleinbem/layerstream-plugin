@@ -38,5 +38,8 @@ Out-of-core GGUF layer-streaming inference provider (`endpoint:inference/openai_
 | Cached GGUF inventory & cleanup | `cache_list`, `cache_delete` | `$XDG_CACHE_HOME/layerstream/models` |
 | Download HF GGUF into cache | `pull` | `layerstream pull <hf://...>` |
 | Quick inference smoke test | `smoke_test` | `POST /v1/chat/completions` |
+| Live Hugging Face GGUF search | `search_hf` | Hugging Face Hub `filter=gguf` API |
+| Activate cached GGUF at runtime | `register_cached` | `layerstream serve --model <cached.gguf>` |
+| Live Prometheus metrics snapshot | `metrics` | `GET /metrics` |
 
 Use `layerstream <subcommand> --help` for full CLI flags rather than guessing flag names.

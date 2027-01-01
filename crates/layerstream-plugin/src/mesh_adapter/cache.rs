@@ -155,20 +155,19 @@ pub fn list_cached_models(
     })
 }
 
-/// Safely deletes a single `.gguf` file (plus its `.commit` sidecar if present) strictly inside
-/// `cache_dir`, refusing path traversal, symlinks, non-GGUF files, or actively registered models.
-pub fn delete_cached_model(
+/// Validates and resolves a single `.gguf` file strictly inside `cache_dir`, refusing path
+/// traversal, symlinks, non-regular files, and non-GGUF extensions.
+pub fn resolve_cached_gguf(
     cache_dir: &Path,
     relative_path: &str,
-    active_model_paths: &[PathBuf],
-) -> Result<CacheDeleteResponse> {
+) -> Result<(PathBuf, PathBuf, u64)> {
     let rel = decode_relative_cache_path(relative_path)?;
     let is_gguf = rel
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
     if !is_gguf {
-        bail!("cache_delete only removes .gguf files (got '{relative_path}')");
+        bail!("expected a .gguf file inside cache_dir (got '{relative_path}')");
     }
 
     let canon_root = fs::canonicalize(cache_dir)
@@ -177,13 +176,25 @@ pub fn delete_cached_model(
     let symlink_meta = fs::symlink_metadata(&candidate)
         .with_context(|| format!("cached file not found: '{relative_path}'"))?;
     if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
-        bail!("refusing to delete non-regular file or symlink: '{relative_path}'");
+        bail!("refusing non-regular file or symlink: '{relative_path}'");
     }
     let canon_target = fs::canonicalize(&candidate)
         .with_context(|| format!("canonicalize cached file '{relative_path}'"))?;
     if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
         bail!("target path escapes cache_dir: '{relative_path}'");
     }
+
+    Ok((canon_root, canon_target, symlink_meta.len()))
+}
+
+/// Safely deletes a single `.gguf` file (plus its `.commit` sidecar if present) strictly inside
+/// `cache_dir`, refusing path traversal, symlinks, non-GGUF files, or actively registered models.
+pub fn delete_cached_model(
+    cache_dir: &Path,
+    relative_path: &str,
+    active_model_paths: &[PathBuf],
+) -> Result<CacheDeleteResponse> {
+    let (canon_root, canon_target, freed_bytes) = resolve_cached_gguf(cache_dir, relative_path)?;
 
     let active_set: HashSet<PathBuf> = active_model_paths
         .iter()
@@ -193,7 +204,6 @@ pub fn delete_cached_model(
         bail!("cannot delete '{relative_path}': file is currently registered in active models");
     }
 
-    let freed_bytes = symlink_meta.len();
     fs::remove_file(&canon_target)
         .with_context(|| format!("failed to remove cached GGUF '{relative_path}'"))?;
 

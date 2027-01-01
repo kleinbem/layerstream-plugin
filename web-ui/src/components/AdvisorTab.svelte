@@ -4,16 +4,20 @@
     formatBytes,
     formatSpeed,
     quantVerdictTone,
+    type HfSearchItem,
     type InspectResponse,
     type QuantRecommendation,
     type RecommendResponse,
   } from "../lib/api";
+  import HfGgufSearch from "./HfGgufSearch.svelte";
 
   let {
     recommendation,
     inspection,
+    hfSearchResults,
     pullingUri,
     busyOp,
+    onSearchHf,
     onRecommend,
     onInspect,
     onPull,
@@ -21,8 +25,10 @@
   }: {
     recommendation: RecommendResponse | null;
     inspection: InspectResponse | null;
+    hfSearchResults: readonly HfSearchItem[];
     pullingUri: string | null;
     busyOp: string | null;
+    onSearchHf: (query: string) => void;
     onRecommend: (args: {
       repo: string;
       revision?: string;
@@ -51,6 +57,25 @@
   function pickQuickRepo(repo: string): void {
     repoInput = repo;
     revisionInput = "";
+  }
+
+  function pickAndRecommendRepo(repo: string): void {
+    repoInput = repo;
+    revisionInput = "";
+    const freeRam =
+      typeof freeVramInput === "number" && Number.isFinite(freeVramInput)
+        ? freeVramInput
+        : undefined;
+    const nvme =
+      typeof nvmeSpeedInput === "number" && Number.isFinite(nvmeSpeedInput)
+        ? nvmeSpeedInput
+        : undefined;
+    onRecommend({
+      repo,
+      free_ram_gb: freeRam,
+      nvme_mib_s: nvme,
+      no_draft: noDraft,
+    });
   }
 
   function submitRecommend(event: SubmitEvent): void {
@@ -94,6 +119,13 @@
       Rank every GGUF quantization in a repository against your host GPU VRAM and NVMe speed before
       downloading a single gigabyte.
     </p>
+
+    <HfGgufSearch
+      {busyOp}
+      results={hfSearchResults}
+      onSearch={onSearchHf}
+      onPickRepo={pickAndRecommendRepo}
+    />
 
     <form class="form" onsubmit={submitRecommend}>
       <div class="row-grow">

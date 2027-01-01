@@ -52,6 +52,28 @@ export type PluginWebUiConfigSectionRaw = {
   readonly parent_tab?: string;
 };
 
+export type PluginWebUiContributionRaw = {
+  readonly id: string;
+  readonly slot: "chat_message" | "logs_request";
+  readonly label: string;
+  readonly bundle_id: string;
+  readonly entry_script: string;
+};
+
+export type MeshPluginUiContributionSubject =
+  | {
+      readonly slot: "chat_message";
+      readonly messageId: string;
+      readonly clientNonce?: string;
+      readonly model?: string;
+      readonly servedBy?: string;
+    }
+  | {
+      readonly slot: "logs_request";
+      readonly requestId: string;
+      readonly exchangeId?: string;
+    };
+
 export type MeshPluginUiHost = {
   readonly plugin: { readonly name: string };
   readonly page: { readonly id: string; readonly label: string; readonly route: string };
@@ -94,6 +116,13 @@ export type MeshPluginUiConfigMountContext = {
   readonly section: PluginWebUiConfigSectionRaw;
 };
 
+export type MeshPluginUiContributionMountContext = {
+  readonly element: HTMLElement;
+  readonly host: MeshPluginUiHost;
+  readonly contribution: PluginWebUiContributionRaw;
+  readonly subject: MeshPluginUiContributionSubject;
+};
+
 export type MeshPluginUiMountHandle = {
   readonly unmount: () => void;
 };
@@ -104,5 +133,8 @@ export type MeshPluginUiRegistration = {
   >;
   readonly configSections?: Readonly<
     Record<string, (ctx: MeshPluginUiConfigMountContext) => MeshPluginUiMountHandle>
+  >;
+  readonly contributions?: Readonly<
+    Record<string, (ctx: MeshPluginUiContributionMountContext) => MeshPluginUiMountHandle>
   >;
 };
