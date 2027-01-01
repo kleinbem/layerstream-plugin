@@ -21,7 +21,8 @@ a fix.
 This policy covers the `layerstream-plugin` Rust workspace crates
 (`gguf-direct-io`, `hf-gguf`, `json-schema-gbnf`, `layerstream-core`,
 `layerstream-ffi`, `layerstream-server`, `layerstream-plugin`), the C++23
-`llama.cpp` integration shim (`crates/layerstream-core/cpp/`), the native
+`llama.cpp` integration shim (`crates/layerstream-core/cpp/`), the Mesh-LLM
+Web UI (`web-ui/` and `bundle/register-mesh-plugin-ui.js`), the native
 Python and Node.js bindings (`bindings/python`, `bindings/python-cuda13`,
 `bindings/node`), and packaged release archives/wheels.
 
