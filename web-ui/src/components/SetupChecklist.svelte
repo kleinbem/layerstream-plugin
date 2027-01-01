@@ -191,7 +191,6 @@
     cursor: pointer;
     font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
     padding: 6px 12px;
   }
   .btn.primary {

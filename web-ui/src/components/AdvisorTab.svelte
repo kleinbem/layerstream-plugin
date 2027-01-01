@@ -376,7 +376,7 @@
     gap: 14px;
   }
   .panel {
-    background: var(--ls-panel);
+    background: var(--ls-panel-strong);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-lg);
     display: grid;
@@ -423,7 +423,7 @@
   }
   input[type="text"],
   input[type="number"] {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
@@ -451,14 +451,14 @@
     font-size: 0.78rem;
   }
   .chip {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: 999px;
     color: var(--ls-muted);
     cursor: pointer;
     font: inherit;
     font-size: 0.78rem;
-    padding: 2px 10px;
+    padding: 3px 10px;
   }
   .chip:focus-visible {
     outline: 2px solid var(--ls-accent);
@@ -480,14 +480,13 @@
     white-space: nowrap;
   }
   .btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
     padding: 6px 12px;
   }
   .btn.primary {
@@ -515,7 +514,7 @@
     opacity: 0.65;
   }
   .summary-bar {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border-soft);
     border-radius: var(--ls-radius);
     display: flex;
@@ -525,7 +524,7 @@
     padding: 8px 12px;
   }
   .peek {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border-left: 3px solid var(--ls-accent);
     border-radius: var(--ls-radius);
     font-size: 0.85rem;
@@ -544,7 +543,7 @@
   th,
   td {
     border-bottom: 1px solid var(--ls-border-soft);
-    padding: 8px 10px;
+    padding: 10px;
     text-align: left;
     vertical-align: top;
   }
@@ -552,9 +551,11 @@
     color: var(--ls-muted);
     font-size: 0.78rem;
     font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
   }
   tr.recommended td {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
   }
   .quant-cell {
     align-items: center;
@@ -569,7 +570,7 @@
     word-break: break-all;
   }
   .split-bar {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border-soft);
     border-radius: 999px;
     height: 8px;

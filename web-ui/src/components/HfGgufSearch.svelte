@@ -116,7 +116,7 @@
     gap: 8px;
   }
   input {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
@@ -159,14 +159,13 @@
     font-size: 0.78rem;
   }
   .btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
     font-size: 0.78rem;
-    font-weight: 600;
     justify-self: start;
     padding: 4px 10px;
   }

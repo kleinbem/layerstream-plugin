@@ -448,7 +448,6 @@
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
-    font-weight: 600;
     padding: 6px 12px;
   }
   input:focus-visible,
