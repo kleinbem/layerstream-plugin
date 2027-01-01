@@ -35,6 +35,7 @@ fn _layerstream(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStreamTagParser>()?;
     m.add_class::<ServerHandle>()?;
     m.add_function(wrap_pyfunction!(cli::run_cli, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::py_drain_pending_workers, m)?)?;
     m.add_function(wrap_pyfunction!(py_run_worker_server, m)?)?;
     m.add_function(wrap_pyfunction!(start_server, m)?)?;
     m.add_function(wrap_pyfunction!(probe_gpu_memory, m)?)?;

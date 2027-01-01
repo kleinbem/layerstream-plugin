@@ -332,12 +332,13 @@ pub fn normalize_gen_options_json(
         .map_err(|()| range_err("presence_penalty must be finite"))?;
 
     let penalty_last_n = match pick(&obj, "penaltyLastN", "penalty_last_n") {
-        None => 64_i64,
+        None => 64_i32,
         Some(JsonValue::Number(n)) => n
             .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
             .filter(|&v| v >= -1)
-            .ok_or_else(|| range_err("penalty_last_n must be >= -1"))?,
-        Some(_) => return Err(range_err("penalty_last_n must be >= -1")),
+            .ok_or_else(|| range_err("penalty_last_n must be a 32-bit integer >= -1"))?,
+        Some(_) => return Err(range_err("penalty_last_n must be a 32-bit integer >= -1")),
     };
 
     let stop = match obj.get("stop") {
@@ -467,4 +468,25 @@ pub fn build_text_stream_chunk_json(
         summary_val.as_ref(),
     )
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_gen_options_validates_penalty_last_n_i32_bounds() {
+        let ok = normalize_gen_options_json(r#"{"penaltyLastN": -1}"#.to_string(), None, false)
+            .expect("penaltyLastN = -1 is valid");
+        let parsed: JsonValue = serde_json::from_str(&ok).expect("valid json");
+        assert_eq!(parsed["penaltyLastN"], json!(-1));
+
+        assert!(
+            normalize_gen_options_json(r#"{"penaltyLastN": -2}"#.to_string(), None, false).is_err()
+        );
+        assert!(
+            normalize_gen_options_json(r#"{"penaltyLastN": 2147483648}"#.to_string(), None, false)
+                .is_err()
+        );
+    }
 }

@@ -36,7 +36,7 @@ pub struct TokenStream {
 
 impl Drop for TokenStream {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
         let handle = {
             let mut st = self.state.lock();
             st.rx = None;
@@ -44,7 +44,17 @@ impl Drop for TokenStream {
             st.worker.take()
         };
         if let Some(h) = handle {
-            let _ = h.join();
+            let mut slot = Some(h);
+            let _ = Python::try_attach(|py| {
+                if let Some(h) = slot.take() {
+                    py.detach(move || {
+                        let _ = h.join();
+                    });
+                }
+            });
+            if let Some(h) = slot {
+                let _ = h.join();
+            }
         }
     }
 }

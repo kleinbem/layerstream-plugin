@@ -54,10 +54,10 @@ def main() -> None:
             if user_msg is not None:
                 messages.append({"role": "user", "content": user_msg})
 
+            print(f"\n=== Turn {turn} ===")
             t0 = time.perf_counter()
             ttft = None
             reply_parts: list[str] = []
-            print(f"\n=== Turn {turn} ===")
             for chunk in model.chat(messages, max_tokens=args.max_tokens, stream=True):
                 if ttft is None:
                     ttft = time.perf_counter() - t0
@@ -69,8 +69,9 @@ def main() -> None:
 
             summary = model.last_summary or {}
             toks = summary.get("completion_tokens", 0)
+            ttft_str = f"{ttft:.2f}s" if ttft is not None else "N/A"
             print(
-                f"\n[Turn {turn}: {toks} tok | TTFT={(ttft or 0.0):.2f}s | "
+                f"\n[Turn {turn}: {toks} tok | TTFT={ttft_str} | "
                 f"{toks / max(elapsed, 1e-6):.2f} tok/s | sweeps={summary.get('speculation', {}).get('sweeps', 0)}]"
             )
 

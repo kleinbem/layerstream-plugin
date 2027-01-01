@@ -290,9 +290,30 @@ class ModelManager {
     if (!this._initialModel) return;
     if (!this._initPromise) {
       const spec = this._initialModel;
+      for (const [id, eng] of this._models.entries()) {
+        if (eng.isLoaded && (id === spec || eng.modelPath === spec)) {
+          if (!this._defaultId) {
+            this._defaultId = id;
+          }
+          this._initialModel = null;
+          return;
+        }
+      }
       const p = (async () => {
         try {
           const loaded = await AutoModel.fromPretrained(spec, this._openOptions);
+          if (loaded.modelPath) {
+            for (const [id, eng] of this._models.entries()) {
+              if (eng.isLoaded && eng.modelPath === loaded.modelPath) {
+                if (!this._defaultId) {
+                  this._defaultId = id;
+                }
+                this._initialModel = null;
+                await loaded.unload();
+                return;
+              }
+            }
+          }
           this._models.set(spec, loaded);
           this._owned.add(spec);
           if (!this._defaultId) {
@@ -315,9 +336,11 @@ class ModelManager {
       throw new Error("OpenAI client is closed");
     }
     const rp = (async () => {
-      await this._ensureInitialLoaded();
-      if (this._closed) {
-        throw new Error("OpenAI client is closed");
+      if (!requestedModel || requestedModel === this._initialModel) {
+        await this._ensureInitialLoaded();
+        if (this._closed) {
+          throw new Error("OpenAI client is closed");
+        }
       }
       const key = requestedModel || this._defaultId;
       if (!key) {
@@ -343,7 +366,7 @@ class ModelManager {
             const loaded = await AutoModel.fromPretrained(key, this._openOptions);
             this._models.set(key, loaded);
             this._owned.add(key);
-            if (!this._defaultId) {
+            if (!this._defaultId && !this._initialModel) {
               this._defaultId = key;
             }
             return loaded;
@@ -365,7 +388,11 @@ class ModelManager {
     })();
     this._pendingResolves.add(rp);
     try {
-      return await rp;
+      const resolved = await rp;
+      if (this._closed) {
+        throw new Error("OpenAI client is closed");
+      }
+      return resolved;
     } finally {
       this._pendingResolves.delete(rp);
     }

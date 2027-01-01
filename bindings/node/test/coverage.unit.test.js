@@ -326,6 +326,7 @@ test("AutoModel validation, isolated/inproc error mapping, abort paths, and asyn
   assert.throws(() => m._buildGenWire({ frequencyPenalty: Number.POSITIVE_INFINITY }), RangeError);
   assert.throws(() => m._buildGenWire({ presencePenalty: Number.NaN }), RangeError);
   assert.throws(() => m._buildGenWire({ penaltyLastN: -2 }), RangeError);
+  assert.throws(() => m._buildGenWire({ penaltyLastN: 2147483648 }), RangeError);
 
   // generate / _generateWithSummary guards
   await assert.rejects(() => m.generate(123), TypeError);
@@ -483,6 +484,30 @@ test("AutoModel validation, isolated/inproc error mapping, abort paths, and asyn
 
   const dispModel = new AutoModel(makeFakeBackend(), false);
   await dispModel[Symbol.asyncDispose]();
+  assert.equal(dispModel.isLoaded, false);
+
+  // Overlapping TokenStream.close() calls await the same backend teardown promise (#1591)
+  let finishClose;
+  const slowCloseNs = makeFakeNativeStream(["a"]);
+  const origSlowClose = slowCloseNs.close.bind(slowCloseNs);
+  slowCloseNs.close = () =>
+    new Promise((res) => {
+      finishClose = () => {
+        origSlowClose().then(res);
+      };
+    });
+  const sharedCloseStream = new TokenStream(slowCloseNs);
+  let secondResolved = false;
+  const close1 = sharedCloseStream.close();
+  const close2 = sharedCloseStream.close().then(() => {
+    secondResolved = true;
+  });
+  await Promise.resolve();
+  assert.equal(secondResolved, false);
+  finishClose();
+  await Promise.all([close1, close2]);
+  assert.equal(secondResolved, true);
+  assert.equal(slowCloseNs.closed, true);
 });
 
 test("openai.js covers constructor forms, response formats, streams, fallback engines, and unloadAll", async () => {
@@ -668,26 +693,18 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
   await assert.rejects(() => ccsIt.throw(new Error("manual")), /manual/);
   assert.equal((await ccsIt.next()).done, true);
 
-  const ccsDisp = new ChatCompletionStream(
-    new TokenStream(makeFakeNativeStream(["x"])),
-    "id5",
-    100,
-    "m",
-    true,
-  );
+  const ccsDispNs = makeFakeNativeStream(["x"]);
+  const ccsDisp = new ChatCompletionStream(new TokenStream(ccsDispNs), "id5", 100, "m", true);
   await ccsDisp[Symbol.asyncDispose]();
+  assert.equal(ccsDispNs.closed, true);
 
   // ChatCompletionStream early break (iterator return()) + close during pending innerIter.next()
-  const ccsBreak = new ChatCompletionStream(
-    new TokenStream(makeFakeNativeStream(["a", "b"])),
-    "id6",
-    100,
-    "m",
-    true,
-  );
+  const ccsBreakNs = makeFakeNativeStream(["a", "b"]);
+  const ccsBreak = new ChatCompletionStream(new TokenStream(ccsBreakNs), "id6", 100, "m", true);
   for await (const _ of ccsBreak) {
     break;
   }
+  assert.equal(ccsBreakNs.closed, true);
 
   let resolvePendingChat;
   const pendingChatNs = makeFakeNativeStream([]);
@@ -747,20 +764,19 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
   await assert.rejects(() => csIt.throw(new Error("cs-manual")), /cs-manual/);
   assert.equal((await csIt.next()).done, true);
 
-  const csBreak = new CompletionStream(
-    new TokenStream(makeFakeNativeStream(["a", "b"])),
-    "c3",
-    100,
-    "m",
-  );
+  const csBreakNs = makeFakeNativeStream(["a", "b"]);
+  const csBreak = new CompletionStream(new TokenStream(csBreakNs), "c3", 100, "m");
   for await (const _ of csBreak) {
     break;
   }
+  assert.equal(csBreakNs.closed, true);
 
-  const csDisp = new CompletionStream(new TokenStream(makeFakeNativeStream(["a"])), "c4", 100, "m");
+  const csDispNs = makeFakeNativeStream(["a"]);
+  const csDisp = new CompletionStream(new TokenStream(csDispNs), "c4", 100, "m");
   await csDisp[Symbol.asyncDispose]();
+  assert.equal(csDispNs.closed, true);
 
-  // ModelManager: defaultId alias resolution + unloadAll error propagation
+  // ModelManager: defaultId alias resolution, explicit model before missing default, disposal & unloadAll
   const origFromPretrained = AutoModel.fromPretrained;
   const failingUnloadBackend = makeFakeBackend();
   failingUnloadBackend.unload = async () => {
@@ -768,17 +784,114 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
   };
   const failingUnloadModel = new AutoModel(failingUnloadBackend, false);
   const okLazyModel = new AutoModel(makeFakeBackend(), false);
-  let callCount = 0;
-  AutoModel.fromPretrained = async () => (++callCount === 1 ? okLazyModel : failingUnloadModel);
+  const ownedDispModel = new AutoModel(makeFakeBackend(), false);
+  const explicitValidModel = new AutoModel(makeFakeBackend(), false);
+  const loadedSpecs = [];
+  AutoModel.fromPretrained = async (spec) => {
+    loadedSpecs.push(spec);
+    if (spec === "lazy-spec") return okLazyModel;
+    if (spec === "second-spec") return failingUnloadModel;
+    if (spec === "third-spec") return ownedDispModel;
+    if (spec === "valid-explicit-spec") return explicitValidModel;
+    if (spec === "/missing/default.gguf") throw new Error("ENOENT: missing default");
+    return new AutoModel(makeFakeBackend(), false);
+  };
   try {
     const lazyClient = new OpenAI({ model: "lazy-spec" });
+    await lazyClient.completions.create({ prompt: "warm default" });
     const res1 = await lazyClient.completions.create({ model: "/fake/m.gguf", prompt: "hi" });
     assert.equal(res1.model, "lazy-spec");
     await lazyClient.completions.create({ model: "second-spec", prompt: "hi" });
     await assert.rejects(() => lazyClient.unload(), /unload fail/);
 
+    // Explicit valid model resolves without loading a broken configured default (#1593)
+    const explicitClient = new OpenAI("/missing/default.gguf");
+    const explicitRes = await explicitClient.completions.create({
+      model: "valid-explicit-spec",
+      prompt: "hi",
+    });
+    assert.equal(explicitRes.model, "valid-explicit-spec");
+    assert.ok(!loadedSpecs.includes("/missing/default.gguf"));
+    await assert.rejects(
+      () => explicitClient.completions.create({ prompt: "use default" }),
+      /ENOENT/,
+    );
+    await explicitClient.close();
+    assert.equal(explicitValidModel.isLoaded, false);
+
+    // Cold alias reuse: explicit model path loads first, then default spec resolves to same path
+    const sharedPathBackend = makeFakeBackend();
+    sharedPathBackend.modelPath = "/cache/alias.gguf";
+    const dupPathBackend = makeFakeBackend();
+    dupPathBackend.modelPath = "/cache/alias.gguf";
+    const coldAliasModel1 = new AutoModel(sharedPathBackend, false);
+    const coldAliasModel2 = new AutoModel(dupPathBackend, false);
+    let aliasSpecLoads = 0;
+    const savedFromPretrained = AutoModel.fromPretrained;
+    AutoModel.fromPretrained = async (spec) => {
+      if (spec === "/cache/alias.gguf") return coldAliasModel1;
+      if (spec === "repo/alias") {
+        aliasSpecLoads += 1;
+        return coldAliasModel2;
+      }
+      return savedFromPretrained(spec);
+    };
+    const coldAliasClient = new OpenAI("repo/alias");
+    await coldAliasClient.completions.create({ model: "/cache/alias.gguf", prompt: "first" });
+    const aliasDefaultRes = await coldAliasClient.completions.create({ prompt: "second" });
+    assert.equal(aliasDefaultRes.model, "/cache/alias.gguf");
+    assert.equal(aliasSpecLoads, 1);
+    assert.equal(coldAliasModel2.isLoaded, false);
+    assert.equal(coldAliasClient._mgr._models.size, 1);
+    await coldAliasClient.close();
+
+    // Direct alias reuse when configured default matches already-loaded modelPath without reloading
+    const directAliasBackend = makeFakeBackend();
+    directAliasBackend.modelPath = "/cache/direct.gguf";
+    const directAliasModel = new AutoModel(directAliasBackend, false);
+    let directLoads = 0;
+    AutoModel.fromPretrained = async () => {
+      directLoads += 1;
+      return directAliasModel;
+    };
+    const directClient = new OpenAI("/cache/direct.gguf");
+    await directClient.completions.create({ model: "custom-alias", prompt: "first" });
+    const directRes = await directClient.completions.create({ prompt: "second" });
+    assert.equal(directRes.model, "custom-alias");
+    assert.equal(directLoads, 1);
+    await directClient.close();
+
+    // Cached explicit-model request raced with close() in same turn rejects before inference
+    const cachedCloseBackend = makeFakeBackend();
+    let genCalledAfterClose = false;
+    const origGenWithSum = cachedCloseBackend.generateWithSummary.bind(cachedCloseBackend);
+    const cachedCloseClient = new OpenAI();
+    AutoModel.fromPretrained = async () => new AutoModel(cachedCloseBackend, false);
+    await cachedCloseClient.completions.create({ model: "warm-model", prompt: "warm" });
+    cachedCloseBackend.generateWithSummary = async (...args) => {
+      genCalledAfterClose = true;
+      return origGenWithSum(...args);
+    };
+    const racedCachedReq = cachedCloseClient.completions.create({
+      model: "warm-model",
+      prompt: "after-close",
+    });
+    const racedCachedClose = cachedCloseClient.close();
+    await assert.rejects(() => racedCachedReq, /closed/);
+    await racedCachedClose;
+    assert.equal(genCalledAfterClose, false);
+    AutoModel.fromPretrained = savedFromPretrained;
+
+    // Async disposal unloads owned models (#1595)
     const dispClient = new OpenAI("third-spec");
+    await dispClient.completions.create({ prompt: "load owned" });
+    assert.equal(ownedDispModel.isLoaded, true);
     await dispClient[Symbol.asyncDispose]();
+    assert.equal(ownedDispModel.isLoaded, false);
+
+    // Unused client async disposal still succeeds cleanly
+    const unusedDispClient = new OpenAI("unused-spec");
+    await unusedDispClient[Symbol.asyncDispose]();
 
     // unloadAll() drains in-flight model load before unloading and shares overlapping cleanup
     let resolveInFlight;
@@ -828,18 +941,22 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     assert.equal(parsedWithSignal.content, "hello");
     assert.equal(parsedWithSignal.reasoningContent, "t");
 
-    // Empty client: resolve() raced with close() in the same turn never publishes a model
+    // Empty client: resolve() raced with close() in the same turn drains & unloads the model
     let fromPretrainedCalls = 0;
+    let lastRacedModel = null;
     AutoModel.fromPretrained = async () => {
       fromPretrainedCalls += 1;
-      return new AutoModel(makeFakeBackend(), false);
+      lastRacedModel = new AutoModel(makeFakeBackend(), false);
+      return lastRacedModel;
     };
     const raceClient = new OpenAI();
     const racedReq = raceClient.completions.create({ model: "late-spec", prompt: "hi" });
     const closeP = raceClient.close();
     await assert.rejects(() => racedReq, /closed/);
     await closeP;
-    assert.equal(fromPretrainedCalls, 0);
+    assert.equal(fromPretrainedCalls, 1);
+    assert.equal(lastRacedModel.isLoaded, false);
+    assert.equal(raceClient._mgr._models.size, 0);
     await assert.rejects(
       () => raceClient.completions.create({ model: "after", prompt: "hi" }),
       /closed/,

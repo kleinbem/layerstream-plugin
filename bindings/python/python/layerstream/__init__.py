@@ -33,6 +33,7 @@ def _configure_native_backends() -> list[str]:
 
     # On NixOS, store-built `python3` ignores `NIX_LD_LIBRARY_PATH` and `/run/opengl-driver/lib`
     # when `dlopen`ing portable manylinux wheels; preload host C++/Vulkan/CUDA driver libraries if present.
+    # no-link: NixOS dynamic-linker architecture (not an upstream bug to wait on).
     nix_host_dirs = [
         p
         for raw_dir in os.environ.get("NIX_LD_LIBRARY_PATH", "").split(os.pathsep)
@@ -109,6 +110,7 @@ from ._layerstream import (  # noqa: E402
     TokenStream as _NativeTokenStream,
     __version__,
     check,
+    drain_pending_workers as _drain_pending_workers,
     format_tools_system_prompt,
     inspect_gguf,
     json_object_gbnf,
@@ -168,14 +170,16 @@ _LIVE_MODELS: weakref.WeakSet[AutoModel] = weakref.WeakSet()
 
 @atexit.register
 def _cleanup_live_resources() -> None:
-    """Close active streams and unload live models during `Py_FinalizeEx()` before C `exit()`
-    runs native C++ static destructors (e.g. `ggml-metal` residency sets on macOS)."""
+    """Close active streams, unload live models, and drain any interrupted open workers during
+    `Py_FinalizeEx()` before C `exit()` runs native C++ static destructors."""
     for s in list(_LIVE_STREAMS):
         with contextlib.suppress(Exception):
             s.close()
     for m in list(_LIVE_MODELS):
         with contextlib.suppress(Exception):
             m.unload()
+    with contextlib.suppress(Exception):
+        _drain_pending_workers()
 
 
 class TokenStream(_AsyncStreamMixin[str]):
@@ -192,6 +196,7 @@ class TokenStream(_AsyncStreamMixin[str]):
     @override
     def close(self) -> None:
         self._inner.close()
+        self._shutdown_async_executor()
 
     @property
     def summary(self) -> GenerateSummaryDict | None:
