@@ -214,6 +214,8 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         raise TypeError(f"expected one of {args!r}")
     if origin in (types.UnionType, typing.Union):
         if val is None:
+            if types.NoneType in args:
+                return None
             for branch in args:
                 if isinstance(branch, type) and issubclass(branch, enum.Enum):
                     try:

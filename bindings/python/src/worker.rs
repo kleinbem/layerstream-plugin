@@ -146,9 +146,9 @@ impl PyWorkerStream {
                 stream
             });
             *self.inner.lock() = Some(stream);
+            let released_client = self.client.lock().take();
+            py.detach(move || drop(released_client));
         }
-        let released_client = self.client.lock().take();
-        py.detach(move || drop(released_client));
         Ok(())
     }
 

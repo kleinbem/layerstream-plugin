@@ -79,6 +79,17 @@ fn join_worker_with_deadline(
     }
 }
 
+fn finish_stop_wait(
+    worker: Option<JoinHandle<()>>,
+    done_sig: &ServerDoneSignal,
+    timeout: Duration,
+) -> bool {
+    match worker {
+        Some(h) => join_worker_with_deadline(h, done_sig, timeout),
+        None => done_sig.is_done() || done_sig.wait_timeout(timeout),
+    }
+}
+
 struct ServerThreadState {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     state: Option<AppState>,
@@ -168,15 +179,13 @@ impl ServerHandle {
         if let Some(t) = tx {
             let _ = t.send(());
         }
-        if let Some(h) = worker {
-            let joined = py
-                .detach(move || join_worker_with_deadline(h, &done_sig, SERVER_STOP_JOIN_TIMEOUT));
-            if !joined {
-                return Err(LayerStreamError::new_err(format!(
-                    "server shutdown timed out after {}s",
-                    SERVER_STOP_JOIN_TIMEOUT.as_secs()
-                )));
-            }
+        let finished =
+            py.detach(move || finish_stop_wait(worker, &done_sig, SERVER_STOP_JOIN_TIMEOUT));
+        if !finished {
+            return Err(LayerStreamError::new_err(format!(
+                "server shutdown timed out after {}s",
+                SERVER_STOP_JOIN_TIMEOUT.as_secs()
+            )));
         }
         if let Some(err) = serve_error.lock().take() {
             return Err(LayerStreamError::new_err(err));
@@ -550,13 +559,20 @@ mod tests {
             done_slow_bg.mark_done();
         });
         let t0 = Instant::now();
-        assert!(!join_worker_with_deadline(
-            slow_worker,
+        assert!(!finish_stop_wait(
+            Some(slow_worker),
             &done_slow,
             Duration::from_millis(30)
         ));
         assert!(t0.elapsed() < Duration::from_secs(1));
+        // A second stop() while the worker is still running has no join handle,
+        // yet must still wait on `done_slow` and report incomplete shutdown.
+        assert!(!finish_stop_wait(
+            None,
+            &done_slow,
+            Duration::from_millis(30)
+        ));
         let _ = release_tx.send(());
-        assert!(done_slow.wait_timeout(Duration::from_secs(1)));
+        assert!(finish_stop_wait(None, &done_slow, Duration::from_secs(1)));
     }
 }

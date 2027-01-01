@@ -139,6 +139,9 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
             await run_detached(self.close)
             self._shutdown_async_executor()
             raise
+        except Exception:
+            self._shutdown_async_executor()
+            raise
         if not has_item or chunk is None:
             self._shutdown_async_executor()
             raise StopAsyncIteration
@@ -197,6 +200,7 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
             self._finished = True
             self._pending.clear()
         self._stream.close()
+        self._shutdown_async_executor()
 
     def _enqueue_deltas(self, deltas: Sequence[Mapping[str, Any]]) -> None:
         for ev in deltas:
@@ -312,6 +316,7 @@ class CompletionStream(AsyncStreamMixin[Completion]):
             self._closed = True
             self._finished = True
         self._stream.close()
+        self._shutdown_async_executor()
 
     @override
     def __next__(self) -> Completion:

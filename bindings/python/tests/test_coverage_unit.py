@@ -988,6 +988,54 @@ async def test_pass2_pr205_enum_literal_detached_cancel_and_async_chat_parity(
 
         out_a, out_b = await asyncio.wait_for(asyncio.gather(_drain(s_a), _drain(s_b)), timeout=5.0)
         assert out_a == ["a"] and out_b == ["b"]
+
+        # NullableEnum | None preserves None (Pydantic parity), while NullableEnum | str coerces None.
+        class _NullableEnum(enum.Enum):
+            NIL = None
+            OK = "ok"
+
+        assert _schema._coerce_value_for_type(None, _NullableEnum | None) is None
+        assert _schema._coerce_value_for_type(None, _NullableEnum | str) is _NullableEnum.NIL
+
+        # Async stream read failure shuts down its dedicated executor before propagating the error.
+        class _FailingStream:
+            def __next__(self) -> str:
+                raise RuntimeError("stream read exploded")
+
+            def close(self) -> None:
+                pass
+
+        err_stream = ls_openai.CompletionStream(_FailingStream(), "se", 100, "m")
+        with pytest.raises(RuntimeError, match="stream read exploded"):
+            await anext(err_stream)
+        assert err_stream._async_executor is None
+
+        # Synchronous close() after await anext() shuts down dedicated executor and keeps aclose() safe.
+        class _TwoChunkStream:
+            def __init__(self) -> None:
+                self._n = 0
+                self.closed = False
+                self.summary = None
+
+            def __next__(self) -> str:
+                self._n += 1
+                if self._n > 2:
+                    raise StopIteration
+                return f"tok{self._n}"
+
+            def close(self) -> None:
+                self.closed = True
+
+        for wrapped in (
+            _LS.TokenStream(_TwoChunkStream()),
+            ls_openai.CompletionStream(_TwoChunkStream(), "sc", 100, "m"),
+            ls_openai.ChatCompletionStream(_TwoChunkStream(), "sch", 100, "m", False),
+        ):
+            _ = await anext(wrapped)
+            assert wrapped._async_executor is not None
+            wrapped.close()
+            assert wrapped._async_executor is None
+            await wrapped.aclose()
     finally:
         loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
         one_worker.shutdown(wait=True)

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use layerstream_core::hf::{DownloadProgress, HfError, ProgressCallback};
@@ -327,6 +328,45 @@ pub(crate) fn build_progress_callback(
     Ok((Some(cb), err_slot))
 }
 
+static DETACHED_WORKERS: OnceLock<Mutex<Vec<JoinHandle<()>>>> = OnceLock::new();
+
+fn detached_workers() -> &'static Mutex<Vec<JoinHandle<()>>> {
+    DETACHED_WORKERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn track_detached_worker(worker: JoinHandle<()>) {
+    let mut guard = detached_workers().lock();
+    let mut finished = Vec::new();
+    let mut i = 0;
+    while i < guard.len() {
+        if guard[i].is_finished() {
+            finished.push(guard.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    guard.push(worker);
+    drop(guard);
+    for h in finished {
+        let _ = h.join();
+    }
+}
+
+pub(crate) fn drain_detached_workers() {
+    let handles = {
+        let mut guard = detached_workers().lock();
+        std::mem::take(&mut *guard)
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+#[pyfunction(name = "drain_pending_workers")]
+pub(crate) fn py_drain_pending_workers(py: Python<'_>) {
+    py.detach(drain_detached_workers);
+}
+
 /// Runs a potentially long-running download/model-open closure on a background worker thread
 /// while polling `py.check_signals()` on the calling thread, combining a cooperative cancel flag
 /// with any user-supplied `on_progress` callback.
@@ -357,10 +397,10 @@ where
     let (tx, rx) = mpsc::sync_channel::<anyhow::Result<T>>(1);
     let rx = Mutex::new(rx);
     let worker_cancel = Arc::clone(&cancel);
-    let worker = std::thread::spawn(move || {
+    let mut worker = Some(std::thread::spawn(move || {
         let res = f(effective_progress_cb, worker_cancel);
         let _ = tx.send(res);
-    });
+    }));
 
     let op_res = loop {
         if let Err(err) = py.check_signals() {
@@ -369,28 +409,37 @@ where
             while Instant::now() < grace_deadline {
                 match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
                     Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        py.detach(move || {
-                            let _ = worker.join();
-                        });
+                        if let Some(h) = worker.take() {
+                            py.detach(move || {
+                                let _ = h.join();
+                            });
+                        }
                         break;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
+            if let Some(h) = worker.take() {
+                track_detached_worker(h);
+            }
             return Err(err);
         }
         match py.detach(|| rx.lock().recv_timeout(Duration::from_millis(25))) {
             Ok(res) => {
-                py.detach(move || {
-                    let _ = worker.join();
-                });
+                if let Some(h) = worker.take() {
+                    py.detach(move || {
+                        let _ = h.join();
+                    });
+                }
                 break res;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                py.detach(move || {
-                    let _ = worker.join();
-                });
+                if let Some(h) = worker.take() {
+                    py.detach(move || {
+                        let _ = h.join();
+                    });
+                }
                 return Err(LayerStreamError::new_err(
                     "background operation thread terminated unexpectedly",
                 ));
@@ -507,5 +556,26 @@ pub(crate) fn map_open_err(err: anyhow::Error) -> PyErr {
         PyFileNotFoundError::new_err(msg)
     } else {
         LayerStreamError::new_err(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_detached_workers_waits_for_in_flight_threads() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            finished_bg.store(true, Ordering::Release);
+        });
+        track_detached_worker(handle);
+        drain_detached_workers();
+        assert!(
+            finished.load(Ordering::Acquire),
+            "drain_detached_workers must join tracked in-flight workers before returning"
+        );
     }
 }

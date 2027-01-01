@@ -819,6 +819,69 @@ test("openai.js covers constructor forms, response formats, streams, fallback en
     await explicitClient.close();
     assert.equal(explicitValidModel.isLoaded, false);
 
+    // Cold alias reuse: explicit model path loads first, then default spec resolves to same path
+    const sharedPathBackend = makeFakeBackend();
+    sharedPathBackend.modelPath = "/cache/alias.gguf";
+    const dupPathBackend = makeFakeBackend();
+    dupPathBackend.modelPath = "/cache/alias.gguf";
+    const coldAliasModel1 = new AutoModel(sharedPathBackend, false);
+    const coldAliasModel2 = new AutoModel(dupPathBackend, false);
+    let aliasSpecLoads = 0;
+    const savedFromPretrained = AutoModel.fromPretrained;
+    AutoModel.fromPretrained = async (spec) => {
+      if (spec === "/cache/alias.gguf") return coldAliasModel1;
+      if (spec === "repo/alias") {
+        aliasSpecLoads += 1;
+        return coldAliasModel2;
+      }
+      return savedFromPretrained(spec);
+    };
+    const coldAliasClient = new OpenAI("repo/alias");
+    await coldAliasClient.completions.create({ model: "/cache/alias.gguf", prompt: "first" });
+    const aliasDefaultRes = await coldAliasClient.completions.create({ prompt: "second" });
+    assert.equal(aliasDefaultRes.model, "/cache/alias.gguf");
+    assert.equal(aliasSpecLoads, 1);
+    assert.equal(coldAliasModel2.isLoaded, false);
+    assert.equal(coldAliasClient._mgr._models.size, 1);
+    await coldAliasClient.close();
+
+    // Direct alias reuse when configured default matches already-loaded modelPath without reloading
+    const directAliasBackend = makeFakeBackend();
+    directAliasBackend.modelPath = "/cache/direct.gguf";
+    const directAliasModel = new AutoModel(directAliasBackend, false);
+    let directLoads = 0;
+    AutoModel.fromPretrained = async () => {
+      directLoads += 1;
+      return directAliasModel;
+    };
+    const directClient = new OpenAI("/cache/direct.gguf");
+    await directClient.completions.create({ model: "custom-alias", prompt: "first" });
+    const directRes = await directClient.completions.create({ prompt: "second" });
+    assert.equal(directRes.model, "custom-alias");
+    assert.equal(directLoads, 1);
+    await directClient.close();
+
+    // Cached explicit-model request raced with close() in same turn rejects before inference
+    const cachedCloseBackend = makeFakeBackend();
+    let genCalledAfterClose = false;
+    const origGenWithSum = cachedCloseBackend.generateWithSummary.bind(cachedCloseBackend);
+    const cachedCloseClient = new OpenAI();
+    AutoModel.fromPretrained = async () => new AutoModel(cachedCloseBackend, false);
+    await cachedCloseClient.completions.create({ model: "warm-model", prompt: "warm" });
+    cachedCloseBackend.generateWithSummary = async (...args) => {
+      genCalledAfterClose = true;
+      return origGenWithSum(...args);
+    };
+    const racedCachedReq = cachedCloseClient.completions.create({
+      model: "warm-model",
+      prompt: "after-close",
+    });
+    const racedCachedClose = cachedCloseClient.close();
+    await assert.rejects(() => racedCachedReq, /closed/);
+    await racedCachedClose;
+    assert.equal(genCalledAfterClose, false);
+    AutoModel.fromPretrained = savedFromPretrained;
+
     // Async disposal unloads owned models (#1595)
     const dispClient = new OpenAI("third-spec");
     await dispClient.completions.create({ prompt: "load owned" });

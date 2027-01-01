@@ -121,7 +121,12 @@ impl AutoModel {
         };
 
         let loaded_res =
-            run_interruptible_with_progress(py, progress_cb, &cb_err_slot, move |cb, _cancel| {
+            run_interruptible_with_progress(py, progress_cb, &cb_err_slot, move |cb, cancel| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(anyhow::anyhow!(layerstream_core::hf::HfError::Cancelled(
+                        "cancelled by user".into(),
+                    )));
+                }
                 let mut open_opts = open_opts;
                 open_opts.on_progress = Some(cb);
                 LoadedSession::open(&model_owned, open_opts)

@@ -595,32 +595,42 @@ fn cmd_pull(py: Python<'_>, args: &[String]) -> PyResult<i32> {
     Ok(0)
 }
 
-fn save_chat_state_on_exit(
-    session: &mut LoadedSession,
+fn save_chat_state_with<E, F>(
     save_state: Option<&str>,
-    turn_res: PyResult<()>,
-) -> PyResult<()> {
+    turn_res: Result<(), E>,
+    save_fn: F,
+) -> Result<(), E>
+where
+    F: FnOnce(&str) -> Result<usize, E>,
+{
     match (turn_res, save_state) {
         (Ok(()), Some(sp)) => {
-            let saved = session
-                .engine
-                .save_state(sp)
-                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            let saved = save_fn(sp)?;
             eprintln!("[layerstream] saved {saved} KV tokens to {sp}");
             Ok(())
         }
         (Ok(()), None) => Ok(()),
         (Err(err), Some(sp)) => {
-            match session.engine.save_state(sp) {
-                Ok(saved) => eprintln!("[layerstream] saved {saved} KV tokens to {sp}"),
-                Err(save_err) => eprintln!(
-                    "[layerstream] warning: failed to save KV state to {sp}: {save_err:#}"
-                ),
-            }
+            eprintln!(
+                "[layerstream] skipping --save-state to {sp} after failed turn to preserve existing checkpoint"
+            );
             Err(err)
         }
         (Err(err), None) => Err(err),
     }
+}
+
+fn save_chat_state_on_exit(
+    session: &mut LoadedSession,
+    save_state: Option<&str>,
+    turn_res: PyResult<()>,
+) -> PyResult<()> {
+    save_chat_state_with(save_state, turn_res, |sp| {
+        session
+            .engine
+            .save_state(sp)
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))
+    })
 }
 
 fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>) -> PyResult<i32> {
@@ -1293,5 +1303,42 @@ mod tests {
             Some((false, 4096 * 1024 * 1024))
         );
         assert!(parse_vram_budget_str(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn failed_chat_turn_preserves_existing_checkpoint_file() {
+        let dir =
+            std::env::temp_dir().join(format!("layerstream-cli-ckpt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ckpt = dir.join("existing.bin");
+        let original = b"original-kv-checkpoint-bytes";
+        std::fs::write(&ckpt, original).expect("write original checkpoint");
+
+        let ckpt_str = ckpt.to_string_lossy().into_owned();
+        let mut save_called = false;
+        let res = save_chat_state_with(Some(&ckpt_str), Err("turn failed"), |sp| {
+            save_called = true;
+            std::fs::write(sp, b"overwritten").map_err(|_| "write failed")?;
+            Ok(0)
+        });
+        assert_eq!(res, Err("turn failed"));
+        assert!(!save_called, "failed turn must not overwrite checkpoint");
+        assert_eq!(
+            std::fs::read(&ckpt).expect("read checkpoint"),
+            original,
+            "existing checkpoint contents must remain untouched"
+        );
+
+        let ok_res: Result<(), &str> = save_chat_state_with(Some(&ckpt_str), Ok(()), |sp| {
+            std::fs::write(sp, b"updated-checkpoint").map_err(|_| "write failed")?;
+            Ok(42)
+        });
+        assert!(ok_res.is_ok());
+        assert_eq!(
+            std::fs::read(&ckpt).expect("read updated checkpoint"),
+            b"updated-checkpoint"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
