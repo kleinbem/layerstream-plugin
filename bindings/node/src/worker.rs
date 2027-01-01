@@ -1,16 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use layerstream_core::KvCacheType;
 use layerstream_core::sdk::EngineStatsSnapshot;
 use layerstream_core::worker_ipc::{
-    WorkerClient, WorkerError, WorkerGenParams, WorkerOpenParams, WorkerStream,
+    ManagedWorkerStream, WorkerClient, WorkerError, WorkerErrorKind, WorkerGenParams,
+    WorkerOpenParams,
 };
 use layerstream_core::{GenerateSummary, IncomingChatMessage};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
 
 use crate::types::{
@@ -21,15 +20,28 @@ use crate::types::{
 
 pub(crate) fn map_worker_err(err: anyhow::Error) -> Error {
     if let Some(we) = err.downcast_ref::<WorkerError>() {
-        return match we.kind.as_str() {
-            "FileNotFoundError" => {
+        return match we.error_kind() {
+            WorkerErrorKind::FileNotFound => {
                 Error::new(Status::GenericFailure, format!("ENOENT: {}", we.message))
             }
-            "ValueError" => invalid_arg(we.message.clone()),
-            _ => generic_err(we.message.clone()),
+            WorkerErrorKind::ValueError | WorkerErrorKind::TypeError => {
+                invalid_arg(we.message.clone())
+            }
+            WorkerErrorKind::Other => generic_err(we.message.clone()),
         };
     }
     map_anyhow_err(err)
+}
+
+fn summary_or_default_js(summary: Option<GenerateSummary>) -> GenerateSummaryJs {
+    summary.as_ref().map(summary_to_js).unwrap_or_else(|| {
+        summary_to_js(&GenerateSummary {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: "stop".to_string(),
+            speculation: Default::default(),
+        })
+    })
 }
 
 fn stats_snapshot_to_js(s: EngineStatsSnapshot, worker_pid: Option<u32>) -> EngineStatsJs {
@@ -101,92 +113,37 @@ fn wire_to_worker_gen_params(wire_json: &str) -> Result<WorkerGenParams> {
 
 #[napi]
 pub struct NativeWorkerStream {
-    inner: Arc<Mutex<Option<WorkerStream>>>,
-    last_summary: Arc<Mutex<Option<GenerateSummary>>>,
-    cancel_handle: layerstream_core::worker_ipc::WorkerCancelHandle,
-    closed: Arc<AtomicBool>,
+    inner: Arc<ManagedWorkerStream>,
 }
 
 #[napi]
 impl NativeWorkerStream {
     #[napi(getter)]
     pub fn summary(&self) -> Option<GenerateSummaryJs> {
-        self.last_summary.lock().as_ref().map(summary_to_js)
+        self.inner.summary().as_ref().map(summary_to_js)
     }
 
     #[napi]
     pub fn cancel(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let cancel_handle = self.cancel_handle.clone();
+        self.inner.mark_closed();
         let inner = Arc::clone(&self.inner);
-        let last_summary = Arc::clone(&self.last_summary);
         // Keep all blocking socket writes and stream teardown off the JS event-loop thread.
         napi::bindgen_prelude::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = cancel_handle.cancel();
-                let mut guard = inner.lock();
-                if let Some(stream) = guard.as_mut() {
-                    stream.close();
-                    if let Some(s) = stream.summary() {
-                        *last_summary.lock() = Some(s);
-                    }
-                }
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || inner.close_and_drain()).await;
         });
     }
 
     #[napi]
     pub async fn next_chunk(&self) -> Result<Option<String>> {
         let inner = Arc::clone(&self.inner);
-        let last_summary = Arc::clone(&self.last_summary);
-        let closed = Arc::clone(&self.closed);
-        run_blocking(move || {
-            // Hold the mutex across `next_chunk()` so overlapping reads and background `cancel()`
-            // teardown serialize cleanly, ensuring `stream.close()` completes and captures any
-            // final summary before EOF is reported to JavaScript.
-            let mut guard = inner.lock();
-            let Some(stream) = guard.as_mut() else {
-                return Ok(None);
-            };
-            if closed.load(Ordering::SeqCst) {
-                stream.close();
-                if let Some(s) = stream.summary() {
-                    *last_summary.lock() = Some(s);
-                }
-                return Ok(None);
-            }
-            let res = stream.next_chunk_with_cancel(&closed);
-            let is_closed = closed.load(Ordering::SeqCst);
-            if is_closed {
-                stream.close();
-            }
-            if let Some(s) = stream.summary() {
-                *last_summary.lock() = Some(s);
-            }
-            if is_closed {
-                return Ok(None);
-            }
-            res.map_err(map_worker_err)
-        })
-        .await
+        run_blocking(move || inner.next_chunk_blocking().map_err(map_worker_err)).await
     }
 
     #[napi]
     pub async fn close(&self) -> Result<()> {
-        self.closed.store(true, Ordering::SeqCst);
-        let cancel_handle = self.cancel_handle.clone();
         let inner = Arc::clone(&self.inner);
-        let last_summary = Arc::clone(&self.last_summary);
         run_blocking(move || {
-            let _ = cancel_handle.cancel();
-            let mut guard = inner.lock();
-            if let Some(stream) = guard.as_mut() {
-                stream.close();
-                if let Some(s) = stream.summary() {
-                    *last_summary.lock() = Some(s);
-                }
-            }
+            inner.close_and_drain();
             Ok(())
         })
         .await
@@ -404,14 +361,7 @@ impl NativeWorkerClient {
             let (text, summary) = client.generate(&prompt, &params).map_err(map_worker_err)?;
             Ok(GenerateResultJs {
                 text,
-                summary: summary.as_ref().map(summary_to_js).unwrap_or_else(|| {
-                    summary_to_js(&GenerateSummary {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        finish_reason: "stop".to_string(),
-                        speculation: Default::default(),
-                    })
-                }),
+                summary: summary_or_default_js(summary),
             })
         })
         .await
@@ -432,14 +382,7 @@ impl NativeWorkerClient {
             Ok(ChatResultJs {
                 text,
                 parsed: parsed.map(parsed_to_js),
-                summary: summary.as_ref().map(summary_to_js).unwrap_or_else(|| {
-                    summary_to_js(&GenerateSummary {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        finish_reason: "stop".to_string(),
-                        speculation: Default::default(),
-                    })
-                }),
+                summary: summary_or_default_js(summary),
             })
         })
         .await
@@ -452,12 +395,8 @@ impl NativeWorkerClient {
             .inner
             .generate_stream(&prompt, &params)
             .map_err(map_worker_err)?;
-        let cancel_handle = stream.cancel_handle();
         Ok(NativeWorkerStream {
-            inner: Arc::new(Mutex::new(Some(stream))),
-            last_summary: Arc::new(Mutex::new(None)),
-            cancel_handle,
-            closed: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(ManagedWorkerStream::new(stream, None)),
         })
     }
 
@@ -474,12 +413,8 @@ impl NativeWorkerClient {
             .inner
             .chat_stream(&msgs, &params)
             .map_err(map_worker_err)?;
-        let cancel_handle = stream.cancel_handle();
         Ok(NativeWorkerStream {
-            inner: Arc::new(Mutex::new(Some(stream))),
-            last_summary: Arc::new(Mutex::new(None)),
-            cancel_handle,
-            closed: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(ManagedWorkerStream::new(stream, None)),
         })
     }
 

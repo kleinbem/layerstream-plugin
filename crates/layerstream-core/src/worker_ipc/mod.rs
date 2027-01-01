@@ -46,11 +46,29 @@ impl std::fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
+/// Typed classification for [`WorkerError::kind`] shared across language bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerErrorKind {
+    FileNotFound,
+    ValueError,
+    TypeError,
+    Other,
+}
+
 impl WorkerError {
     pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
             message: message.into(),
+        }
+    }
+
+    pub fn error_kind(&self) -> WorkerErrorKind {
+        match self.kind.as_str() {
+            "FileNotFoundError" => WorkerErrorKind::FileNotFound,
+            "ValueError" => WorkerErrorKind::ValueError,
+            "TypeError" => WorkerErrorKind::TypeError,
+            _ => WorkerErrorKind::Other,
         }
     }
 }
@@ -273,7 +291,9 @@ fn classify_error(err: &anyhow::Error) -> (&'static str, String) {
 mod client;
 mod server;
 
-pub use client::{WorkerCancelHandle, WorkerChunkPoll, WorkerClient, WorkerStream};
+pub use client::{
+    ManagedWorkerStream, WorkerCancelHandle, WorkerChunkPoll, WorkerClient, WorkerStream,
+};
 #[cfg(test)]
 use client::{WorkerState, reader_loop};
 pub use server::run_worker_server;
