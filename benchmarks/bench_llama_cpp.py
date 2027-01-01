@@ -158,10 +158,24 @@ def parse_llama_timings(stderr: str) -> dict[str, float | int | None]:
         r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*runs.*?([\d.]+)\s*tokens per second",
         stderr,
     )
+    eval_runs: int | None = None
     if m:
         out["eval_s"] = float(m.group(1)) / 1000.0
-        out["completion_tokens"] = int(m.group(2))
+        eval_runs = int(m.group(2))
         out["decode_tok_per_s"] = float(m.group(3))
+    # Prefer the exact sampled/generated token count over `eval time / N runs`, because llama.cpp
+    # counts only single-token decode calls in `eval time` (omitting the first token sampled from
+    # prompt evaluation) and clamps `runs` to at least 1.
+    m_samp = re.search(r"sampling time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*runs", stderr)
+    if m_samp:
+        out["completion_tokens"] = int(m_samp.group(1))
+    else:
+        m_total = re.search(r"total time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*tokens", stderr)
+        prompt_toks = out["prompt_tokens"]
+        if m_total and isinstance(prompt_toks, int) and int(m_total.group(1)) >= prompt_toks:
+            out["completion_tokens"] = int(m_total.group(1)) - prompt_toks
+        elif eval_runs is not None:
+            out["completion_tokens"] = eval_runs
     return out
 
 

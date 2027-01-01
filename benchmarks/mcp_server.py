@@ -121,7 +121,7 @@ def query_benchmarks(
 
     Args:
         model_contains: Case-insensitive substring match on model filename (e.g. '14B', 'OLMoE', '32B').
-        engine: Engine filter ('all', 'layerstream-plugin', 'llama.cpp', 'colibri', 'airllm', 'accelerate').
+        engine: Engine filter ('all', 'layerstream-plugin', 'llama.cpp', 'colibri', 'airllm', 'hf-accelerate').
         workload: Workload filter ('all', 'code_edit', 'open_ended', 'prompt_heavy', 'multi_turn_prefix_reuse').
         round_name: Round filter ('all' or e.g. 'round12_v063', 'round11_v061').
         limit: Maximum rows to return (1..100).
@@ -137,6 +137,7 @@ def query_benchmarks(
     if sub.empty:
         return "No benchmark rows matched the requested filters."
 
+    total_matches = len(sub)
     sub = sub.copy()
     sub["_ok_rank"] = _is_ok_series(sub).astype(int)
     sort_cols = ["_ok_rank", "decode_tok_per_s"]
@@ -148,7 +149,7 @@ def query_benchmarks(
         max(1, min(int(limit), 100))
     )
     lines = [
-        f"Found **{len(sub)}** matching rows (showing top {len(sub)}):\n",
+        f"Found **{total_matches}** matching rows (showing top {len(sub)}):\n",
         "| Round | Engine | Model | Mode | Status | Workload | Decode (`tok/s`) | TTFT (s) | Peak RSS (MiB) | Swap Δ | `J/tok` |",
         "|---|---|---|---|---|---|---:|---:|---:|---:|---:|",
     ]
@@ -234,7 +235,8 @@ def _filter_df(
         needle = model_contains.strip().lower()
         sub = sub[sub["model"].fillna("").astype(str).str.lower().str.contains(needle, regex=False)]
     if engine and engine != "all":
-        sub = sub[sub["engine"].fillna("").astype(str) == engine]
+        norm_engine = "hf-accelerate" if engine == "accelerate" else engine
+        sub = sub[sub["engine"].fillna("").astype(str) == norm_engine]
     if workload and workload != "all":
         sub = sub[sub["workload"].fillna("").astype(str) == workload]
     if round_name and round_name != "all":
@@ -308,7 +310,14 @@ def _build_pareto_charts(
         y="decode_tok_per_s",
         color="engine",
         symbol="workload",
-        hover_data=["round", "model", "mode", "ttft_s", "swap_delta_mib", "joules_per_tok"],
+        hover_data=[
+            "round",
+            "model",
+            "mode",
+            "ttft_s",
+            "swap_delta_mib",
+            "joules_per_tok",
+        ],
         title="Throughput (tok/s) vs. Peak RSS (MiB)",
         labels={"peak_rss_mib": "Peak RSS (MiB)", "decode_tok_per_s": "Decode (tok/s)"},
     )
@@ -327,7 +336,10 @@ def _build_pareto_charts(
             symbol="engine",
             hover_data=["round", "mode", "workload", "avg_watts", "peak_rss_mib"],
             title="Energy Efficiency: Throughput (tok/s) vs. Gross Joules/Token (lower J/tok is better)",
-            labels={"joules_per_tok": "Gross Energy (J/tok)", "decode_tok_per_s": "Decode (tok/s)"},
+            labels={
+                "joules_per_tok": "Gross Energy (J/tok)",
+                "decode_tok_per_s": "Decode (tok/s)",
+            },
         )
         fig_energy.update_traces(marker={"size": 10})
 
@@ -350,7 +362,10 @@ def _build_pareto_charts(
             markers=True,
             hover_data=["mode", "engine_version", "peak_rss_mib", "joules_per_tok"],
             title="Round-over-Round Peak Decode Throughput (R2 → R12, 0.6.2)",
-            labels={"round": "Benchmark Round", "decode_tok_per_s": "Peak Decode (tok/s)"},
+            labels={
+                "round": "Benchmark Round",
+                "decode_tok_per_s": "Peak Decode (tok/s)",
+            },
         )
 
     return fig_rss, fig_energy, fig_prog
@@ -427,7 +442,9 @@ def build_app() -> gr.Blocks:
                     f_workload = gr.Dropdown(choices=workloads, value="all", label="Workload")
                     f_round = gr.Dropdown(choices=rounds, value="all", label="Round")
                     f_hw = gr.Dropdown(
-                        choices=hardware_ids, value=DEFAULT_HARDWARE_ID, label="Hardware"
+                        choices=hardware_ids,
+                        value=DEFAULT_HARDWARE_ID,
+                        label="Hardware",
                     )
                 p_rss = gr.Plot(label="Throughput vs. Peak RSS")
                 with gr.Row():
@@ -512,7 +529,9 @@ def build_app() -> gr.Blocks:
                     q_work = gr.Dropdown(choices=workloads, value="all", label="Workload")
                     q_round = gr.Dropdown(choices=rounds, value="all", label="Round")
                     q_hw = gr.Dropdown(
-                        choices=hardware_ids, value=DEFAULT_HARDWARE_ID, label="Hardware"
+                        choices=hardware_ids,
+                        value=DEFAULT_HARDWARE_ID,
+                        label="Hardware",
                     )
                     q_limit = gr.Slider(5, 100, value=25, step=5, label="Limit")
                 q_btn = gr.Button("Run Query (MCP Tool)", variant="primary")

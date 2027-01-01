@@ -18,14 +18,37 @@ MESH_REPO="${MESH_REPO:-https://github.com/Mesh-LLM/mesh-llm}"
 LS_VER="${LS_VER:-0.6.3}"
 RUNNERS="${RUNNERS:-mesh-off mesh-on llama-swap ollama}"
 WORKLOADS="${WORKLOADS:-alternating bursty coexistence}"
+read -r -d '' -a RUNNER_LIST < <(printf '%s\0' "$RUNNERS")
+read -r -d '' -a WORKLOAD_LIST < <(printf '%s\0' "$WORKLOADS")
 REPS="${REPS:-3}"
 DRY="${DRY:-0}"
 W="${W:-/work}"
 
-SUDO=""
+SUDO=()
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
+  SUDO=(sudo)
 fi
+
+ACTIVE_SERVER_PID=""
+ACTIVE_SAMPLER_PID=""
+
+stop_sampler() {
+  if [ -n "$ACTIVE_SAMPLER_PID" ]; then
+    kill "$ACTIVE_SAMPLER_PID" 2>/dev/null || true
+    wait "$ACTIVE_SAMPLER_PID" 2>/dev/null || true
+    ACTIVE_SAMPLER_PID=""
+  fi
+}
+
+cleanup_bg() {
+  stop_sampler
+  if [ -n "$ACTIVE_SERVER_PID" ]; then
+    kill "$ACTIVE_SERVER_PID" 2>/dev/null || true
+    wait "$ACTIVE_SERVER_PID" 2>/dev/null || true
+    ACTIVE_SERVER_PID=""
+  fi
+}
+trap cleanup_bg EXIT
 
 mkdir -p "$W"
 W="$(cd "$W" && pwd -P)"
@@ -76,6 +99,7 @@ req = urllib.request.Request(
 
 t0 = time.monotonic()
 ttft = None
+last_tok_t = None
 tokens = 0
 usage_tokens = None
 http_code = 0
@@ -118,8 +142,10 @@ try:
                     saw_finish = True
                 delta = c0.get("delta") or {}
                 if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                    now = time.monotonic() - t0
                     if ttft is None:
-                        ttft = time.monotonic() - t0
+                        ttft = now
+                    last_tok_t = now
                     tokens += 1
 except urllib.error.HTTPError as e:
     http_code = e.code
@@ -142,8 +168,13 @@ completed = (
 )
 if http_code == 200 and err is None and not completed:
     err = "incomplete_stream"
-decode_s = max(total - (ttft or 0.0), 0.001)
-tok_s = round(final_tokens / decode_s, 2) if completed else None
+decode_tokens = final_tokens - 1
+decode_s = (
+    (last_tok_t - ttft)
+    if (ttft is not None and last_tok_t is not None and last_tok_t > ttft)
+    else 0.0
+)
+tok_s = round(decode_tokens / decode_s, 2) if (completed and decode_tokens > 0 and decode_s > 0.0) else None
 
 print(json.dumps({
     "label": label,
@@ -286,9 +317,8 @@ run_workload() {
   }
 
   gpu_sampler > "$run_dir/gpu.txt" &
-  local sampler_pid=$!
-  # shellcheck disable=SC2064
-  trap "kill $sampler_pid 2>/dev/null || true; wait $sampler_pid 2>/dev/null || true" RETURN
+  ACTIVE_SAMPLER_PID=$!
+  trap stop_sampler RETURN
 
   call_model() {
     local label=$1 model=$2 max=$3 prompt=$4
@@ -341,8 +371,7 @@ run_workload() {
   esac
 
   trap - RETURN
-  kill "$sampler_pid" 2>/dev/null || true
-  wait "$sampler_pid" 2>/dev/null || true
+  stop_sampler
   sample_gpu_once >> "$run_dir/gpu.txt"
 }
 
@@ -406,8 +435,8 @@ if [ "$DRY" = "1" ]; then
   write_mesh_config "$W/out/mesh-off.toml" false "$W/layerstream/layerstream"
   write_mesh_config "$W/out/mesh-on.toml" true "$W/layerstream/layerstream"
   write_llama_swap_config "$W/out/llama-swap.yaml" "/usr/local/bin/llama-server" "$W/layerstream/layerstream"
-  for r in $RUNNERS; do
-    for wl in $WORKLOADS; do
+  for r in "${RUNNER_LIST[@]}"; do
+    for wl in "${WORKLOAD_LIST[@]}"; do
       if [ "$r" = "ollama" ]; then
         run_workload "$r" "$wl" "http://127.0.0.1:11434" "bench-14b" "bench-0.6b" "bench-0.6b"
       else
@@ -425,8 +454,8 @@ fi
 # ---------------------------------------------------------------------------
 log "deps"
 export DEBIAN_FRONTEND=noninteractive
-$SUDO apt-get update -qq
-$SUDO apt-get install -y -qq git curl jq unzip python3 build-essential cmake ninja-build \
+"${SUDO[@]}" apt-get update -qq
+"${SUDO[@]}" apt-get install -y -qq git curl jq unzip python3 build-essential cmake ninja-build \
   protobuf-compiler libdbus-1-dev pkg-config mold lld libssl-dev ca-certificates zstd >/dev/null
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 
@@ -530,16 +559,15 @@ run_mesh_runner() {
     export HOME="$W/out/$runner/home" XDG_CACHE_HOME="$W/out/$runner/home/.cache"
     export MESH_LLM_NO_RUNTIME_DOWNLOAD=1 RUST_LOG=info
     "$MESH_LLM" config validate --config-path "$cfg" >/dev/null
-    "$MESH_LLM" --config "$cfg" --port $api --console $con --bind-port 17842 \
+    "$MESH_LLM" --config "$cfg" --port "$api" --console "$con" --bind-port 17842 \
       > "$W/out/$runner/mesh.out" 2> "$W/out/$runner/mesh.err" &
-    local pid=$!
-    # shellcheck disable=SC2064
-    trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+    ACTIVE_SERVER_PID=$!
+    trap cleanup_bg EXIT
     wait_http "http://127.0.0.1:$api/v1/models"
     sleep 5
     local big
     big=$(curl -fsS "http://127.0.0.1:$api/v1/models" | jq -r '.data[].id' | grep -i -m1 '32b' || echo "qwen2.5-32b")
-    for wl in $WORKLOADS; do
+    for wl in "${WORKLOAD_LIST[@]}"; do
       log "$runner / $wl"
       run_workload "$runner" "$wl" "http://127.0.0.1:$api" "native-qwen3-14b" "$big" "native-qwen3-0.6b"
     done
@@ -554,11 +582,10 @@ run_llama_swap_runner() {
   (
     "$LLAMA_SWAP" --config "$cfg" --listen "127.0.0.1:$api" \
       > "$W/out/llama-swap.out" 2> "$W/out/llama-swap.err" &
-    local pid=$!
-    # shellcheck disable=SC2064
-    trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+    ACTIVE_SERVER_PID=$!
+    trap cleanup_bg EXIT
     wait_http "http://127.0.0.1:$api/v1/models"
-    for wl in $WORKLOADS; do
+    for wl in "${WORKLOAD_LIST[@]}"; do
       log "llama-swap / $wl"
       run_workload "llama-swap" "$wl" "http://127.0.0.1:$api" "native-qwen3-14b" "qwen2.5-32b" "native-qwen3-0.6b"
     done
@@ -570,23 +597,22 @@ run_ollama_runner() {
   (
     export OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KEEP_ALIVE=0
     ollama serve > "$W/out/ollama.out" 2> "$W/out/ollama.err" &
-    local pid=$!
-    # shellcheck disable=SC2064
-    trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+    ACTIVE_SERVER_PID=$!
+    trap cleanup_bg EXIT
     wait_http "http://127.0.0.1:$api/api/tags"
     printf 'FROM %s\nPARAMETER num_ctx 16384\n' "$W/models/native.gguf" > "$W/out/Modelfile.14b"
     printf 'FROM %s\nPARAMETER num_ctx 2048\n' "$W/models/small.gguf" > "$W/out/Modelfile.small"
     ollama create bench-14b -f "$W/out/Modelfile.14b" >/dev/null
     ollama create bench-0.6b -f "$W/out/Modelfile.small" >/dev/null
     # Ollama cannot host layerstream directly; compare native-14b <-> 0.6B swap baseline.
-    for wl in $WORKLOADS; do
+    for wl in "${WORKLOAD_LIST[@]}"; do
       log "ollama (0.6B baseline) / $wl"
       run_workload "ollama" "$wl" "http://127.0.0.1:$api" "bench-14b" "bench-0.6b" "bench-0.6b"
     done
   )
 }
 
-for r in $RUNNERS; do
+for r in "${RUNNER_LIST[@]}"; do
   case "$r" in
     mesh-off)   run_mesh_runner mesh-off false ;;
     mesh-on)    run_mesh_runner mesh-on true ;;

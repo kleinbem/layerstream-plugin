@@ -6,9 +6,11 @@ and test all estimation logic without installing UI packages.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import shlex
 import struct
 import urllib.error
 import urllib.parse
@@ -148,11 +150,7 @@ def _probe_remote_gguf_header(
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 — hardcoded https://huggingface.co URL
             buf = resp.read(MAX_HEADER_PROBE_BYTES)
-    except urllib.error.URLError:
-        return {}
-    except TimeoutError:
-        return {}
-    except OSError:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         return {}
     return _parse_gguf_header(buf)
 
@@ -329,6 +327,8 @@ def estimate_hf_gguf_fit(
         return f"Failed to reach Hugging Face API for `{clean_repo}`: {exc.reason}"
     except TimeoutError:
         return f"Timed out querying Hugging Face API for `{clean_repo}`."
+    except (http.client.HTTPException, OSError) as exc:
+        return f"Failed to read Hugging Face API response for `{clean_repo}`: {exc}"
     except ValueError as exc:
         return f"Invalid JSON from Hugging Face API for `{clean_repo}`: {exc}"
 
@@ -357,10 +357,16 @@ def estimate_hf_gguf_fit(
                     "first_idx": shard_idx,
                     "bytes": 0,
                     "shards": shard_total,
+                    "seen_shards": set(),
+                    "valid_shards": shard_total >= 1,
                     "quant": _extract_quant(path),
                 },
             )
             g["bytes"] += size
+            if shard_total != g["shards"] or shard_total < 1 or not (1 <= shard_idx <= shard_total):
+                g["valid_shards"] = False
+            else:
+                g["seen_shards"].add(shard_idx)
             if shard_idx < g["first_idx"]:
                 g["first_idx"] = shard_idx
                 g["primary"] = path
@@ -370,8 +376,15 @@ def estimate_hf_gguf_fit(
                 "first_idx": 1,
                 "bytes": size,
                 "shards": 1,
+                "seen_shards": {1},
+                "valid_shards": True,
                 "quant": _extract_quant(path),
             }
+
+    for g in grouped.values():
+        g["complete"] = bool(
+            g["valid_shards"] and g["seen_shards"] == set(range(1, g["shards"] + 1))
+        )
 
     if not grouped:
         return f"No `.gguf` files found in `{clean_repo}`."
@@ -389,10 +402,12 @@ def estimate_hf_gguf_fit(
     usable_gib = max(1.0, vram_gb - (2.2 if unified_memory else 1.2))
     nvme_gib_s = max(0.2, nvme_mib_s / 1024.0)
 
-    # Probe the first Q4_K_M candidate (or smallest candidate) via HTTP Range.
+    # Probe the first complete Q4_K_M candidate (or smallest complete candidate) via HTTP Range.
+    complete_cands = [c for c in candidates if c["complete"]]
+    probe_pool = complete_cands or candidates
     probe_cand = next(
-        (c for c in candidates if "Q4_K_M" in c["quant"]),
-        candidates[0],
+        (c for c in probe_pool if "Q4_K_M" in c["quant"]),
+        probe_pool[0],
     )
     header = _probe_remote_gguf_header(clean_repo, probe_cand["primary"])
     is_moe = int(header.get("expert_count") or 0) > 0
@@ -429,10 +444,14 @@ def estimate_hf_gguf_fit(
 
     best: dict[str, Any] | None = None
     best_score = -1e9
-    rows_meta: list[tuple[dict[str, Any], str, float, float, float]] = []
+    rows_meta: list[tuple[dict[str, Any], str, float | None, float | None, float | None]] = []
 
     for c in candidates:
         size_gib = c["bytes"] / (1024**3)
+        if not c["complete"]:
+            seen = len(c["seen_shards"])
+            rows_meta.append((c, f"Incomplete ({seen}/{c['shards']} shards)", None, None, None))
+            continue
         if size_gib <= usable_gib * 0.92:
             fit = "Full GPU Resident"
             res_pct = 100.0
@@ -466,9 +485,15 @@ def estimate_hf_gguf_fit(
     for c, fit, res_pct, tps_low, tps_high in rows_meta:
         size_gib = c["bytes"] / (1024**3)
         star = "⭐" if c is best else ""
+        res_str = f"{res_pct:.0f}%" if res_pct is not None else "—"
+        tps_str = (
+            f"`{tps_low:.2f} - {tps_high:.2f}`"
+            if (tps_low is not None and tps_high is not None)
+            else "—"
+        )
         lines.append(
             f"| `{c['quant']}` | {size_gib:.2f} | {c['shards']} | {fit} | "
-            f"{res_pct:.0f}% | `{tps_low:.2f} - {tps_high:.2f}` | {star} |"
+            f"{res_str} | {tps_str} | {star} |"
         )
 
     if best is not None:
@@ -476,11 +501,11 @@ def estimate_hf_gguf_fit(
         lines.append("\n#### Quick Start (`layerstream`)")
         lines.append("```bash")
         lines.append("pip install layerstream layerstream-cuda13")
-        lines.append(f"layerstream serve {hf_uri} --vram-budget-mb auto")
+        lines.append(f"layerstream serve {shlex.quote(hf_uri)} --vram-budget-mb auto")
         lines.append("```")
         lines.append("```python")
         lines.append("from layerstream import AutoModel")
-        lines.append(f'with AutoModel.from_pretrained("{hf_uri}") as model:')
+        lines.append(f"with AutoModel.from_pretrained({hf_uri!r}) as model:")
         lines.append('    print(model.chat([{"role": "user", "content": "Hello!"}]))')
         lines.append("```")
 
