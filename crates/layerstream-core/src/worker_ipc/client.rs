@@ -955,6 +955,147 @@ impl Drop for WorkerStream {
     }
 }
 
+/// Thread-safe, cancel-aware wrapper around [`WorkerStream`] shared by the Python
+/// and Node.js bindings.
+///
+/// Serializes stream reads against concurrent cancel/close teardown, snapshots the
+/// final [`GenerateSummary`] so non-blocking summary getters never contend with an
+/// active read, and releases any retained [`WorkerClient`] once the stream ends.
+pub struct ManagedWorkerStream {
+    inner: Mutex<Option<WorkerStream>>,
+    client: Mutex<Option<Arc<WorkerClient>>>,
+    last_summary: Mutex<Option<GenerateSummary>>,
+    cancel_handle: WorkerCancelHandle,
+    closed: AtomicBool,
+}
+
+impl ManagedWorkerStream {
+    pub fn new(stream: WorkerStream, client: Option<Arc<WorkerClient>>) -> Self {
+        let cancel_handle = stream.cancel_handle();
+        Self {
+            inner: Mutex::new(Some(stream)),
+            client: Mutex::new(client),
+            last_summary: Mutex::new(None),
+            cancel_handle,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn summary(&self) -> Option<GenerateSummary> {
+        self.last_summary.lock().clone()
+    }
+
+    /// Marks the stream closed and sends an out-of-band cancel RPC without
+    /// acquiring the stream read mutex.
+    pub fn mark_closed_and_send_cancel(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.cancel_handle.cancel();
+    }
+
+    /// Marks the stream closed, sends cancel, drains the underlying stream,
+    /// captures any final summary, and releases any retained [`WorkerClient`].
+    pub fn close_and_drain(&self) {
+        self.mark_closed_and_send_cancel();
+        let summary = {
+            let mut guard = self.inner.lock();
+            if let Some(stream) = guard.as_mut() {
+                stream.close();
+                stream.summary()
+            } else {
+                None
+            }
+        };
+        if let Some(s) = summary {
+            *self.last_summary.lock() = Some(s);
+        }
+        let released = self.client.lock().take();
+        drop(released);
+    }
+
+    /// Reads the next chunk until data arrives, EOF, error, or concurrent cancel.
+    pub fn next_chunk_blocking(&self) -> Result<Option<String>> {
+        let (res, finished) = {
+            let mut guard = self.inner.lock();
+            let Some(stream) = guard.as_mut() else {
+                return Ok(None);
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                stream.close();
+                if let Some(s) = stream.summary() {
+                    *self.last_summary.lock() = Some(s);
+                }
+                (Ok(None), true)
+            } else {
+                let res = stream.next_chunk_with_cancel(&self.closed);
+                let is_closed = self.closed.load(Ordering::SeqCst);
+                if is_closed {
+                    stream.close();
+                }
+                if let Some(s) = stream.summary() {
+                    *self.last_summary.lock() = Some(s);
+                }
+                if is_closed {
+                    (Ok(None), true)
+                } else {
+                    let done = matches!(&res, Ok(None) | Err(_));
+                    (res, done)
+                }
+            }
+        };
+        if finished {
+            let released = self.client.lock().take();
+            drop(released);
+        }
+        res
+    }
+
+    /// Polls for the next chunk up to `timeout` so bindings (e.g. Python
+    /// `py.check_signals()`) can interleave host signal checks between waits.
+    pub fn poll_next_chunk(&self, timeout: Duration) -> Result<WorkerChunkPoll> {
+        let (res, finished) = {
+            let mut guard = self.inner.lock();
+            let Some(stream) = guard.as_mut() else {
+                return Ok(WorkerChunkPoll::Done);
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                stream.close();
+                if let Some(s) = stream.summary() {
+                    *self.last_summary.lock() = Some(s);
+                }
+                (Ok(WorkerChunkPoll::Done), true)
+            } else {
+                let step = stream.next_chunk_timeout(timeout, &self.closed);
+                let is_closed = self.closed.load(Ordering::SeqCst);
+                if is_closed {
+                    stream.close();
+                }
+                if let Some(s) = stream.summary() {
+                    *self.last_summary.lock() = Some(s);
+                }
+                if is_closed {
+                    (Ok(WorkerChunkPoll::Done), true)
+                } else {
+                    let done = matches!(&step, Ok(WorkerChunkPoll::Done) | Err(_));
+                    (step, done)
+                }
+            }
+        };
+        if finished {
+            let released = self.client.lock().take();
+            drop(released);
+        }
+        res
+    }
+}
+
 pub(super) fn reader_loop(mut reader: BufReader<TcpStream>, state: Arc<Mutex<WorkerState>>) {
     let mut line = String::new();
     loop {
@@ -1151,5 +1292,83 @@ mod tests {
         )
         .expect_err("must surface early child exit");
         assert!(err.to_string().contains("child exited early"));
+    }
+
+    #[test]
+    fn managed_worker_stream_polled_and_blocking_paths_capture_summary_and_cancel() {
+        use super::super::WorkerErrorKind;
+
+        assert_eq!(
+            WorkerError::new("FileNotFoundError", "missing").error_kind(),
+            WorkerErrorKind::FileNotFound
+        );
+        assert_eq!(
+            WorkerError::new("ValueError", "bad").error_kind(),
+            WorkerErrorKind::ValueError
+        );
+        assert_eq!(
+            WorkerError::new("TypeError", "wrong").error_kind(),
+            WorkerErrorKind::TypeError
+        );
+        assert_eq!(
+            WorkerError::new("RuntimeError", "boom").error_kind(),
+            WorkerErrorKind::Other
+        );
+
+        let make_stream = || {
+            let state = Arc::new(Mutex::new(WorkerState {
+                child: None,
+                child_stdin: None,
+                sock_writer: None,
+                reader_thread: None,
+                loaded: true,
+                model_path: None,
+                last_summary: None,
+                next_id: 1,
+                pending_rpc: HashMap::new(),
+                active_streams: HashMap::new(),
+            }));
+            let send_lock = Arc::new(Mutex::new(()));
+            let (tx, rx) = mpsc::channel();
+            let ws = WorkerStream::from_parts(state, send_lock, 7, rx);
+            (tx, ManagedWorkerStream::new(ws, None))
+        };
+
+        // 1. Blocking path yields chunks and snapshots final summary.
+        let (tx, managed) = make_stream();
+        tx.send(WorkerStreamEvent::Chunk("hello ".to_string()))
+            .unwrap();
+        tx.send(WorkerStreamEvent::Done(Some(GenerateSummary {
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            finish_reason: "stop".to_string(),
+            speculation: Default::default(),
+        })))
+        .unwrap();
+        assert_eq!(
+            managed.next_chunk_blocking().unwrap(),
+            Some("hello ".to_string())
+        );
+        assert_eq!(managed.next_chunk_blocking().unwrap(), None);
+        assert_eq!(managed.summary().map(|s| s.completion_tokens), Some(1));
+
+        // 2. Polled path handles timeout, chunk, and explicit close_and_drain().
+        let (tx2, managed2) = make_stream();
+        assert_eq!(
+            managed2.poll_next_chunk(Duration::from_millis(5)).unwrap(),
+            WorkerChunkPoll::TimedOut
+        );
+        tx2.send(WorkerStreamEvent::Chunk("tok".to_string()))
+            .unwrap();
+        assert_eq!(
+            managed2.poll_next_chunk(Duration::from_millis(50)).unwrap(),
+            WorkerChunkPoll::Chunk("tok".to_string())
+        );
+        managed2.close_and_drain();
+        assert!(managed2.is_closed());
+        assert_eq!(
+            managed2.poll_next_chunk(Duration::from_millis(5)).unwrap(),
+            WorkerChunkPoll::Done
+        );
     }
 }
