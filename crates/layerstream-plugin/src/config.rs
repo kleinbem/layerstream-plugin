@@ -92,14 +92,22 @@ pub struct DeferredPullPlan {
 }
 
 impl DeferredPullPlan {
+    pub fn has_sources(&self) -> bool {
+        !self.models.is_empty() || self.models_dir.is_some()
+    }
+
     pub fn execute(&self) -> Result<ModelRegistry> {
         let mut resolved_models = Vec::with_capacity(self.models.len());
         for spec in &self.models {
             resolved_models.push(hf::resolve_model_spec(spec, &self.cache_root)?);
         }
-        let resolved_draft = match self.draft_model.as_deref() {
-            Some(spec) => Some(hf::resolve_path_or_hf(spec, &self.cache_root)?),
-            None => None,
+        let resolved_draft = if self.has_sources() {
+            match self.draft_model.as_deref() {
+                Some(spec) => Some(hf::resolve_path_or_hf(spec, &self.cache_root)?),
+                None => None,
+            }
+        } else {
+            None
         };
         let registry = ModelRegistry::from_sources(
             &resolved_models,
@@ -110,7 +118,8 @@ impl DeferredPullPlan {
         Ok(registry)
     }
 
-    /// Cache-only counterpart to `execute` for plugin startup: never triggers network downloads.
+    /// Cache-only counterpart to `execute` for tests: never triggers network downloads.
+    #[cfg(test)]
     pub fn try_execute_cached(&self) -> Result<Option<ModelRegistry>> {
         let mut resolved_models = Vec::with_capacity(self.models.len());
         for spec in &self.models {
@@ -119,12 +128,16 @@ impl DeferredPullPlan {
             };
             resolved_models.push(resolved);
         }
-        let resolved_draft = match self.draft_model.as_deref() {
-            Some(spec) => match hf::resolve_path_or_hf_cached_only(spec, &self.cache_root) {
-                Some(path) => Some(path),
-                None => return Ok(None),
-            },
-            None => None,
+        let resolved_draft = if self.has_sources() {
+            match self.draft_model.as_deref() {
+                Some(spec) => match hf::resolve_path_or_hf_cached_only(spec, &self.cache_root) {
+                    Some(path) => Some(path),
+                    None => return Ok(None),
+                },
+                None => None,
+            }
+        } else {
+            None
         };
         let registry = ModelRegistry::from_sources(
             &resolved_models,
@@ -136,9 +149,26 @@ impl DeferredPullPlan {
     }
 }
 
+fn dir_has_gguf_entries(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    })
+}
+
 impl EngineArgs {
     /// Returns true if any configured `--model` or `--draft-model` requires a network `hf://` pull.
+    #[cfg(test)]
     pub fn has_uncached_hf(&self) -> bool {
+        if !self.has_model_sources() {
+            return false;
+        }
         let cache_root = self.cache_dir.clone().unwrap_or_else(hf::default_cache_dir);
         if self
             .models
@@ -228,22 +258,25 @@ impl EngineArgs {
             profile_override
         };
 
-        let needs_defer = defer_uncached_hf && self.has_uncached_hf();
+        let has_sources = self.has_model_sources();
         let plan = DeferredPullPlan {
             models: self.models,
             models_dir: self.models_dir,
-            draft_model: self.draft_model,
+            draft_model: if has_sources { self.draft_model } else { None },
             cache_root: cache_root.clone(),
             use_gpu,
             allow_slow: self.allow_slow,
         };
-        let (registry, deferred) = if needs_defer {
-            (ModelRegistry::default(), Some(plan))
-        } else if defer_uncached_hf {
-            // Avoid synchronous HF network fallback if cache maintenance evicted an entry after has_uncached_hf().
-            match plan.try_execute_cached()? {
-                Some(registry) => (registry, None),
-                None => (ModelRegistry::default(), Some(plan)),
+        let (registry, deferred) = if defer_uncached_hf {
+            // Defer CLI model preparation (including local/cached storage preflight probes) to
+            // background preparation so the plugin connects to MESH_LLM_PLUGIN_ENDPOINT within
+            // the host's connect timeout even on slow storage.
+            let needs_bg_prep = !plan.models.is_empty()
+                || plan.models_dir.as_deref().is_some_and(dir_has_gguf_entries);
+            if needs_bg_prep {
+                (ModelRegistry::default(), Some(plan))
+            } else {
+                (ModelRegistry::default(), None)
             }
         } else {
             (plan.execute()?, None)
@@ -497,11 +530,20 @@ mod tests {
         bad_kv.kv_cache_type = "fp99".to_string();
         assert!(bad_kv.into_server_config().is_err());
 
-        // Uncached hf:// draft model with no uncached target models still triggers has_uncached_hf()
+        // Uncached hf:// draft model with no CLI target sources is skipped (#1636);
+        // supplying a CLI target source (such as models_dir) still detects the uncached draft.
         let mut draft_only_hf = base_args();
         draft_only_hf.models.clear();
         draft_only_hf.draft_model = Some("hf://org/nonexistent-repo:draft.gguf".to_string());
         assert!(!draft_only_hf.has_model_sources());
+        assert!(!draft_only_hf.has_uncached_hf());
+        let (_cfg_draft_only, deferred_draft_only) = draft_only_hf
+            .clone()
+            .into_server_config_with_deferred(true, None)
+            .expect("draft-only managed startup skips CLI draft resolution");
+        assert!(deferred_draft_only.is_none());
+        draft_only_hf.models_dir = Some(std::env::temp_dir());
+        assert!(draft_only_hf.has_model_sources());
         assert!(draft_only_hf.has_uncached_hf());
         draft_only_hf.draft_model = None;
         assert!(!draft_only_hf.has_uncached_hf());
@@ -520,13 +562,30 @@ mod tests {
 
         let draft_miss_plan = DeferredPullPlan {
             models: Vec::new(),
+            models_dir: Some(std::env::temp_dir()),
+            draft_model: Some("hf://org/nonexistent-repo:draft.gguf".to_string()),
+            cache_root: plan2.cache_root.clone(),
+            use_gpu: false,
+            allow_slow: false,
+        };
+        assert!(draft_miss_plan.try_execute_cached().unwrap().is_none());
+
+        // Draft-only plan with no CLI sources succeeds with an empty registry without resolving draft.
+        let empty_sources_plan = DeferredPullPlan {
+            models: Vec::new(),
             models_dir: None,
             draft_model: Some("hf://org/nonexistent-repo:draft.gguf".to_string()),
             cache_root: plan2.cache_root,
             use_gpu: false,
             allow_slow: false,
         };
-        assert!(draft_miss_plan.try_execute_cached().unwrap().is_none());
+        assert!(
+            empty_sources_plan
+                .try_execute_cached()
+                .unwrap()
+                .expect("empty sources cache hit")
+                .is_empty()
+        );
 
         // Invalid --profile -> error
         let mut bad_prof = base_args();
@@ -610,8 +669,10 @@ mod tests {
         }
         .into_server_config_with_deferred(true, None)
         .expect("defer_uncached_hf with local model");
-        assert!(defer_plan.is_none());
-        assert_eq!(defer_cfg.registry.len(), 1);
+        // Local models defer preflight to background preparation so host connect never blocks (#1637).
+        assert!(defer_cfg.registry.is_empty());
+        let deferred_local = defer_plan.expect("local model deferred for background preflight");
+        assert_eq!(deferred_local.execute().expect("bg execute").len(), 1);
         run_preflight_checks(&registry, false, true, true).expect("print_report=true");
         run_preflight_checks(&registry, false, false, false).expect("print_report=false");
 

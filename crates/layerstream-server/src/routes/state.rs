@@ -165,7 +165,7 @@ impl AppState {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
         if let Some(flag) = self.active_cancel.lock().as_ref() {
             flag.store(true, Ordering::SeqCst);
         }

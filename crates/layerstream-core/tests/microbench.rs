@@ -33,9 +33,8 @@ fn hot_path_microbenchmarks_within_latency_budgets() {
             },
         );
     }
-    let dir = std::env::temp_dir().join(format!("ls-microbench-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let shard = dir.join("bench.gguf");
+    let dir = tempfile::tempdir().expect("create microbench tempdir");
+    let shard = dir.path().join("bench.gguf");
     std::fs::write(&shard, vec![0x5Au8; 8 * 1024 * 1024]).expect("write shard");
 
     let idx = GgufIndex {
@@ -161,6 +160,4 @@ fn hot_path_microbenchmarks_within_latency_budgets() {
         stream_us < 50_000.0,
         "stream_tag regression: {stream_us:.1}us"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

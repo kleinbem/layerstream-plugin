@@ -302,7 +302,8 @@ mod tests {
         assert!(!res.evict_idle(Instant::now()));
         assert!(res.is_loaded());
         assert!(res.evict_idle(Instant::now() + Duration::from_secs(15)));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Synchronize with the background drop task spawned by `evict_idle` deterministically.
+        assert!(!res.evict_now().await);
         assert!(!res.is_loaded());
     }
 

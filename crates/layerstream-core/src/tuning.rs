@@ -30,6 +30,8 @@ pub struct TuneCandidateResult {
     pub direct_io_active: bool,
     pub measured_mib_per_s: f64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub cache_influenced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -97,6 +99,27 @@ pub fn select_best_candidate(
     candidates: &[TuneCandidateResult],
     storage: StorageStack,
 ) -> Option<&TuneCandidateResult> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer measurements verified as cold storage reads over page-cache-influenced timings.
+    // When every candidate is cache-influenced (e.g. macOS without page-cache eviction), keep
+    // active direct-I/O candidates ahead of warm buffered reads.
+    let eligible: Vec<&TuneCandidateResult> = if candidates.iter().any(|c| !c.cache_influenced) {
+        candidates.iter().filter(|c| !c.cache_influenced).collect()
+    } else if candidates
+        .iter()
+        .any(|c| c.prefer_direct_io && c.direct_io_active)
+    {
+        candidates
+            .iter()
+            .filter(|c| c.prefer_direct_io && c.direct_io_active)
+            .collect()
+    } else {
+        candidates.iter().collect()
+    };
+
     let score = |x: &TuneCandidateResult| -> f64 {
         let mut s = x.measured_mib_per_s;
         if x.prefer_direct_io && x.direct_io_active {
@@ -108,12 +131,12 @@ pub fn select_best_candidate(
         s
     };
 
-    let max_score = candidates.iter().map(score).reduce(f64::max)?;
+    let max_score = eligible.iter().map(|c| score(c)).reduce(f64::max)?;
 
     // Prefer fewer threads among all candidates within 3% of the peak effective throughput,
     // breaking equal-thread ties by highest score.
     let mut best: Option<(&TuneCandidateResult, f64)> = None;
-    for c in candidates {
+    for &c in &eligible {
         let s = score(c);
         if s * 1.03 < max_score {
             continue;
@@ -200,19 +223,24 @@ impl TunedProfile {
             let is_win = c.prefer_direct_io == self.best_prefer_direct_io
                 && c.io_threads == self.best_io_threads;
             let mark = if is_win { "★" } else { " " };
+            let mode_label = match (c.direct_io_active, c.cache_influenced) {
+                (true, false) => "active",
+                (true, true) => "active*",
+                (false, false) => "buffered",
+                (false, true) => "buffered*",
+            };
             out.push_str(&format!(
                 "{:<3} {:<10} {:>10} {:<10} {:>11.1} {:>7} ms\n",
                 mark,
                 if c.prefer_direct_io { "yes" } else { "no" },
                 c.io_threads,
-                if c.direct_io_active {
-                    "active"
-                } else {
-                    "buffered"
-                },
+                mode_label,
                 c.measured_mib_per_s,
                 c.elapsed_ms
             ));
+        }
+        if self.candidates.iter().any(|c| c.cache_influenced) {
+            out.push_str("(* page-cache eviction unavailable; timing may be cache-influenced)\n");
         }
         out.push_str(&format!(
             "\nSelected: n_batch={}, io_threads={}, prefer_direct_io={} ({:.1} MiB/s)\n",
@@ -249,7 +277,7 @@ pub fn run_storage_sweep(probe_file: &Path, profile: &HardwareProfile) -> Result
         for &threads in &thread_counts {
             // Drop page-cache pages for the probe file before each candidate so buffered reads
             // measure cold storage throughput rather than warm RAM cache hits.
-            evict_page_cache(probe_file);
+            let evicted = evict_page_cache(probe_file);
             let t0 = Instant::now();
             let (mib_s, direct_ok) = if threads == 1 {
                 probe_storage_mib_per_s(probe_file, prefer_direct)?
@@ -257,12 +285,14 @@ pub fn run_storage_sweep(probe_file: &Path, profile: &HardwareProfile) -> Result
                 probe_parallel_mib_per_s(probe_file, prefer_direct, threads)?
             };
             let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let cache_influenced = is_cache_influenced_measurement(direct_ok, evicted);
             candidates.push(TuneCandidateResult {
                 prefer_direct_io: prefer_direct,
                 io_threads: threads,
                 direct_io_active: direct_ok,
                 measured_mib_per_s: mib_s,
                 elapsed_ms,
+                cache_influenced,
             });
         }
     }
@@ -288,21 +318,41 @@ pub fn run_storage_sweep(probe_file: &Path, profile: &HardwareProfile) -> Result
     })
 }
 
-fn evict_page_cache(path: &Path) {
+fn is_cache_influenced_measurement(direct_io_active: bool, evicted: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !direct_io_active && !evicted
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = evicted;
+        !direct_io_active
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        // On macOS/BSD, F_NOCACHE does not purge already-cached UBC pages and there is no
+        // portable POSIX_FADV_DONTNEED equivalent for newly written probe files.
+        let _ = (direct_io_active, evicted);
+        true
+    }
+}
+
+fn evict_page_cache(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         if let Ok(f) = File::open(path) {
             // SAFETY: `f.as_raw_fd()` is a valid open file descriptor; `offset=0, len=0` advises
             // the kernel to drop cached pages for the whole file and has no memory-safety impact.
-            unsafe {
-                let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-            }
+            let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            return rc == 0;
         }
+        false
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
+        false
     }
 }
 
@@ -354,6 +404,16 @@ pub fn run_dir_storage_sweep(dir: &Path, profile: &HardwareProfile) -> Result<Tu
     run_storage_sweep(&probe_path, profile)
 }
 
+fn plan_parallel_probe_slices(total_probe_bytes: u64, threads: usize) -> (usize, usize) {
+    let workers = threads.max(1);
+    let chunk_bytes = align_down(total_probe_bytes / workers as u64, DIRECT_IO_ALIGN);
+    if chunk_bytes < DIRECT_IO_ALIGN {
+        (1, align_down(total_probe_bytes, DIRECT_IO_ALIGN) as usize)
+    } else {
+        (workers, chunk_bytes as usize)
+    }
+}
+
 fn probe_parallel_mib_per_s(
     path: &Path,
     prefer_direct: bool,
@@ -365,13 +425,7 @@ fn probe_parallel_mib_per_s(
         return Ok((0.0, false));
     }
     let total_probe_bytes = file_len.min(MAX_TOTAL_PROBE_BYTES);
-    let workers = threads.max(1);
-    let chunk_bytes = align_down(total_probe_bytes / workers as u64, DIRECT_IO_ALIGN);
-    let (effective_workers, slice_bytes) = if chunk_bytes < DIRECT_IO_ALIGN {
-        (1, total_probe_bytes as usize)
-    } else {
-        (workers, chunk_bytes as usize)
-    };
+    let (effective_workers, slice_bytes) = plan_parallel_probe_slices(total_probe_bytes, threads);
     let t0 = Instant::now();
     let results: Result<Vec<(f64, bool)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(effective_workers);
@@ -434,6 +488,7 @@ mod tests {
                 direct_io_active: true,
                 measured_mib_per_s: 2400.0,
                 elapsed_ms: 14,
+                cache_influenced: false,
             },
             TuneCandidateResult {
                 prefer_direct_io: false,
@@ -441,6 +496,7 @@ mod tests {
                 direct_io_active: false,
                 measured_mib_per_s: 2450.0,
                 elapsed_ms: 13,
+                cache_influenced: false,
             },
         ];
         // Direct I/O + 1 thread on dm-crypt wins tiebreak over marginally faster buffered 2-thread
@@ -448,6 +504,60 @@ mod tests {
             .expect("winner selected");
         assert!(best.prefer_direct_io);
         assert_eq!(best.io_threads, 1);
+
+        // Cache-influenced buffered reads do not override cold direct-I/O measurements (#1631)
+        let mixed_cache = vec![
+            TuneCandidateResult {
+                prefer_direct_io: true,
+                io_threads: 1,
+                direct_io_active: true,
+                measured_mib_per_s: 1500.0,
+                elapsed_ms: 20,
+                cache_influenced: false,
+            },
+            TuneCandidateResult {
+                prefer_direct_io: false,
+                io_threads: 1,
+                direct_io_active: false,
+                measured_mib_per_s: 18000.0,
+                elapsed_ms: 2,
+                cache_influenced: true,
+            },
+        ];
+        assert!(
+            select_best_candidate(&mixed_cache, StorageStack::LinuxNvme)
+                .expect("cold winner")
+                .prefer_direct_io
+        );
+
+        // When all candidates are cache-influenced, active direct I/O still wins over warm buffered
+        let all_cached = vec![
+            TuneCandidateResult {
+                prefer_direct_io: true,
+                io_threads: 2,
+                direct_io_active: true,
+                measured_mib_per_s: 1800.0,
+                elapsed_ms: 15,
+                cache_influenced: true,
+            },
+            TuneCandidateResult {
+                prefer_direct_io: false,
+                io_threads: 1,
+                direct_io_active: false,
+                measured_mib_per_s: 20000.0,
+                elapsed_ms: 1,
+                cache_influenced: true,
+            },
+        ];
+        assert!(
+            select_best_candidate(&all_cached, StorageStack::LinuxNvme)
+                .expect("direct winner")
+                .prefer_direct_io
+        );
+
+        // Fallback slice planning aligns down to DIRECT_IO_ALIGN (#1632)
+        assert_eq!(plan_parallel_probe_slices(8191, 2), (1, 4096));
+        assert_eq!(plan_parallel_probe_slices(8192, 2), (2, 4096));
 
         // Clearly faster NVMe candidate wins on raw NVMe
         let nvme_candidates = vec![
@@ -457,6 +567,7 @@ mod tests {
                 direct_io_active: true,
                 measured_mib_per_s: 1500.0,
                 elapsed_ms: 20,
+                cache_influenced: false,
             },
             TuneCandidateResult {
                 prefer_direct_io: true,
@@ -464,6 +575,7 @@ mod tests {
                 direct_io_active: true,
                 measured_mib_per_s: 3200.0,
                 elapsed_ms: 10,
+                cache_influenced: false,
             },
         ];
         let best_nvme =
@@ -478,6 +590,7 @@ mod tests {
                 direct_io_active: true,
                 measured_mib_per_s: 100.0,
                 elapsed_ms: 10,
+                cache_influenced: false,
             },
             TuneCandidateResult {
                 prefer_direct_io: true,
@@ -485,6 +598,7 @@ mod tests {
                 direct_io_active: true,
                 measured_mib_per_s: 101.0,
                 elapsed_ms: 10,
+                cache_influenced: false,
             },
         ];
         assert_eq!(

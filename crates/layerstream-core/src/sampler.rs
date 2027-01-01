@@ -341,7 +341,7 @@ fn run_sampler_step(
         // SAFETY: `cur_p.data` points into `cand_buf` and `cur_p.size <= cand_buf.len()`.
         let slice = unsafe { std::slice::from_raw_parts(cur_p.data, cur_p.size) };
         for td in slice {
-            if td.logit.is_finite() && td.logit > -1e29 && (!found || td.logit > best_val) {
+            if td.logit.is_finite() && (!found || td.logit > best_val) {
                 best_val = td.logit;
                 best_id = td.id;
                 found = true;
@@ -367,7 +367,7 @@ fn run_sampler_step(
     // SAFETY: `cur_p.data` points into `cand_buf` and `cur_p.size <= cand_buf.len()`.
     let slice = unsafe { std::slice::from_raw_parts(cur_p.data, cur_p.size) };
     for td in slice {
-        if td.logit.is_finite() && td.logit > -1e29 {
+        if td.logit.is_finite() {
             if td.logit > max_l {
                 max_l = td.logit;
             }
@@ -387,7 +387,7 @@ fn run_sampler_step(
 
     let mut sum = 0.0f64;
     for e in out_dist.iter_mut() {
-        let p = f64::from(e.val - max_l).exp();
+        let p = (f64::from(e.val) - f64::from(max_l)).exp();
         e.val = p as f32;
         sum += p;
     }
@@ -1350,5 +1350,46 @@ pub unsafe extern "C" fn ls_engine_eval_verify_with_grammar(
                 }
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_retains_large_negative_finite_logits_and_ignores_neg_inf() {
+        let raw_logits = [f32::NEG_INFINITY, -2.0e30_f32, -1.0e30_f32];
+        let mut cand_buf = Vec::new();
+        let mut dist = Vec::new();
+        let greedy = run_sampler_step(
+            &raw_logits,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            true,
+            &mut cand_buf,
+            &mut dist,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(matches!(greedy, StepResult::Greedy(2)));
+
+        let stoch = run_sampler_step(
+            &raw_logits,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            false,
+            &mut cand_buf,
+            &mut dist,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(matches!(stoch, StepResult::Dist));
+        assert_eq!(dist.len(), 2);
+        assert_eq!(dist[0].id, 1);
+        assert_eq!(dist[1].id, 2);
+        assert!((dist[1].val - 1.0).abs() < 1e-6);
     }
 }

@@ -277,20 +277,22 @@ impl WorkerClient {
             active_streams: HashMap::new(),
         }));
 
-        let reader_state = Arc::clone(&state);
+        // Construct `WorkerClient` before spawning the reader thread so `Drop::unload()` still
+        // kills and reaps the child process if `thread::Builder::spawn` fails.
+        let client = Self {
+            state,
+            send_lock: Arc::new(Mutex::new(())),
+        };
+
+        let reader_state = Arc::clone(&client.state);
         let reader_thread = thread::Builder::new()
             .name("layerstream-worker-reader".to_string())
             .spawn(move || reader_loop(reader, reader_state))?;
 
         {
-            let mut st = state.lock();
+            let mut st = client.state.lock();
             st.reader_thread = Some(reader_thread);
         }
-
-        let client = Self {
-            state,
-            send_lock: Arc::new(Mutex::new(())),
-        };
 
         let mut open_params = open;
         open_params.stream_progress = on_progress.is_some();
