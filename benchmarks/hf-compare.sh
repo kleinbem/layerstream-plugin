@@ -18,8 +18,8 @@ MESH_REPO="${MESH_REPO:-https://github.com/Mesh-LLM/mesh-llm}"
 LS_VER="${LS_VER:-0.6.3}"
 RUNNERS="${RUNNERS:-mesh-off mesh-on llama-swap ollama}"
 WORKLOADS="${WORKLOADS:-alternating bursty coexistence}"
-read -r -a RUNNER_LIST <<< "$RUNNERS"
-read -r -a WORKLOAD_LIST <<< "$WORKLOADS"
+read -r -d '' -a RUNNER_LIST < <(printf '%s\0' "$RUNNERS")
+read -r -d '' -a WORKLOAD_LIST < <(printf '%s\0' "$WORKLOADS")
 REPS="${REPS:-3}"
 DRY="${DRY:-0}"
 W="${W:-/work}"

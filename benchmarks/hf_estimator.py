@@ -505,7 +505,7 @@ def estimate_hf_gguf_fit(
         lines.append("```")
         lines.append("```python")
         lines.append("from layerstream import AutoModel")
-        lines.append(f"with AutoModel.from_pretrained({json.dumps(hf_uri)}) as model:")
+        lines.append(f"with AutoModel.from_pretrained({hf_uri!r}) as model:")
         lines.append('    print(model.chat([{"role": "user", "content": "Hello!"}]))')
         lines.append("```")
 
