@@ -64,6 +64,16 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.toml]
 opt-level = "z"
+[profile.release.package.layerstream-plugin]
+opt-level = "z"
+[profile.release.package.hf-gguf]
+opt-level = "z"
+[profile.release.package.http-body-util]
+opt-level = "z"
+[profile.release.package.prost]
+opt-level = "z"
+[profile.release.package.tracing-subscriber]
+opt-level = "z"
 
 [workspace.dependencies]
 anyhow = "1"

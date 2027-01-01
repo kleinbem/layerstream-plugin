@@ -709,7 +709,7 @@ async fn ipc_operations_web_ui_manifest_and_plugin_status_roundtrip() -> Result<
     let manifest = init_resp.manifest.context("missing manifest")?;
     let web_ui = manifest.web_ui.as_ref().context("missing web_ui")?;
     assert_eq!(web_ui.pages[0].id, "streaming");
-    assert_eq!(manifest.operations.len(), 8);
+    assert_eq!(manifest.operations.len(), 10);
 
     // 1. status (wait briefly for background model registration to finish)
     let mut req_id = 2u64;
