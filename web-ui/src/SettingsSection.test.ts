@@ -131,6 +131,28 @@ describe("SettingsSection", () => {
     expect(toasts.some((t) => t.tone === "error" && t.title === "Invalid VRAM budget")).toBe(true);
   });
 
+  it("keeps empty idle_timeout_secs draft without coercing to 0 and rejects blank save", async () => {
+    const { host, mutations, toasts } = makeSettingsHost({ idle_timeout_secs: 60 });
+    render(SettingsSection, { props: { host, section: SECTION } });
+
+    const timeoutInput = screen.getByLabelText(/Idle Eviction Timeout/);
+    await fireEvent.input(timeoutInput, { target: { value: "" } });
+    expect(timeoutInput).toHaveValue(null);
+
+    await fireEvent.click(screen.getAllByRole("button", { name: "Save" })[1]!);
+    expect(mutations).toHaveLength(0);
+    expect(toasts.some((t) => t.tone === "error" && t.title === "Invalid idle timeout")).toBe(true);
+
+    await fireEvent.input(timeoutInput, { target: { value: "120" } });
+    await fireEvent.click(screen.getAllByRole("button", { name: "Save" })[1]!);
+    await waitFor(() => {
+      expect(mutations).toContainEqual({
+        plugin: "layerstream",
+        settings: { idle_timeout_secs: 120 },
+      });
+    });
+  });
+
   it("retains text drafts when save fails while reverting auto-saved toggles", async () => {
     const { host } = makeSettingsHost({
       cache_dir: "/old/cache",

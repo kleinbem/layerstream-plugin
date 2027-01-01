@@ -304,7 +304,13 @@
   }
   .btn:disabled {
     cursor: not-allowed;
-    opacity: 0.5;
+    opacity: 0.6;
+  }
+  .btn.primary:disabled {
+    background: var(--ls-panel-strong);
+    border-color: var(--ls-border);
+    color: var(--ls-muted);
+    opacity: 0.65;
   }
   .notice.warn {
     border: 1px solid var(--ls-warn);

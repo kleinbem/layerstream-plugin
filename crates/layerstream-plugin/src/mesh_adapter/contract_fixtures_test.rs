@@ -203,6 +203,7 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
             file_bytes: 8_988_115_328,
             file_gib: 8.37,
             has_draft: true,
+            has_mtp: false,
         }],
         telemetry: InferenceTelemetry {
             requests_total: 12,
@@ -252,6 +253,7 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         repo_id: "Qwen/Qwen2.5-14B-Instruct-GGUF".to_string(),
         revision: "main".to_string(),
         free_vram_gib: 6.0,
+        vram_fallback: false,
         storage_mib_s: 3_200.0,
         draft_enabled: true,
         header_peek: Some("arch=qwen2 layers=48 ctx=32768 size=8.37 GiB".to_string()),
@@ -421,6 +423,7 @@ async fn status_builder_dependencies_and_publisher_handle_lifecycle() {
             n_layers: 4,
             context_length: Some(4096),
             total_file_bytes: 128,
+            has_mtp: false,
         },
     });
     let deps = active_model_dependency_paths(&cfg.registry);

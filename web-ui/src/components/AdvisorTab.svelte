@@ -154,7 +154,9 @@
     {#if recommendation}
       <div class="summary-bar">
         <span><strong>{recommendation.repo_id}@{recommendation.revision}</strong></span>
-        <span>VRAM: {recommendation.free_vram_gib.toFixed(1)} GiB</span>
+        <span>
+          VRAM: {recommendation.free_vram_gib.toFixed(1)} GiB{#if recommendation.vram_fallback}{" "}(default — override above){/if}
+        </span>
         <span>Storage: {formatSpeed(recommendation.storage_mib_s)}</span>
         <span>Draft: {recommendation.draft_enabled ? "enabled" : "off"}</span>
       </div>
@@ -458,7 +460,13 @@
   }
   .btn:disabled {
     cursor: not-allowed;
-    opacity: 0.5;
+    opacity: 0.6;
+  }
+  .btn.primary:disabled {
+    background: var(--ls-panel-strong);
+    border-color: var(--ls-border);
+    color: var(--ls-muted);
+    opacity: 0.65;
   }
   .summary-bar {
     background: var(--ls-panel-strong);

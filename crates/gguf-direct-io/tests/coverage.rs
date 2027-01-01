@@ -87,6 +87,7 @@ fn make_synthetic_pool(
             n_layers: 1,
             context_length: Some(256),
             total_file_bytes: payload.len() as u64,
+            has_mtp: false,
         },
         shards: vec![shard_path.clone()],
         shard_sizes: vec![payload.len() as u64],
@@ -251,6 +252,7 @@ fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
             n_layers: 1,
             context_length: None,
             total_file_bytes: payload.len() as u64,
+            has_mtp: false,
         },
         shards: vec![shard_path],
         shard_sizes: vec![payload.len() as u64],
@@ -315,6 +317,7 @@ fn large_layer_read_exercises_parallel_span_and_negative_cached_layer() {
             n_layers: 1,
             context_length: None,
             total_file_bytes: payload.len() as u64,
+            has_mtp: false,
         },
         shards: vec![dir.path().join("big_layer.gguf")],
         shard_sizes: vec![payload.len() as u64],
@@ -579,6 +582,7 @@ fn load_slices_into_rejects_oob_and_overflow_before_cache_lookup() {
             n_layers: 1,
             context_length: None,
             total_file_bytes: 4096,
+            has_mtp: false,
         },
         tensors,
     };
@@ -622,6 +626,7 @@ fn load_slices_into_rejects_oob_and_overflow_before_cache_lookup() {
             n_layers: 1,
             context_length: None,
             total_file_bytes: 4096,
+            has_mtp: false,
         },
         tensors: overflow_tensors,
     };
@@ -681,6 +686,7 @@ fn load_slices_into_rejects_oob_and_overflow_before_cache_lookup() {
             n_layers: 1,
             context_length: None,
             total_file_bytes: 4096,
+            has_mtp: false,
         },
         tensors: trunc_tensors,
     };

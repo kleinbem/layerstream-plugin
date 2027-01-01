@@ -46,6 +46,7 @@ fn hot_path_microbenchmarks_within_latency_budgets() {
             n_layers: 1,
             context_length: Some(4096),
             total_file_bytes: 8 * 1024 * 1024,
+            has_mtp: false,
         },
         tensors,
     };

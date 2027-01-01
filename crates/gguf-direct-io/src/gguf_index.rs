@@ -30,6 +30,7 @@ pub struct ModelMeta {
     pub n_layers: u32,
     pub context_length: Option<u32>,
     pub total_file_bytes: u64,
+    pub has_mtp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +210,9 @@ impl GgufIndex {
 
         let ctx_key = format!("{architecture}.context_length");
         let context_length = kv_all.get(&ctx_key).and_then(KvValue::as_u32);
+        let has_mtp = kv_all
+            .iter()
+            .any(|(k, v)| k.ends_with(".nextn_predict_layers") && v.as_u32().unwrap_or(0) > 0);
 
         Ok(Self {
             shards,
@@ -219,6 +223,7 @@ impl GgufIndex {
                 n_layers,
                 context_length,
                 total_file_bytes,
+                has_mtp,
             },
             tensors,
         })
@@ -903,6 +908,7 @@ mod tests {
                 n_layers: 1,
                 context_length: Some(128),
                 total_file_bytes: 2_000_000,
+                has_mtp: false,
             },
             tensors,
         };
@@ -1010,6 +1016,7 @@ mod tests {
                 n_layers: 1,
                 context_length: None,
                 total_file_bytes: 4096,
+                has_mtp: false,
             },
             tensors,
         };

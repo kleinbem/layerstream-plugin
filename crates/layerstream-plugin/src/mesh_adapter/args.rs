@@ -113,6 +113,7 @@ pub struct ModelStatusEntry {
     pub file_bytes: u64,
     pub file_gib: f64,
     pub has_draft: bool,
+    pub has_mtp: bool,
 }
 
 /// Summary of the detected hardware/OS profile used for scheduling defaults.
@@ -202,6 +203,7 @@ pub struct RecommendResponse {
     pub repo_id: String,
     pub revision: String,
     pub free_vram_gib: f64,
+    pub vram_fallback: bool,
     pub storage_mib_s: f64,
     pub draft_enabled: bool,
     pub header_peek: Option<String>,

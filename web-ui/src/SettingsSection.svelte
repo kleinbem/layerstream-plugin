@@ -68,6 +68,7 @@
 
   let savedOverrides = $state.raw<Partial<SettingValues>>({});
   let draftOverrides = $state.raw<Partial<SettingValues>>({});
+  let idleTimeoutDraft = $state<string | null>(null);
   const savingKeys = new SvelteSet<SettingKey>();
 
   const baseline = $derived.by<SettingValues>(() => {
@@ -139,7 +140,11 @@
           ? readSetting(updated.settings, key)
           : submitted;
       savedOverrides = { ...savedOverrides, [key]: confirmed };
-      if (draftOverrides[key] === submitted) {
+      if (key === "idle_timeout_secs") {
+        if (idleTimeoutDraft !== null && idleTimeoutDraft.trim() === String(submitted)) {
+          idleTimeoutDraft = null;
+        }
+      } else if (draftOverrides[key] === submitted) {
         clearDraft(key);
       }
       host.notifications.show({
@@ -200,13 +205,25 @@
           id="ls-idle-timeout"
           type="number"
           min="0"
-          value={fieldValue("idle_timeout_secs")}
-          oninput={(e) => setDraft("idle_timeout_secs", Number(e.currentTarget.value))}
+          step="1"
+          value={idleTimeoutDraft ?? String(baseline.idle_timeout_secs)}
+          oninput={(e) => (idleTimeoutDraft = e.currentTarget.value)}
         />
         <button
           type="button"
           disabled={savingKeys.has("idle_timeout_secs")}
-          onclick={() => saveSetting("idle_timeout_secs", fieldValue("idle_timeout_secs"))}
+          onclick={() => {
+            const raw = (idleTimeoutDraft ?? String(baseline.idle_timeout_secs)).trim();
+            if (!/^\d+$/.test(raw)) {
+              host.notifications.show({
+                title: "Invalid idle timeout",
+                description: "Enter 0 or a non-negative integer number of seconds.",
+                tone: "error",
+              });
+              return;
+            }
+            void saveSetting("idle_timeout_secs", Number(raw));
+          }}
         >
           Save
         </button>

@@ -237,8 +237,56 @@ fn default_os_topology() -> MemoryTopology {
     {
         MemoryTopology::Unified
     }
-    #[cfg(not(any(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
     {
+        detect_linux_topology_in(Path::new("/sys/class/drm"))
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "aarch64", target_os = "linux")))]
+    {
+        MemoryTopology::Discrete
+    }
+}
+
+/// Inspects Linux `/sys/class/drm/card*/device` to distinguish integrated UMA GPUs
+/// (e.g. Intel UHD/Iris/Arc iGPUs without dedicated local memory sysfs) from discrete
+/// NVIDIA, AMD, or Intel Arc GPUs. Falls back to `Discrete` when DRM sysfs is absent.
+#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
+fn detect_linux_topology_in(sys_drm_dir: &Path) -> MemoryTopology {
+    let Ok(entries) = std::fs::read_dir(sys_drm_dir) else {
+        return MemoryTopology::Discrete;
+    };
+    let mut saw_integrated = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix("card") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Ok(vendor_raw) = std::fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        let vendor = vendor_raw.trim().to_ascii_lowercase();
+        let has_dedicated_vram =
+            dev.join("mem_info_vram_total").exists() || dev.join("lmem_total_bytes").exists();
+        match vendor.as_str() {
+            // NVIDIA or AMD discrete (conservative: treat AMD as discrete unless explicitly proven UMA).
+            "0x10de" | "0x1002" => return MemoryTopology::Discrete,
+            // Intel: Arc discrete cards expose local memory sysfs; integrated UHD/Iris/Core Ultra share system RAM.
+            "0x8086" if has_dedicated_vram => return MemoryTopology::Discrete,
+            "0x8086" => saw_integrated = true,
+            _ if has_dedicated_vram => return MemoryTopology::Discrete,
+            _ => {}
+        }
+    }
+    if saw_integrated {
+        MemoryTopology::Unified
+    } else {
         MemoryTopology::Discrete
     }
 }
@@ -604,5 +652,46 @@ mod tests {
         );
         warn_if_high_zram(MemoryTier::Edge, 300_000_000);
         warn_if_high_zram(MemoryTier::High, 300_000_000);
+    }
+
+    #[test]
+    fn detects_linux_integrated_vs_discrete_gpu_topology() {
+        // Intel integrated GPU (no dedicated VRAM sysfs) -> Unified
+        let igpu = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(igpu.path().join("card1/device")).unwrap();
+        std::fs::create_dir_all(igpu.path().join("card1-DP-1")).unwrap();
+        std::fs::write(igpu.path().join("card1/device/vendor"), "0x8086\n").unwrap();
+        assert_eq!(
+            detect_linux_topology_in(igpu.path()),
+            MemoryTopology::Unified
+        );
+
+        // Hybrid laptop (Intel iGPU + NVIDIA dGPU) -> Discrete
+        std::fs::create_dir_all(igpu.path().join("card0/device")).unwrap();
+        std::fs::write(igpu.path().join("card0/device/vendor"), "0x10de\n").unwrap();
+        assert_eq!(
+            detect_linux_topology_in(igpu.path()),
+            MemoryTopology::Discrete
+        );
+
+        // Intel Arc discrete GPU (with lmem_total_bytes) -> Discrete
+        let arc = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(arc.path().join("card0/device")).unwrap();
+        std::fs::write(arc.path().join("card0/device/vendor"), "0x8086\n").unwrap();
+        std::fs::write(
+            arc.path().join("card0/device/lmem_total_bytes"),
+            "8589934592\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_linux_topology_in(arc.path()),
+            MemoryTopology::Discrete
+        );
+
+        // Missing DRM directory -> Discrete fallback
+        assert_eq!(
+            detect_linux_topology_in(&arc.path().join("missing")),
+            MemoryTopology::Discrete
+        );
     }
 }
