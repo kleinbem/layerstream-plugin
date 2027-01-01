@@ -51,7 +51,7 @@ fn sample_server_config() -> ServerConfig {
 fn manifest_registers_inference_provider_web_ui_config_schema_and_all_ops() {
     let plugin = build_plugin(
         "http://127.0.0.1:1/v1".to_string(),
-        BackendHandle::InProcess(AppState::new(sample_server_config())),
+        BackendHandle::in_process(AppState::new(sample_server_config())),
         true,
         std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -317,39 +317,58 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "cache_delete": cache_delete,
     });
 
+    fn assert_json_shape_eq(path: &str, expected: &Value, actual: &Value) {
+        match (expected, actual) {
+            (Value::Object(exp_map), Value::Object(act_map)) => {
+                let exp_keys: std::collections::BTreeSet<&str> =
+                    exp_map.keys().map(String::as_str).collect();
+                let act_keys: std::collections::BTreeSet<&str> =
+                    act_map.keys().map(String::as_str).collect();
+                assert_eq!(act_keys, exp_keys, "fixture keys drifted at '{path}'");
+                for (k, exp_v) in exp_map {
+                    let act_v = &act_map[k];
+                    assert_json_shape_eq(&format!("{path}.{k}"), exp_v, act_v);
+                }
+            }
+            (Value::Array(exp_arr), Value::Array(act_arr)) => {
+                assert!(
+                    !exp_arr.is_empty() && !act_arr.is_empty(),
+                    "expected non-empty array at '{path}'"
+                );
+                assert_json_shape_eq(&format!("{path}[0]"), &exp_arr[0], &act_arr[0]);
+            }
+            (Value::Null, Value::Null)
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Number(_), Value::Number(_))
+            | (Value::String(_), Value::String(_)) => {}
+            (exp_other, act_other) => {
+                panic!(
+                    "fixture JSON type drifted at '{path}': expected {exp_other:?}, got {act_other:?}"
+                );
+            }
+        }
+    }
+
     let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../web-ui/tests/fixtures/rust-contracts.json");
-    if let Ok(existing_raw) = fs::read_to_string(&fixture_path) {
-        let existing: Value =
-            serde_json::from_str(&existing_raw).expect("valid rust-contracts.json fixture");
-        assert_eq!(
-            existing["manifest_ops"], bundle["manifest_ops"],
-            "web-ui/tests/fixtures/rust-contracts.json manifest_ops drifted from Rust manifest"
-        );
-        for key in [
-            "status",
-            "check",
-            "unload",
-            "recommend",
-            "tune",
-            "cache_list",
-            "cache_delete",
-        ] {
-            let expected_keys: std::collections::BTreeSet<_> = bundle[key]
-                .as_object()
-                .expect("rust dto object")
-                .keys()
-                .collect();
-            let actual_keys: std::collections::BTreeSet<_> = existing[key]
-                .as_object()
-                .expect("fixture dto object")
-                .keys()
-                .collect();
-            assert_eq!(
-                actual_keys, expected_keys,
-                "fixture top-level keys drifted for '{key}'"
-            );
-        }
+    let existing_raw =
+        fs::read_to_string(&fixture_path).expect("read web-ui/tests/fixtures/rust-contracts.json");
+    let existing: Value =
+        serde_json::from_str(&existing_raw).expect("valid rust-contracts.json fixture");
+    assert_eq!(
+        existing["manifest_ops"], bundle["manifest_ops"],
+        "web-ui/tests/fixtures/rust-contracts.json manifest_ops drifted from Rust manifest"
+    );
+    for key in [
+        "status",
+        "check",
+        "unload",
+        "recommend",
+        "tune",
+        "cache_list",
+        "cache_delete",
+    ] {
+        assert_json_shape_eq(key, &bundle[key], &existing[key]);
     }
 }
 
@@ -376,20 +395,46 @@ fn write_test_gguf(path: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn status_builder_and_publisher_handle_lifecycle() {
-    use super::ops::build_status_response;
+async fn status_builder_dependencies_and_publisher_handle_lifecycle() {
+    use super::ops::{active_model_dependency_paths, build_status_response};
+    use layerstream_core::{ModelMeta, ProfileOverride};
+    use layerstream_server::ModelEntry;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cache_dir = tmp.path().join("cache");
     fs::create_dir_all(&cache_dir).expect("mkdir cache");
-    let active_gguf = cache_dir.join("active.gguf");
+    let active_gguf = cache_dir.join("active-00001-of-00002.gguf");
+    let shard2_gguf = cache_dir.join("active-00002-of-00002.gguf");
+    let draft_gguf = cache_dir.join("draft.gguf");
     write_test_gguf(&active_gguf);
+    write_test_gguf(&shard2_gguf);
+    write_test_gguf(&draft_gguf);
 
     let mut cfg = sample_server_config();
-    cfg.registry
-        .register_file(&active_gguf, None, None)
-        .expect("register active gguf");
-    let state = BackendHandle::InProcess(AppState::new(cfg));
+    cfg.registry.register_entry(ModelEntry {
+        id: "sharded-demo".to_string(),
+        path: active_gguf.clone(),
+        draft_path: Some(draft_gguf.clone()),
+        meta: ModelMeta {
+            architecture: "llama".to_string(),
+            name: Some("sharded-demo".to_string()),
+            n_layers: 4,
+            context_length: Some(4096),
+            total_file_bytes: 128,
+        },
+    });
+    let deps = active_model_dependency_paths(&cfg.registry);
+    assert!(deps.contains(&active_gguf), "{deps:?}");
+    assert!(
+        deps.contains(&shard2_gguf),
+        "secondary shard must be protected: {deps:?}"
+    );
+    assert!(
+        deps.contains(&draft_gguf),
+        "draft file must be protected: {deps:?}"
+    );
+
+    let state = BackendHandle::in_process(AppState::new(cfg));
     let caps = NegotiatedCaps {
         model_assets: true,
         plugin_status: true,
@@ -400,6 +445,7 @@ async fn status_builder_and_publisher_handle_lifecycle() {
         "http://127.0.0.1:41234/v1",
         &state,
         &cache_dir,
+        ProfileOverride::Auto,
         &caps,
     );
     assert_eq!(idle_resp.state, "idle_0mb_vram");
@@ -412,6 +458,7 @@ async fn status_builder_and_publisher_handle_lifecycle() {
         "http://127.0.0.1:41234/v1",
         &state,
         &cache_dir,
+        ProfileOverride::Auto,
         &caps,
     );
     assert_eq!(dl_resp.state, "downloading");
@@ -422,6 +469,7 @@ async fn status_builder_and_publisher_handle_lifecycle() {
         "http://127.0.0.1:41234/v1",
         &state,
         &cache_dir,
+        ProfileOverride::Auto,
         &caps,
     );
     assert_eq!(err_resp.state, "error");

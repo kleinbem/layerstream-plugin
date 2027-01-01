@@ -35,12 +35,48 @@ pub struct RecommendOpArgs {
     pub no_draft: bool,
 }
 
+/// Supported execution modes for the `tune` operation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TuneMode {
+    /// Read-only inspection of any persisted profile for the host hardware fingerprint.
+    #[default]
+    Inspect,
+    /// Execute the quality-preserving storage/I/O sweep benchmark.
+    Run,
+}
+
+impl TuneMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Run => "run",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TuneMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim() {
+            "" | "inspect" => Ok(Self::Inspect),
+            "run" => Ok(Self::Run),
+            other => Err(serde::de::Error::custom(format!(
+                "mode must be 'inspect' or 'run' (got '{other}')"
+            ))),
+        }
+    }
+}
+
 /// Arguments for the `tune` operation (inspect or run the I/O scheduling benchmark).
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct TuneOpArgs {
     /// `"inspect"` (default, read-only) to view the saved profile, or `"run"` to execute the benchmark.
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<TuneMode>,
     /// Optional local `.gguf` path to benchmark against (defaults to a temporary probe file in `cache_dir`).
     #[serde(default)]
     pub model: Option<String>,

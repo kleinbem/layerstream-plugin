@@ -9,9 +9,10 @@ use layerstream_core::{
     run_dir_storage_sweep, run_storage_sweep,
 };
 use layerstream_server::{
-    OVERSIZE_GUARD_BYTES, VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
+    ModelRegistry, OVERSIZE_GUARD_BYTES, VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
 };
 use mesh_llm_plugin::{OperationRouter, PluginError, json_schema_operation};
+use parking_lot::RwLock as StdRwLock;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -20,12 +21,39 @@ use super::VERSION;
 use super::args::{
     CacheDeleteOpArgs, CheckModelVerdict, CheckResponse, EmptyArgs, HardwareProfileSummary,
     InspectOpArgs, ModelStatusEntry, NegotiatedCaps, RecommendOpArgs, RecommendResponse,
-    StatusResponse, TuneOpArgs, TuneResponse, UnloadResponse, trim_non_blank,
+    StatusResponse, TuneMode, TuneOpArgs, TuneResponse, UnloadResponse, trim_non_blank,
 };
 use super::cache::{delete_cached_model, list_cached_models};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Collects every on-disk GGUF file required by currently registered models, including
+/// primary weights, every shard of split GGUFs, and optional speculative draft models.
+pub(super) fn active_model_dependency_paths(registry: &ModelRegistry) -> Vec<PathBuf> {
+    fn push_with_shards(path: &Path, out: &mut Vec<PathBuf>) {
+        out.push(path.to_path_buf());
+        if let (Some(parent), Some(fname)) =
+            (path.parent(), path.file_name().and_then(|s| s.to_str()))
+        {
+            for shard in hf::expand_gguf_shard_filename(fname) {
+                let sibling = parent.join(shard);
+                if sibling != path {
+                    out.push(sibling);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for entry in registry.list() {
+        push_with_shards(&entry.path, &mut out);
+        if let Some(ref draft) = entry.draft_path {
+            push_with_shards(draft, &mut out);
+        }
+    }
+    out
+}
 
 pub(super) fn summarize_hw_profile(p: &HardwareProfile) -> HardwareProfileSummary {
     HardwareProfileSummary {
@@ -55,9 +83,10 @@ pub(super) fn build_status_response(
     endpoint_url: &str,
     state: &BackendHandle,
     cache_dir: &Path,
+    profile_override: ProfileOverride,
     caps: &NegotiatedCaps,
 ) -> StatusResponse {
-    let cfg = state.config();
+    let cfg = state.config_snapshot();
     let registry = state.registry_snapshot();
     let (loading_status, loading_error) = state.loading_snapshot();
     let loaded = state.is_loaded();
@@ -76,7 +105,7 @@ pub(super) fn build_status_response(
         .first()
         .map(|m| m.path.as_path())
         .unwrap_or(cache_dir);
-    let hw_profile = HardwareProfile::detect(probe_path, cfg.use_gpu, false, ProfileOverride::Auto);
+    let hw_profile = HardwareProfile::detect(probe_path, cfg.use_gpu, false, profile_override);
     let fp = hardware_fingerprint(&hw_profile);
     let tuned_profile = TunedProfile::load(&default_tuning_dir(), &fp)
         .ok()
@@ -127,7 +156,8 @@ pub(super) fn build_operation_router(
     plugin_name: String,
     endpoint_url: String,
     state: BackendHandle,
-    cache_dir: PathBuf,
+    cache_dir: Arc<StdRwLock<PathBuf>>,
+    profile_override: Arc<StdRwLock<ProfileOverride>>,
     caps: Arc<Mutex<NegotiatedCaps>>,
 ) -> OperationRouter {
     let mut router = OperationRouter::new();
@@ -136,6 +166,7 @@ pub(super) fn build_operation_router(
     {
         let state = state.clone();
         let cache_dir = cache_dir.clone();
+        let profile_override = profile_override.clone();
         router.add_json_default::<EmptyArgs, Value, _>(
             json_schema_operation::<EmptyArgs>(
                 "status",
@@ -145,7 +176,8 @@ pub(super) fn build_operation_router(
                 let plugin_name = plugin_name.clone();
                 let endpoint_url = endpoint_url.clone();
                 let state = state.clone();
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
+                let prof = *profile_override.read();
                 let caps = caps.clone();
                 Box::pin(async move {
                     let negotiated = caps.lock().await.clone();
@@ -155,6 +187,7 @@ pub(super) fn build_operation_router(
                             &endpoint_url,
                             &state,
                             &cache_dir,
+                            prof,
                             &negotiated,
                         )
                     })
@@ -170,6 +203,7 @@ pub(super) fn build_operation_router(
     {
         let state = state.clone();
         let cache_dir = cache_dir.clone();
+        let profile_override = profile_override.clone();
         router.add_json_default::<EmptyArgs, Value, _>(
             json_schema_operation::<EmptyArgs>(
                 "check",
@@ -177,10 +211,11 @@ pub(super) fn build_operation_router(
             ),
             move |_args, _ctx| {
                 let state = state.clone();
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
+                let prof = *profile_override.read();
                 Box::pin(async move {
                     let resp = tokio::task::spawn_blocking(move || {
-                        let cfg = state.config();
+                        let cfg = state.config_snapshot();
                         let registry = state.registry_snapshot();
                         let gpu_mem = if cfg.use_gpu {
                             StreamEngine::probe_gpu_memory(true)
@@ -192,12 +227,7 @@ pub(super) fn build_operation_router(
                             .first()
                             .map(|m| m.path.as_path())
                             .unwrap_or(cache_dir.as_path());
-                        let hw = HardwareProfile::detect(
-                            probe_path,
-                            cfg.use_gpu,
-                            false,
-                            ProfileOverride::Auto,
-                        );
+                        let hw = HardwareProfile::detect(probe_path, cfg.use_gpu, false, prof);
                         let fp = hardware_fingerprint(&hw);
                         let tuned_loaded = TunedProfile::load(&default_tuning_dir(), &fp)
                             .ok()
@@ -210,23 +240,29 @@ pub(super) fn build_operation_router(
                         for entry in registry.list() {
                             let size_bytes = entry.meta.total_file_bytes;
                             let size_gib = size_bytes as f64 / BYTES_PER_GIB;
-                            let fits_in_vram = gpu_mem
-                                .is_some_and(|(free_b, _)| {
-                                    size_bytes.saturating_add(VRAM_FIT_HEADROOM_BYTES) < free_b
-                                });
-                            let probe = probe_storage_mib_per_s(&entry.path, true).ok();
-                            let (mib_s, direct_io) = probe.unwrap_or((0.0, false));
-                            let warning = match evaluate_slow_storage_guard(
-                                &entry.id,
-                                size_bytes,
-                                cfg.use_gpu,
-                                true, // report warning rather than failing the check RPC
-                                gpu_mem,
-                                false,
-                                probe.map(|(m, _)| m),
-                            ) {
-                                Ok(w) => w,
-                                Err(e) => Some(format!("{e:#}")),
+                            let fits_in_vram = gpu_mem.is_some_and(|(free_b, _)| {
+                                size_bytes.saturating_add(VRAM_FIT_HEADROOM_BYTES) < free_b
+                            });
+                            let (mib_s, direct_io, probe_err) =
+                                match probe_storage_mib_per_s(&entry.path, true) {
+                                    Ok((m, dio)) => (m, dio, None),
+                                    Err(err) => (0.0, false, Some(format!("storage probe failed: {err:#}"))),
+                                };
+                            let warning = if let Some(err_msg) = probe_err.clone() {
+                                Some(err_msg)
+                            } else {
+                                match evaluate_slow_storage_guard(
+                                    &entry.id,
+                                    size_bytes,
+                                    cfg.use_gpu,
+                                    true, // report warning rather than failing the check RPC
+                                    gpu_mem,
+                                    false,
+                                    Some(mib_s),
+                                ) {
+                                    Ok(w) => w,
+                                    Err(e) => Some(format!("{e:#}")),
+                                }
                             };
                             let is_oversize = size_bytes >= OVERSIZE_GUARD_BYTES && !fits_in_vram;
                             let est_stream_mib = ((size_bytes as f64) / (1024.0 * 1024.0)
@@ -237,7 +273,9 @@ pub(super) fn build_operation_router(
                             } else {
                                 0.0
                             };
-                            let verdict = if fits_in_vram {
+                            let verdict = if probe_err.is_some() {
+                                "probe_failed"
+                            } else if fits_in_vram {
                                 "resident_vram"
                             } else if warning.is_some() {
                                 "slow_storage"
@@ -348,7 +386,7 @@ pub(super) fn build_operation_router(
                 "Query a Hugging Face GGUF repository and rank quants for the host's GPU VRAM and NVMe bandwidth with estimated decode speed.",
             ),
             move |args, _ctx| {
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
                 Box::pin(async move {
                     let repo = args.repo.trim().to_string();
                     if repo.is_empty() {
@@ -424,42 +462,36 @@ pub(super) fn build_operation_router(
             ),
             move |args, _ctx| {
                 let state = state.clone();
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
+                let default_profile = *profile_override.read();
                 Box::pin(async move {
-                    let mode = trim_non_blank(args.mode).unwrap_or_else(|| "inspect".to_string());
-                    if mode != "inspect" && mode != "run" {
-                        return Err(PluginError::invalid_params(format!(
-                            "mode must be 'inspect' or 'run' (got '{mode}')"
-                        )));
-                    }
+                    let mode = args.mode.unwrap_or(TuneMode::Inspect);
                     let model_arg = trim_non_blank(args.model).map(PathBuf::from);
-                    let profile_str =
-                        trim_non_blank(args.profile).unwrap_or_else(|| "auto".to_string());
+                    let profile_str = trim_non_blank(args.profile);
                     let no_save = args.no_save;
 
                     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<TuneResponse> {
-                        let profile_override: ProfileOverride = profile_str
-                            .parse()
-                            .map_err(|e| anyhow::anyhow!("invalid profile: {e}"))?;
-                        let cfg = state.config();
-                        let registry = state.registry_snapshot();
+                        let resolved_profile = match profile_str {
+                            Some(s) => s
+                                .parse()
+                                .map_err(|e| anyhow::anyhow!("invalid profile: {e}"))?,
+                            None => default_profile,
+                        };
+                        let cfg = state.config_snapshot();
                         let tuning_dir = default_tuning_dir();
-                        let probe_path = model_arg
-                            .as_deref()
-                            .or_else(|| registry.list().first().map(|m| m.path.as_path()))
-                            .unwrap_or(cache_dir.as_path());
-                        let hw = HardwareProfile::detect(
-                            probe_path,
-                            cfg.use_gpu,
-                            false,
-                            profile_override,
-                        );
+                        // Profile the exact storage stack that will be benchmarked:
+                        // explicit `model` path when given, otherwise `cache_dir` (the temporary
+                        // probe file default) so the saved fingerprint matches the measured drive.
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let probe_path = model_arg.as_deref().unwrap_or(cache_dir.as_path());
+                        let hw =
+                            HardwareProfile::detect(probe_path, cfg.use_gpu, false, resolved_profile);
                         let fp = hardware_fingerprint(&hw);
 
-                        if mode == "inspect" {
+                        if mode == TuneMode::Inspect {
                             let existing = TunedProfile::load(&tuning_dir, &fp).ok().flatten();
                             return Ok(TuneResponse {
-                                mode,
+                                mode: mode.as_str().to_string(),
                                 hardware_profile: summarize_hw_profile(&hw),
                                 hardware_fingerprint: fp,
                                 tuning_dir: tuning_dir.display().to_string(),
@@ -471,7 +503,6 @@ pub(super) fn build_operation_router(
                         let tuned = if let Some(ref mp) = model_arg {
                             run_storage_sweep(mp, &hw)?
                         } else {
-                            let _ = std::fs::create_dir_all(&cache_dir);
                             run_dir_storage_sweep(&cache_dir, &hw)?
                         };
                         let saved_path = if no_save {
@@ -480,7 +511,7 @@ pub(super) fn build_operation_router(
                             Some(tuned.save(&tuning_dir)?.display().to_string())
                         };
                         Ok(TuneResponse {
-                            mode,
+                            mode: mode.as_str().to_string(),
                             hardware_profile: summarize_hw_profile(&hw),
                             hardware_fingerprint: fp,
                             tuning_dir: tuning_dir.display().to_string(),
@@ -509,14 +540,9 @@ pub(super) fn build_operation_router(
             ),
             move |_args, _ctx| {
                 let state = state.clone();
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
                 Box::pin(async move {
-                    let active_paths: Vec<PathBuf> = state
-                        .registry_snapshot()
-                        .list()
-                        .into_iter()
-                        .map(|m| m.path.clone())
-                        .collect();
+                    let active_paths = active_model_dependency_paths(&state.registry_snapshot());
                     let resp = tokio::task::spawn_blocking(move || {
                         list_cached_models(&cache_dir, &active_paths)
                     })
@@ -538,14 +564,9 @@ pub(super) fn build_operation_router(
             ),
             move |args, _ctx| {
                 let state = state.clone();
-                let cache_dir = cache_dir.clone();
+                let cache_dir = cache_dir.read().clone();
                 Box::pin(async move {
-                    let active_paths: Vec<PathBuf> = state
-                        .registry_snapshot()
-                        .list()
-                        .into_iter()
-                        .map(|m| m.path.clone())
-                        .collect();
+                    let active_paths = active_model_dependency_paths(&state.registry_snapshot());
                     let rel = args.relative_path;
                     let resp = tokio::task::spawn_blocking(move || {
                         delete_cached_model(&cache_dir, &rel, &active_paths)

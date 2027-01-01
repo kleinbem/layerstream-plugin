@@ -28,6 +28,9 @@
   const hasCacheInfluence = $derived(
     tune?.profile?.candidates.some((c) => c.cache_influenced) ?? false,
   );
+  const isDryRunResult = $derived(
+    Boolean(tune && tune.mode === "run" && !tune.saved_path && tune.profile),
+  );
 
   function isWinnerCandidate(c: TuneCandidateResult): boolean {
     const profile = tune?.profile;
@@ -102,16 +105,22 @@
     <section class="panel">
       <div class="panel-hdr">
         <div>
-          <h2>Saved Hardware Tuning Profile</h2>
+          <h2>
+            {isDryRunResult ? "Unsaved Benchmark Result (Dry Run)" : "Saved Hardware Tuning Profile"}
+          </h2>
           <p class="sub">
-            Profile directory: <code>{tune.tuning_dir}</code>
-            {#if tune.saved_path}
-              · Saved to <code>{tune.saved_path}</code>
+            {#if isDryRunResult}
+              Measured without saving (profile directory: <code>{tune.tuning_dir}</code>).
+            {:else}
+              Profile directory: <code>{tune.tuning_dir}</code>
+              {#if tune.saved_path}
+                · Saved to <code>{tune.saved_path}</code>
+              {/if}
             {/if}
           </p>
         </div>
-        <span class={["pill", tune.profile ? "good" : "neutral"]}>
-          {tune.profile ? "Tuned" : "Using Heuristics"}
+        <span class={["pill", isDryRunResult ? "warn" : tune.profile ? "good" : "neutral"]}>
+          {isDryRunResult ? "Dry Run" : tune.profile ? "Tuned" : "Using Heuristics"}
         </span>
       </div>
 

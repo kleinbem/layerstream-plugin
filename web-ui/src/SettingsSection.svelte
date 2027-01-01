@@ -59,6 +59,13 @@
     }
   }
 
+  const AUTO_SAVE_KEYS = new Set<SettingKey>([
+    "kv_cache_type",
+    "profile",
+    "low_vram",
+    "allow_slow",
+  ]);
+
   let savedOverrides = $state.raw<Partial<SettingValues>>({});
   let draftOverrides = $state.raw<Partial<SettingValues>>({});
   const savingKeys = new SvelteSet<SettingKey>();
@@ -141,7 +148,9 @@
         tone: "success",
       });
     } catch (err: unknown) {
-      if (draftOverrides[key] === submitted) {
+      // Revert auto-saved toggles/selects to the last confirmed value, but retain manual text/number
+      // drafts so operators can fix or retry without retyping.
+      if (AUTO_SAVE_KEYS.has(key) && draftOverrides[key] === submitted) {
         clearDraft(key);
       }
       host.notifications.show({

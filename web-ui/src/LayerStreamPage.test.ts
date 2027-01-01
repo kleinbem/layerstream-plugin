@@ -160,10 +160,29 @@ describe("LayerStreamPage", () => {
     await fireEvent.click(screen.getByRole("tab", { name: "Model Advisor" }));
     const repoInput = screen.getByPlaceholderText("Qwen/Qwen2.5-14B-Instruct-GGUF");
     await fireEvent.input(repoInput, { target: { value: "Qwen/Qwen2.5-14B-Instruct-GGUF" } });
+
+    // Enter numeric VRAM and NVMe overrides, submit, then clear both and re-submit.
+    const vramOverride = screen.getByLabelText("Free VRAM Override (GiB)");
+    const nvmeOverride = screen.getByLabelText("NVMe Override (MiB/s)");
+    await fireEvent.input(vramOverride, { target: { value: "12" } });
+    await fireEvent.input(nvmeOverride, { target: { value: "3500" } });
     await fireEvent.click(screen.getByRole("button", { name: "Recommend Quants" }));
 
     await waitFor(() => {
       expect(screen.getByText("Q4_K_M")).toBeInTheDocument();
+    });
+    const firstRecCall = calls.find((c) => c.tool === "recommend");
+    expect(firstRecCall?.args.free_ram_gb).toBe(12);
+    expect(firstRecCall?.args.nvme_mib_s).toBe(3500);
+
+    await fireEvent.input(vramOverride, { target: { value: "" } });
+    await fireEvent.input(nvmeOverride, { target: { value: "" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Recommend Quants" }));
+    await waitFor(() => {
+      const recCalls = calls.filter((c) => c.tool === "recommend");
+      expect(recCalls.length).toBe(2);
+      expect(recCalls[1]?.args.free_ram_gb).toBeUndefined();
+      expect(recCalls[1]?.args.nvme_mib_s).toBeUndefined();
     });
     expect(screen.getByText("Recommended")).toBeInTheDocument();
 
@@ -171,6 +190,65 @@ describe("LayerStreamPage", () => {
     await waitFor(() => {
       expect(calls.some((c) => c.tool === "inspect")).toBe(true);
       expect(screen.getByText(/MTP 1 heads/)).toBeInTheDocument();
+    });
+  });
+
+  it("preserves warning and updates local cache list when post-delete refresh fails, and labels dry-run tuning", async () => {
+    let listCalls = 0;
+    const { host } = createMockHost(async (tool, args) => {
+      if (tool === "status") return rustContracts.status;
+      if (tool === "cache_list") {
+        listCalls += 1;
+        if (listCalls > 1) throw new Error("disk busy");
+        return {
+          ...rustContracts.cache_list,
+          entry_count: 1,
+          entries: [
+            {
+              relative_path: "old--model@main/stale.gguf",
+              filename: "stale.gguf",
+              size_bytes: 4_294_967_296,
+              size_gib: 4.0,
+              modified_unix_secs: 1_750_000_000,
+              active: false,
+            },
+          ],
+        };
+      }
+      if (tool === "cache_delete") return rustContracts.cache_delete;
+      if (tool === "tune") {
+        return {
+          ...rustContracts.tune,
+          mode: args.mode === "run" ? "run" : "inspect",
+          saved_path: null,
+        };
+      }
+      throw new Error(`unexpected tool ${tool}`);
+    });
+
+    render(LayerStreamPage, { props: { host, page: PAGE } });
+    await waitFor(() => expect(screen.getByText("Overview")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Model Cache" }));
+    await waitFor(() => expect(screen.getByText("stale.gguf")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Confirm Delete" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Deleted cached model (refresh failed)")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("stale.gguf")).not.toBeInTheDocument();
+
+    // Verify dry-run tuning displays Unsaved Benchmark Result label rather than Saved Profile.
+    await fireEvent.click(screen.getByRole("tab", { name: "I/O Tuning" }));
+    await waitFor(() => expect(screen.getByText("Saved Hardware Tuning Profile")).toBeInTheDocument());
+    await fireEvent.click(screen.getByLabelText(/Dry run/));
+    await fireEvent.click(screen.getByRole("button", { name: "Run I/O Benchmark" }));
+    await waitFor(() => {
+      expect(screen.getByText("Unsaved Benchmark Result (Dry Run)")).toBeInTheDocument();
+      expect(screen.getByText("Dry Run")).toBeInTheDocument();
     });
   });
 

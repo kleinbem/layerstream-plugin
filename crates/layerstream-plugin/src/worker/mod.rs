@@ -28,11 +28,11 @@ mod tests {
     use anyhow::{Context, Result};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use layerstream_core::{KvCacheType, ModelMeta};
     use layerstream_server::{
-        ModelEntry, ModelRegistry, ServerConfig, WORKER_TOKEN_HEADER, api_error,
+        InferenceTelemetry, ModelEntry, ModelRegistry, ServerConfig, WORKER_TOKEN_HEADER, api_error,
     };
     use parking_lot::Mutex as StdMutex;
     use serde_json::{Value, json};
@@ -169,40 +169,82 @@ mod tests {
                 }
             });
 
+            let telemetry = Arc::new(StdMutex::new(InferenceTelemetry::default()));
+            let telemetry_post = telemetry.clone();
+            let telemetry_get = telemetry;
+
             let app = Router::new()
                 .route(
+                    "/_telemetry",
+                    get(move || {
+                        let snap = telemetry_get.lock().clone();
+                        async move { Json(snap) }
+                    }),
+                )
+                .route(
                     "/v1/chat/completions",
-                    post(move |Json(body): Json<Value>| async move {
-                        let delay_ms = body.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
-                            let (tx, rx) = mpsc::unbounded_channel::<
-                                std::result::Result<axum::response::sse::Event, Infallible>,
-                            >();
-                            tokio::spawn(async move {
-                                let chunk = json!({
-                                    "worker_pid": pid,
-                                    "choices": [{"delta": {"content": "hello"}}]
-                                });
-                                let _ = tx
-                                    .send(Ok(axum::response::sse::Event::default()
+                    post(move |Json(body): Json<Value>| {
+                        let telemetry_post = telemetry_post.clone();
+                        async move {
+                            if body
+                                .get("fail_400")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                return api_error(StatusCode::BAD_REQUEST, "missing messages");
+                            }
+                            let delay_ms =
+                                body.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            let model_id = body
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let record = move |t: &StdMutex<InferenceTelemetry>| {
+                                let mut g = t.lock();
+                                g.requests_total += 1;
+                                g.last_model_id = model_id.clone();
+                                g.last_prompt_tokens = 32;
+                                g.last_completion_tokens = 16;
+                                g.last_elapsed_secs = 1.0;
+                                g.last_decode_tok_s = 16.0;
+                                g.last_io_mib_s = 2800.0;
+                                g.last_resident_layers = 16;
+                                g.last_total_layers = 48;
+                                g.last_finish_reason = Some("stop".to_string());
+                                g.last_updated_unix_secs = Some(1_760_000_000);
+                            };
+                            if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+                                let (tx, rx) = mpsc::unbounded_channel::<
+                                    std::result::Result<axum::response::sse::Event, Infallible>,
+                                >();
+                                tokio::spawn(async move {
+                                    let chunk = json!({
+                                        "worker_pid": pid,
+                                        "choices": [{"delta": {"content": "hello"}}]
+                                    });
+                                    let _ = tx.send(Ok(axum::response::sse::Event::default()
                                         .data(chunk.to_string())));
-                                let _ = tx
-                                    .send(Ok(axum::response::sse::Event::default().data("[DONE]")));
-                            });
-                            return axum::response::Sse::new(
-                                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
-                            )
-                            .into_response();
+                                    record(&telemetry_post);
+                                    let _ = tx.send(Ok(
+                                        axum::response::sse::Event::default().data("[DONE]")
+                                    ));
+                                });
+                                return axum::response::Sse::new(
+                                    tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+                                )
+                                .into_response();
+                            }
+                            record(&telemetry_post);
+                            Json(json!({
+                                "ok": true,
+                                "worker_pid": pid,
+                                "model": body.get("model").cloned().unwrap_or(Value::Null),
+                            }))
+                            .into_response()
                         }
-                        Json(json!({
-                            "ok": true,
-                            "worker_pid": pid,
-                            "model": body.get("model").cloned().unwrap_or(Value::Null),
-                        }))
-                        .into_response()
                     }),
                 )
                 .layer(axum::middleware::from_fn(
@@ -655,6 +697,78 @@ mod tests {
         assert!(raw.contains("layerstream_model_loaded 0"), "{raw}");
         assert!(raw.contains("layerstream_models_registered 1"), "{raw}");
         assert!(coord.worker_pid().is_none());
+
+        coord.shutdown_cleanly().await;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_evict_preserves_telemetry_reports_live_pid_and_skips_failed_requests()
+    -> Result<()> {
+        let coord = mock_coordinator(Duration::ZERO, 2);
+        let (addr, srv) = spawn_coord_server(coord.clone()).await;
+
+        // 1. A 400 error from the worker must NOT increment completed requests_total.
+        let bad = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            r#"{"model":"mock-14b","fail_400":true}"#,
+        )
+        .await?;
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert_eq!(coord.telemetry_snapshot().requests_total, 0);
+
+        // 2. While an inference holds the worker lock, worker_pid() still reports Some(pid).
+        let slow_req = tokio::spawn(http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            r#"{"model":"mock-14b","delay_ms":250}"#,
+        ));
+        let mut saw_live_pid = false;
+        for _ in 0..40 {
+            if coord.worker_pid().is_some() {
+                saw_live_pid = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let ok = slow_req.await??;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(
+            saw_live_pid,
+            "worker_pid() should be visible during active inference"
+        );
+
+        // 3. Even though idle_timeout == 0 immediately reaped the worker, telemetry persists.
+        assert!(!coord.is_loaded());
+        assert!(coord.worker_pid().is_none());
+        let snap = coord.telemetry_snapshot();
+        assert_eq!(snap.requests_total, 1);
+        assert_eq!(snap.last_model_id.as_deref(), Some("mock-14b"));
+        assert!((snap.last_decode_tok_s - 16.0).abs() < 1e-6);
+        assert!((snap.last_io_mib_s - 2800.0).abs() < 1e-6);
+        assert_eq!(snap.last_resident_layers, 16);
+        assert_eq!(snap.last_total_layers, 48);
+
+        let metrics = http_get_raw(addr, "/metrics").await?;
+        assert!(
+            metrics.contains("layerstream_requests_total 1"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("layerstream_last_decode_tok_s 16.0000"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("layerstream_last_io_mib_s 2800.00"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("layerstream_resident_layers 16"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("layerstream_total_layers 48"), "{metrics}");
 
         coord.shutdown_cleanly().await;
         srv.abort();

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use layerstream_core::{KvCacheType, ProfileOverride};
 use layerstream_server::{
     AppState, InferenceTelemetry, ModelRegistry, ServerConfig, serve_with_state,
 };
@@ -24,6 +25,7 @@ use mesh_llm_plugin::{
     PROTOCOL_VERSION, PluginError, PluginMetadata, PluginRuntime, PluginStartupPolicy,
     SimplePlugin, host_capabilities, plugin_server_info,
 };
+use parking_lot::RwLock as StdRwLock;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
@@ -66,18 +68,35 @@ impl Default for ManagedStartupConfig {
 #[derive(Clone)]
 pub enum BackendHandle {
     Isolated(WorkerCoordinator),
-    InProcess(AppState),
+    InProcess(Arc<StdRwLock<AppState>>),
 }
 
 impl BackendHandle {
+    pub fn in_process(state: AppState) -> Self {
+        Self::InProcess(Arc::new(StdRwLock::new(state)))
+    }
+
     pub(crate) fn is_isolated(&self) -> bool {
         matches!(self, Self::Isolated(_))
     }
 
-    pub(crate) fn config(&self) -> &ServerConfig {
+    pub(crate) fn config_snapshot(&self) -> ServerConfig {
         match self {
-            Self::Isolated(c) => c.config(),
-            Self::InProcess(s) => &s.config,
+            Self::Isolated(c) => c.config_snapshot(),
+            Self::InProcess(s) => s.read().config.as_ref().clone(),
+        }
+    }
+
+    pub(crate) fn update_config(&self, f: impl FnOnce(&mut ServerConfig)) {
+        match self {
+            Self::Isolated(c) => c.update_config(f),
+            Self::InProcess(s) => {
+                let mut guard = s.write();
+                let mut cfg = guard.config.as_ref().clone();
+                cfg.registry = guard.registry_snapshot();
+                f(&mut cfg);
+                *guard = AppState::new(cfg);
+            }
         }
     }
 
@@ -90,83 +109,270 @@ impl BackendHandle {
 
     pub(crate) fn telemetry_snapshot(&self) -> InferenceTelemetry {
         match self {
-            Self::Isolated(c) => InferenceTelemetry {
-                requests_total: c.requests_total(),
-                ..InferenceTelemetry::default()
-            },
-            Self::InProcess(s) => s.telemetry_snapshot(),
+            Self::Isolated(c) => c.telemetry_snapshot(),
+            Self::InProcess(s) => s.read().telemetry_snapshot(),
         }
     }
 
     pub(crate) async fn evict_now(&self) -> bool {
         match self {
             Self::Isolated(c) => c.evict_now().await,
-            Self::InProcess(s) => s.residency.evict_now().await,
+            Self::InProcess(s) => {
+                let state = s.read().clone();
+                state.residency.evict_now().await
+            }
         }
     }
 
     fn model_count(&self) -> usize {
         match self {
             Self::Isolated(c) => c.model_count(),
-            Self::InProcess(s) => s.model_count(),
+            Self::InProcess(s) => s.read().model_count(),
         }
     }
 
     fn is_loaded(&self) -> bool {
         match self {
             Self::Isolated(c) => c.is_loaded(),
-            Self::InProcess(s) => s.residency.is_loaded(),
+            Self::InProcess(s) => s.read().residency.is_loaded(),
         }
     }
 
     fn registry_snapshot(&self) -> ModelRegistry {
         match self {
             Self::Isolated(c) => c.registry_snapshot(),
-            Self::InProcess(s) => s.registry_snapshot(),
+            Self::InProcess(s) => s.read().registry_snapshot(),
         }
     }
 
     fn set_registry(&self, registry: ModelRegistry) {
         match self {
             Self::Isolated(c) => c.set_registry(registry),
-            Self::InProcess(s) => s.set_registry(registry),
+            Self::InProcess(s) => s.read().set_registry(registry),
         }
     }
 
     fn set_loading_status(&self, status: Option<String>) {
         match self {
             Self::Isolated(c) => c.set_loading_status(status),
-            Self::InProcess(s) => s.set_loading_status(status),
+            Self::InProcess(s) => s.read().set_loading_status(status),
         }
     }
 
     fn set_loading_failed(&self, err: String) {
         match self {
             Self::Isolated(c) => c.set_loading_failed(err),
-            Self::InProcess(s) => s.set_loading_failed(err),
+            Self::InProcess(s) => s.read().set_loading_failed(err),
         }
     }
 
     fn loading_snapshot(&self) -> (Option<String>, Option<String>) {
         match self {
             Self::Isolated(c) => c.loading_snapshot(),
-            Self::InProcess(s) => s.loading_snapshot(),
+            Self::InProcess(s) => s.read().loading_snapshot(),
         }
     }
 
     async fn shutdown_cleanly(&self) {
         match self {
             Self::Isolated(c) => c.shutdown_cleanly().await,
-            Self::InProcess(s) => s.request_shutdown(),
+            Self::InProcess(s) => s.read().request_shutdown(),
         }
     }
 
     async fn serve(self, listener: TcpListener) -> Result<()> {
         match self {
             Self::Isolated(c) => serve_with_coordinator(listener, c).await,
-            Self::InProcess(s) => serve_with_state(listener, s).await,
+            Self::InProcess(s) => {
+                let state = s.read().clone();
+                serve_with_state(listener, state).await
+            }
         }
     }
+}
+
+/// Validates and applies saved Mesh-LLM `[plugin.settings]` delivered in `InitializeRequest.settings_json`
+/// before the HTTP server, worker subprocess, or managed model preparation start.
+pub(crate) fn apply_settings_json(
+    raw: &str,
+    state: &BackendHandle,
+    cache_dir: &StdRwLock<PathBuf>,
+    profile_override: &StdRwLock<ProfileOverride>,
+    managed: &mut Option<ManagedStartupConfig>,
+    deferred: &mut Option<DeferredPullPlan>,
+) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid plugin settings_json: {e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "plugin settings_json must be a JSON object".to_string())?;
+    if obj.is_empty() {
+        return Ok(());
+    }
+
+    let mut vram_update: Option<(bool, u64)> = None;
+    let mut idle_timeout_update: Option<Duration> = None;
+    let mut kv_update: Option<KvCacheType> = None;
+    let mut profile_update: Option<ProfileOverride> = None;
+    let mut low_vram_update: Option<bool> = None;
+    let mut allow_slow_update: Option<bool> = None;
+    let mut draft_update: Option<Option<String>> = None;
+    let mut cache_dir_update: Option<PathBuf> = None;
+
+    if let Some(val) = obj.get("vram_budget_mb")
+        && !val.is_null()
+    {
+        if let Some(s) = val.as_str() {
+            let s = s.trim();
+            if s.eq_ignore_ascii_case("auto") {
+                vram_update = Some((true, 0));
+            } else if let Ok(mb) = s.parse::<u64>() {
+                vram_update = Some((false, mb.saturating_mul(1024 * 1024)));
+            } else {
+                return Err(format!(
+                    "invalid vram_budget_mb setting '{s}': expected 'auto' or non-negative integer MiB"
+                ));
+            }
+        } else if let Some(mb) = val.as_u64() {
+            vram_update = Some((false, mb.saturating_mul(1024 * 1024)));
+        } else {
+            return Err(
+                "invalid vram_budget_mb setting: expected 'auto' or integer MiB".to_string(),
+            );
+        }
+    }
+
+    if let Some(val) = obj.get("idle_timeout_secs")
+        && !val.is_null()
+    {
+        let secs = val.as_u64().ok_or_else(|| {
+            "invalid idle_timeout_secs setting: expected non-negative integer".to_string()
+        })?;
+        idle_timeout_update = Some(Duration::from_secs(secs));
+    }
+
+    if let Some(val) = obj.get("kv_cache_type")
+        && !val.is_null()
+    {
+        let s = val
+            .as_str()
+            .ok_or_else(|| "invalid kv_cache_type setting: expected string".to_string())?
+            .trim();
+        let kv = match s.to_ascii_lowercase().as_str() {
+            "f16" => KvCacheType::F16,
+            "q8_0" => KvCacheType::Q8_0,
+            "q4_0" => KvCacheType::Q4_0,
+            other => {
+                return Err(format!(
+                    "invalid kv_cache_type setting '{other}': expected f16, q8_0, or q4_0"
+                ));
+            }
+        };
+        kv_update = Some(kv);
+    }
+
+    if let Some(val) = obj.get("profile")
+        && !val.is_null()
+    {
+        let s = val
+            .as_str()
+            .ok_or_else(|| "invalid profile setting: expected string".to_string())?
+            .trim();
+        let parsed_profile: ProfileOverride = s
+            .parse()
+            .map_err(|e| format!("invalid profile setting '{s}': {e}"))?;
+        profile_update = Some(parsed_profile);
+    }
+
+    if let Some(val) = obj.get("low_vram")
+        && !val.is_null()
+    {
+        low_vram_update = Some(
+            val.as_bool()
+                .ok_or_else(|| "invalid low_vram setting: expected boolean".to_string())?,
+        );
+    }
+
+    if let Some(val) = obj.get("allow_slow")
+        && !val.is_null()
+    {
+        allow_slow_update = Some(
+            val.as_bool()
+                .ok_or_else(|| "invalid allow_slow setting: expected boolean".to_string())?,
+        );
+    }
+
+    if let Some(val) = obj.get("draft_model")
+        && !val.is_null()
+    {
+        let s = val
+            .as_str()
+            .ok_or_else(|| "invalid draft_model setting: expected string".to_string())?
+            .trim();
+        draft_update = Some((!s.is_empty()).then(|| s.to_string()));
+    }
+
+    if let Some(val) = obj.get("cache_dir")
+        && !val.is_null()
+    {
+        let s = val
+            .as_str()
+            .ok_or_else(|| "invalid cache_dir setting: expected string".to_string())?
+            .trim();
+        if !s.is_empty() {
+            cache_dir_update = Some(PathBuf::from(s));
+        }
+    }
+
+    // Apply all validated settings atomically.
+    state.update_config(|cfg| {
+        if let Some((auto, bytes)) = vram_update {
+            cfg.vram_budget_auto = auto;
+            cfg.vram_budget_bytes = bytes;
+        }
+        if let Some(timeout) = idle_timeout_update {
+            cfg.idle_timeout = timeout;
+        }
+        if let Some(kv) = kv_update {
+            cfg.kv_cache_type = kv;
+        }
+        if let Some(low_vram) = low_vram_update {
+            cfg.cpu_embeddings = low_vram;
+            cfg.stream_head = low_vram;
+        }
+        if let Some(allow_slow) = allow_slow_update {
+            cfg.allow_slow = allow_slow;
+        }
+    });
+
+    if let Some(prof) = profile_update {
+        *profile_override.write() = prof;
+    }
+    if let Some(ref dir) = cache_dir_update {
+        *cache_dir.write() = dir.clone();
+        if let Some(ref mut m) = *managed {
+            m.cache_root = dir.clone();
+        }
+        if let Some(ref mut d) = *deferred {
+            d.cache_root = dir.clone();
+        }
+    }
+    if let Some(allow_slow) = allow_slow_update
+        && let Some(ref mut m) = *managed
+    {
+        m.allow_slow = allow_slow;
+    }
+    if let Some(draft) = draft_update
+        && let Some(ref mut m) = *managed
+    {
+        m.default_draft_model = draft;
+    }
+
+    Ok(())
 }
 
 /// Serialize the static packaged `PluginManifest` JSON for `mesh-llm` command-plugin probing
@@ -219,20 +425,24 @@ pub fn build_plugin(
     .with_capabilities(capabilities)
     .with_manifest(manifest);
 
-    let cache_dir = deferred_pull
+    let initial_cache_dir = deferred_pull
         .as_ref()
         .map(|p| p.cache_root.clone())
         .unwrap_or_else(|| managed_startup.cache_root.clone());
+    let cache_dir = Arc::new(StdRwLock::new(initial_cache_dir));
+    let profile_override = Arc::new(StdRwLock::new(ProfileOverride::Auto));
     let caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
     let router = build_operation_router(
         plugin_name,
         endpoint_base.clone(),
         state.clone(),
-        cache_dir,
+        cache_dir.clone(),
+        profile_override.clone(),
         caps.clone(),
     );
 
     let startup_state = state.clone();
+    let init_state = state.clone();
     let health_state = state;
     let health_handle = server_handle_slot.clone();
     let health_endpoint = endpoint_base.clone();
@@ -241,6 +451,10 @@ pub fn build_plugin(
     let managed_config_error = managed_startup.config_error.clone();
     let managed_slot = Arc::new(Mutex::new(Some(managed_startup)));
     let init_caps = caps;
+    let init_cache_dir = cache_dir;
+    let init_profile = profile_override;
+    let init_managed_slot = managed_slot.clone();
+    let init_deferred_slot = deferred_slot.clone();
 
     SimplePlugin::new(metadata)
         .with_operation_router(router)
@@ -278,6 +492,11 @@ pub fn build_plugin(
         .on_initialize(move |request, _| {
             let managed_config_error = managed_config_error.clone();
             let init_caps = init_caps.clone();
+            let init_state = init_state.clone();
+            let init_cache_dir = init_cache_dir.clone();
+            let init_profile = init_profile.clone();
+            let init_managed_slot = init_managed_slot.clone();
+            let init_deferred_slot = init_deferred_slot.clone();
             Box::pin(async move {
                 if request.host_protocol_version != PROTOCOL_VERSION {
                     return Err(PluginError::startup_disabled(format!(
@@ -303,6 +522,19 @@ pub fn build_plugin(
                         "managed models require host capability {ASSET_CAPABILITY}; \
                          upgrade mesh-llm or pass --model/--models-dir"
                     )));
+                }
+                {
+                    let mut managed_guard = init_managed_slot.lock().await;
+                    let mut deferred_guard = init_deferred_slot.lock().await;
+                    apply_settings_json(
+                        &request.settings_json,
+                        &init_state,
+                        &init_cache_dir,
+                        &init_profile,
+                        &mut managed_guard,
+                        &mut deferred_guard,
+                    )
+                    .map_err(PluginError::startup_disabled)?;
                 }
                 let mut guard = init_caps.lock().await;
                 guard.model_assets = supports_assets;
@@ -453,7 +685,7 @@ pub async fn run_mesh_plugin(
     let endpoint_base = format!("http://127.0.0.1:{port}/v1");
 
     let state = if in_process {
-        BackendHandle::InProcess(AppState::new(server_config))
+        BackendHandle::in_process(AppState::new(server_config))
     } else {
         BackendHandle::Isolated(WorkerCoordinator::new(server_config)?)
     };

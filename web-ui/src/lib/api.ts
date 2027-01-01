@@ -265,6 +265,8 @@ export function checkVerdictLabel(verdict: string): string {
       return "No O_DIRECT";
     case "slow_storage":
       return "Slow Storage";
+    case "probe_failed":
+      return "Probe Failed";
     default:
       return verdict;
   }
@@ -278,6 +280,7 @@ export function checkVerdictTone(verdict: string): StatusTone {
     case "no_direct_io":
       return "warn";
     case "slow_storage":
+    case "probe_failed":
       return "bad";
     default:
       return "neutral";
@@ -285,15 +288,27 @@ export function checkVerdictTone(verdict: string): StatusTone {
 }
 
 export function quantVerdictTone(verdict: string): StatusTone {
-  const lower = verdict.toLowerCase();
-  if (lower.includes("vram") || lower.includes("fit") || lower.includes("hybrid")) {
+  const upper = verdict.trim().toUpperCase();
+  if (
+    upper === "RESIDENT" ||
+    upper === "GOOD" ||
+    upper.includes("VRAM") ||
+    upper.includes("FIT") ||
+    upper.includes("HYBRID")
+  ) {
     return "good";
   }
-  if (lower.includes("heavy") || lower.includes("stream") || lower.includes("warn")) {
-    return "warn";
-  }
-  if (lower.includes("slow") || lower.includes("oom") || lower.includes("too")) {
+  if (
+    upper === "VERY_SLOW" ||
+    upper === "TOO_SLOW_DISK" ||
+    upper.includes("TOO SLOW") ||
+    upper.includes("TOO_SLOW") ||
+    upper.includes("OOM")
+  ) {
     return "bad";
+  }
+  if (upper === "SLOW" || upper.includes("HEAVY") || upper.includes("STREAM") || upper.includes("WARN")) {
+    return "warn";
   }
   return "neutral";
 }
@@ -345,11 +360,21 @@ export function metricsUrlFromEndpoint(endpointUrl: string): string {
   return `${trimmed}/metrics`;
 }
 
-export function buildMeshModelSnippet(repoId: string, rec: QuantRecommendation): string {
-  return [
+export function buildMeshModelSnippet(
+  repoId: string,
+  revision: string,
+  rec: QuantRecommendation,
+): string {
+  const lines = [
     "[[models]]",
     `model = "${repoId}"`,
     'provider = "layerstream"',
     `variant = "${rec.candidate.primary_file}"`,
-  ].join("\n");
+  ];
+  const rev = revision.trim();
+  if (rev && rev !== "main") {
+    lines.push("[models.source]");
+    lines.push(`revision = "${rev}"`);
+  }
+  return lines.join("\n");
 }

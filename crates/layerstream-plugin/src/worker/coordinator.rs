@@ -4,13 +4,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use layerstream_server::{ModelRegistry, ServerConfig};
+use layerstream_server::{InferenceTelemetry, ModelRegistry, ServerConfig, WORKER_TOKEN_HEADER};
 use parking_lot::{Mutex as StdMutex, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
 
@@ -62,7 +63,8 @@ pub(crate) struct CoordinatorActivity {
     last_finished: StdMutex<Instant>,
     worker: Arc<AsyncMutex<Option<RunningWorker>>>,
     loaded: Arc<AtomicBool>,
-    evict_immediately: bool,
+    pub(crate) worker_pid: Arc<AtomicU32>,
+    pub(crate) evict_immediately: AtomicBool,
 }
 
 pub(crate) struct CoordinatorPermit {
@@ -74,7 +76,7 @@ impl Drop for CoordinatorPermit {
     fn drop(&mut self) {
         *self.activity.last_finished.lock() = Instant::now();
         let prev = self.activity.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.activity.evict_immediately {
+        if prev == 1 && self.activity.evict_immediately.load(Ordering::SeqCst) {
             // If the last admitted request ends without synchronous eviction (e.g. cancelled
             // before acquiring the worker lock), ensure zero-timeout mode still stops the worker.
             if let Ok(mut guard) = self.activity.worker.clone().try_lock_owned() {
@@ -82,8 +84,9 @@ impl Drop for CoordinatorPermit {
                     && let Ok(handle) = tokio::runtime::Handle::try_current()
                 {
                     let loaded = self.activity.loaded.clone();
+                    let worker_pid = self.activity.worker_pid.clone();
                     handle.spawn(async move {
-                        stop_worker_locked(&mut guard, &loaded).await;
+                        stop_worker_locked(&mut guard, &loaded, &worker_pid).await;
                     });
                 }
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -91,7 +94,8 @@ impl Drop for CoordinatorPermit {
                 handle.spawn(async move {
                     let mut guard = activity.worker.clone().lock_owned().await;
                     if activity.in_flight.load(Ordering::SeqCst) == 0 {
-                        stop_worker_locked(&mut guard, &activity.loaded).await;
+                        stop_worker_locked(&mut guard, &activity.loaded, &activity.worker_pid)
+                            .await;
                     }
                 });
             }
@@ -114,7 +118,7 @@ impl Drop for DropAbort {
 /// inference requests.
 #[derive(Clone)]
 pub struct WorkerCoordinator {
-    pub(crate) config: Arc<ServerConfig>,
+    pub(crate) config: Arc<RwLock<ServerConfig>>,
     pub(crate) registry: Arc<RwLock<ModelRegistry>>,
     registry_generation: Arc<AtomicU64>,
     loading: Arc<RwLock<(Option<String>, Option<String>)>>,
@@ -122,7 +126,8 @@ pub struct WorkerCoordinator {
     shutdown_tx: watch::Sender<bool>,
     pub(crate) worker: Arc<AsyncMutex<Option<RunningWorker>>>,
     pub(crate) loaded: Arc<AtomicBool>,
-    requests_total: Arc<AtomicU64>,
+    telemetry: Arc<StdMutex<InferenceTelemetry>>,
+    worker_requests_synced: Arc<AtomicU64>,
     admission: Arc<Semaphore>,
     pub(crate) activity: Arc<CoordinatorActivity>,
     worker_exe: Arc<PathBuf>,
@@ -145,9 +150,10 @@ impl WorkerCoordinator {
         let (shutdown_tx, _) = watch::channel(false);
         let worker = Arc::new(AsyncMutex::new(None));
         let loaded = Arc::new(AtomicBool::new(false));
+        let worker_pid = Arc::new(AtomicU32::new(0));
         let evict_immediately = config.idle_timeout.is_zero();
         Self {
-            config: Arc::new(config),
+            config: Arc::new(RwLock::new(config)),
             registry,
             registry_generation: Arc::new(AtomicU64::new(0)),
             loading: Arc::new(RwLock::new((None, None))),
@@ -155,14 +161,16 @@ impl WorkerCoordinator {
             shutdown_tx,
             worker: worker.clone(),
             loaded: loaded.clone(),
-            requests_total: Arc::new(AtomicU64::new(0)),
+            telemetry: Arc::new(StdMutex::new(InferenceTelemetry::default())),
+            worker_requests_synced: Arc::new(AtomicU64::new(0)),
             admission: Arc::new(Semaphore::new(max_queued)),
             activity: Arc::new(CoordinatorActivity {
                 in_flight: AtomicUsize::new(0),
                 last_finished: StdMutex::new(Instant::now()),
                 worker,
                 loaded,
-                evict_immediately,
+                worker_pid,
+                evict_immediately: AtomicBool::new(evict_immediately),
             }),
             worker_exe: Arc::new(worker_exe),
             #[cfg(test)]
@@ -176,19 +184,26 @@ impl WorkerCoordinator {
         self.loaded.load(Ordering::SeqCst)
     }
 
-    pub fn requests_total(&self) -> u64 {
-        self.requests_total.load(Ordering::Relaxed)
+    pub fn telemetry_snapshot(&self) -> InferenceTelemetry {
+        self.telemetry.lock().clone()
     }
 
     pub fn worker_pid(&self) -> Option<u32> {
-        self.worker
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().and_then(RunningWorker::pid))
+        let pid = self.activity.worker_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
     }
 
-    pub fn config(&self) -> &ServerConfig {
-        &self.config
+    pub fn config_snapshot(&self) -> ServerConfig {
+        self.config.read().clone()
+    }
+
+    pub fn update_config(&self, f: impl FnOnce(&mut ServerConfig)) {
+        let mut cfg = self.config.write();
+        f(&mut cfg);
+        self.activity
+            .evict_immediately
+            .store(cfg.idle_timeout.is_zero(), Ordering::SeqCst);
+        self.registry_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn model_count(&self) -> usize {
@@ -238,14 +253,14 @@ impl WorkerCoordinator {
         if let Ok(mut guard) =
             tokio::time::timeout(Duration::from_secs(2), self.worker.clone().lock_owned()).await
         {
-            stop_worker_locked(&mut guard, &self.loaded).await;
+            stop_worker_locked(&mut guard, &self.loaded, &self.activity.worker_pid).await;
         }
     }
 
     /// Explicitly evicts any running worker subprocess once exclusive access is acquired.
     pub async fn evict_now(&self) -> bool {
         let mut guard = self.worker.clone().lock_owned().await;
-        stop_worker_locked(&mut guard, &self.loaded).await
+        stop_worker_locked(&mut guard, &self.loaded, &self.activity.worker_pid).await
     }
 
     pub(crate) fn try_acquire_admission(&self) -> Result<CoordinatorPermit> {
@@ -255,20 +270,61 @@ impl WorkerCoordinator {
             .try_acquire_owned()
             .map_err(|_| anyhow!("layerstream request queue is full"))?;
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
         Ok(CoordinatorPermit {
             activity: self.activity.clone(),
             _permit: permit,
         })
     }
 
+    /// Pulls the latest completed-inference telemetry snapshot from the active worker before
+    /// potential immediate eviction so `/metrics`, `status`, and `plugin_status.v1` stay accurate.
+    pub(crate) async fn sync_telemetry_from_worker(&self, addr: SocketAddr, token: &str) {
+        let fetch = async {
+            let mut stream = TcpStream::connect(addr).await.ok()?;
+            let req = format!(
+                "GET /_telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\n{WORKER_TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.ok()?;
+            let mut raw = Vec::with_capacity(1024);
+            stream.read_to_end(&mut raw).await.ok()?;
+            let text = String::from_utf8(raw).ok()?;
+            let (head, body) = text.split_once("\r\n\r\n")?;
+            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+                return None;
+            }
+            serde_json::from_str::<InferenceTelemetry>(body.trim()).ok()
+        };
+        let Ok(Some(remote)) = tokio::time::timeout(Duration::from_millis(500), fetch).await else {
+            return;
+        };
+        let prev = self.worker_requests_synced.load(Ordering::Acquire);
+        let delta = remote.requests_total.saturating_sub(prev);
+        if delta == 0 {
+            return;
+        }
+        self.worker_requests_synced
+            .store(remote.requests_total, Ordering::Release);
+        let mut t = self.telemetry.lock();
+        t.requests_total = t.requests_total.saturating_add(delta);
+        t.last_model_id = remote.last_model_id;
+        t.last_prompt_tokens = remote.last_prompt_tokens;
+        t.last_completion_tokens = remote.last_completion_tokens;
+        t.last_elapsed_secs = remote.last_elapsed_secs;
+        t.last_decode_tok_s = remote.last_decode_tok_s;
+        t.last_io_mib_s = remote.last_io_mib_s;
+        t.last_resident_layers = remote.last_resident_layers;
+        t.last_total_layers = remote.last_total_layers;
+        t.last_finish_reason = remote.last_finish_reason;
+        t.last_updated_unix_secs = remote.last_updated_unix_secs;
+    }
+
     pub fn spawn_reaper(&self) -> Option<tokio::task::JoinHandle<()>> {
-        if self.config.idle_timeout.is_zero() {
+        let idle_timeout = self.config.read().idle_timeout;
+        if idle_timeout.is_zero() {
             return None;
         }
         let state = self.clone();
-        let tick = (self.config.idle_timeout / 2)
-            .clamp(Duration::from_millis(200), Duration::from_secs(5));
+        let tick = (idle_timeout / 2).clamp(Duration::from_millis(200), Duration::from_secs(5));
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(tick);
             loop {
@@ -292,16 +348,18 @@ impl WorkerCoordinator {
         if guard.is_none() || self.activity.in_flight.load(Ordering::SeqCst) != 0 {
             return false;
         }
-        let expired = now.saturating_duration_since(*self.activity.last_finished.lock())
-            >= self.config.idle_timeout;
+        let idle_timeout = self.config.read().idle_timeout;
+        let expired =
+            now.saturating_duration_since(*self.activity.last_finished.lock()) >= idle_timeout;
         if !expired {
             return false;
         }
-        stop_worker_locked(&mut guard, &self.loaded).await
+        stop_worker_locked(&mut guard, &self.loaded, &self.activity.worker_pid).await
     }
 
     pub(crate) fn build_worker_spec(&self, token: String) -> Result<(WorkerSpec, u64)> {
         let generation = self.registry_generation.load(Ordering::SeqCst);
+        let cfg = self.config.read().clone();
         let models: Vec<WorkerModelSpec> = self
             .registry
             .read()
@@ -315,25 +373,25 @@ impl WorkerCoordinator {
             .collect();
         let spec = WorkerSpec {
             models,
-            n_ctx: self.config.n_ctx,
-            n_batch: self.config.n_batch,
-            n_threads: self.config.n_threads,
-            resident_layers: self.config.resident_layers,
-            vram_budget_bytes: self.config.vram_budget_bytes,
-            vram_budget_auto: self.config.vram_budget_auto,
-            kv_cache_type: kv_cache_type_to_str(self.config.kv_cache_type).to_string(),
-            use_gpu: self.config.use_gpu,
-            allow_slow: self.config.allow_slow,
-            prefer_direct_io: self.config.prefer_direct_io,
-            cpu_embeddings: self.config.cpu_embeddings,
-            cpu_head: self.config.cpu_head,
-            stream_head: self.config.stream_head,
-            moe_active_streaming: self.config.moe_active_streaming,
-            io_threads: self.config.io_threads,
-            expert_cache_bytes: self.config.expert_cache_bytes,
-            enable_ngram_speculation: self.config.enable_ngram_speculation,
-            max_draft_tokens: self.config.max_draft_tokens,
-            max_queued_requests: self.config.max_queued_requests,
+            n_ctx: cfg.n_ctx,
+            n_batch: cfg.n_batch,
+            n_threads: cfg.n_threads,
+            resident_layers: cfg.resident_layers,
+            vram_budget_bytes: cfg.vram_budget_bytes,
+            vram_budget_auto: cfg.vram_budget_auto,
+            kv_cache_type: kv_cache_type_to_str(cfg.kv_cache_type).to_string(),
+            use_gpu: cfg.use_gpu,
+            allow_slow: cfg.allow_slow,
+            prefer_direct_io: cfg.prefer_direct_io,
+            cpu_embeddings: cfg.cpu_embeddings,
+            cpu_head: cfg.cpu_head,
+            stream_head: cfg.stream_head,
+            moe_active_streaming: cfg.moe_active_streaming,
+            io_threads: cfg.io_threads,
+            expert_cache_bytes: cfg.expert_cache_bytes,
+            enable_ngram_speculation: cfg.enable_ngram_speculation,
+            max_draft_tokens: cfg.max_draft_tokens,
+            max_queued_requests: cfg.max_queued_requests,
             worker_token: token,
         };
         Ok((spec, generation))
@@ -348,10 +406,14 @@ impl WorkerCoordinator {
             if existing.is_alive() && existing.registry_generation == current_gen {
                 return Ok((existing.addr, existing.token.clone()));
             }
-            stop_worker_locked(guard, &self.loaded).await;
+            stop_worker_locked(guard, &self.loaded, &self.activity.worker_pid).await;
         }
 
         let worker = self.spawn_worker().await?;
+        self.worker_requests_synced.store(0, Ordering::Release);
+        self.activity
+            .worker_pid
+            .store(worker.pid().unwrap_or(0), Ordering::Release);
         self.loaded.store(true, Ordering::SeqCst);
         let running = guard.insert(worker);
         Ok((running.addr, running.token.clone()))
@@ -468,19 +530,25 @@ impl WorkerCoordinator {
 pub(crate) async fn stop_worker_locked(
     guard: &mut OwnedMutexGuard<Option<RunningWorker>>,
     loaded: &AtomicBool,
+    worker_pid: &AtomicU32,
 ) -> bool {
-    struct ClearLoadedOnDrop<'a>(&'a AtomicBool);
-    impl Drop for ClearLoadedOnDrop<'_> {
+    struct ClearWorkerStateOnDrop<'a> {
+        loaded: &'a AtomicBool,
+        worker_pid: &'a AtomicU32,
+    }
+    impl Drop for ClearWorkerStateOnDrop<'_> {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            self.worker_pid.store(0, Ordering::Release);
+            self.loaded.store(false, Ordering::SeqCst);
         }
     }
 
     let Some(worker) = guard.take() else {
+        worker_pid.store(0, Ordering::Release);
         loaded.store(false, Ordering::SeqCst);
         return false;
     };
-    let _clear_guard = ClearLoadedOnDrop(loaded);
+    let _clear_guard = ClearWorkerStateOnDrop { loaded, worker_pid };
     let pid = worker.pid();
     worker.stop().await;
     tracing::debug!(?pid, "reaped isolated layerstream GPU worker");

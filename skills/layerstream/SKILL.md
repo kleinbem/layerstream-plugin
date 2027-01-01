@@ -16,7 +16,7 @@ Out-of-core GGUF layer-streaming inference provider (`endpoint:inference/openai_
 
 ## Standard Operator Workflow
 
-1. **Check host & models:** Run `layerstream check` (plugin op: `check`) or `status` to verify GPU VRAM/UMA, NVMe `O_DIRECT` throughput, active worker PID, residency state, and registered models.
+1. **Check host & models:** Run `layerstream check --model <spec>` (or plugin op `check`) to verify GPU VRAM/UMA, NVMe `O_DIRECT` throughput, and per-model streaming verdicts. Use plugin op `status` (or `GET /health` / `GET /metrics`) to inspect live worker PID, residency state, and recent telemetry.
 2. **Recommend & inspect a GGUF:**
    - Query a Hugging Face repo: `layerstream recommend <org/repo> --json` (op: `recommend`).
    - Inspect a specific file without downloading: `layerstream inspect hf://<org/repo>:<file.gguf> --json` (op: `inspect`).
@@ -30,7 +30,7 @@ Out-of-core GGUF layer-streaming inference provider (`endpoint:inference/openai_
 | Task | Plugin op (`mesh-llm plugins call layerstream <op>`) | CLI / HTTP equivalent |
 | --- | --- | --- |
 | Live status & telemetry | `status` | `GET /health`, `GET /metrics` |
-| Hardware & model preflight | `check` | `layerstream check` |
+| Hardware & model preflight | `check` | `layerstream check --model <spec>` |
 | Immediate 0 MB VRAM eviction | `unload` | `POST /v1/unload` |
 | Zero-download GGUF inspection | `inspect` | `layerstream inspect <spec> --json` |
 | HF quant recommendation | `recommend` | `layerstream recommend <repo> --json` |

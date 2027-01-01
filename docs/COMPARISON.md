@@ -29,7 +29,7 @@ LayerStream is an out-of-core GGUF layer-streaming inference engine and native M
 Studying `llama-server`, `llama-swap`, Ollama, LM Studio, and `Mesh-LLM/distill-plugin` highlighted high-value operator ergonomics now built into LayerStream:
 
 - **Svelte 5 Mesh-LLM Web UI (`web-ui/` → `bundle/register-mesh-plugin-ui.js`):** Primary console page with live residency/VRAM cards, registered model list with one-click unload to 0 MB VRAM, interactive HF Quant Advisor & GGUF Inspector, Local Cache Manager, Storage Tuning panel, and live Settings section under Mesh-LLM Integrations.
-- **Prometheus `/metrics` endpoint:** Standard scrapeable metrics (`layerstream_model_loaded`, `layerstream_models_registered`, `layerstream_requests_total`, `layerstream_last_decode_tok_s`, `layerstream_last_prompt_tok_s`, `layerstream_last_io_mib_s`, `layerstream_resident_layers`, `layerstream_total_layers`, `layerstream_worker_isolated`) matching `llama-server` / vLLM observability workflows.
+- **Prometheus `/metrics` endpoint:** Standard scrapeable metrics (`layerstream_model_loaded`, `layerstream_models_registered`, `layerstream_requests_total`, `layerstream_last_decode_tok_s`, `layerstream_last_io_mib_s`, `layerstream_resident_layers`, `layerstream_total_layers`, `layerstream_worker_isolated`) matching `llama-server` / vLLM observability workflows.
 - **Local GGUF Cache Manager (`cache_list` / `cache_delete`):** Ollama/LM Studio-style visibility into cached GGUFs and disk usage with safe, containment-checked deletion.
 - **Live host status (`plugin_status.v1`) & runtime config schema:** Zero-TOML configuration editing and live idle/loaded/downloading visibility inside the Mesh-LLM host console.
 

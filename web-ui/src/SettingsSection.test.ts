@@ -130,4 +130,34 @@ describe("SettingsSection", () => {
     expect(mutations).toHaveLength(0);
     expect(toasts.some((t) => t.tone === "error" && t.title === "Invalid VRAM budget")).toBe(true);
   });
+
+  it("retains text drafts when save fails while reverting auto-saved toggles", async () => {
+    const { host } = makeSettingsHost({
+      cache_dir: "/old/cache",
+      low_vram: false,
+    });
+    (host.config.requestMutation as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("permission denied"),
+    );
+
+    render(SettingsSection, { props: { host, section: SECTION } });
+
+    const cacheInput = screen.getByLabelText(/Hugging Face GGUF Cache Directory/);
+    await fireEvent.input(cacheInput, { target: { value: "/new/cache/path" } });
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await fireEvent.click(saveButtons[saveButtons.length - 1]!);
+
+    await waitFor(() => {
+      expect(host.notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ tone: "error", title: "Failed updating setting" }),
+      );
+    });
+    expect(cacheInput).toHaveValue("/new/cache/path");
+
+    const toggle = screen.getByLabelText(/Enable low-VRAM edge preset/);
+    await fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(toggle).not.toBeChecked();
+    });
+  });
 });

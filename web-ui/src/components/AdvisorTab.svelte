@@ -33,8 +33,8 @@
 
   let repoInput = $state("");
   let revisionInput = $state("");
-  let freeVramInput = $state("");
-  let nvmeSpeedInput = $state("");
+  let freeVramInput = $state<number | null>(null);
+  let nvmeSpeedInput = $state<number | null>(null);
   let noDraft = $state(false);
   let inspectInput = $state("");
 
@@ -53,13 +53,19 @@
     event.preventDefault();
     const repo = repoInput.trim();
     if (!repo) return;
-    const freeRam = freeVramInput.trim() ? Number(freeVramInput) : undefined;
-    const nvme = nvmeSpeedInput.trim() ? Number(nvmeSpeedInput) : undefined;
+    const freeRam =
+      typeof freeVramInput === "number" && Number.isFinite(freeVramInput)
+        ? freeVramInput
+        : undefined;
+    const nvme =
+      typeof nvmeSpeedInput === "number" && Number.isFinite(nvmeSpeedInput)
+        ? nvmeSpeedInput
+        : undefined;
     onRecommend({
       repo,
       revision: revisionInput.trim() || undefined,
-      free_ram_gb: freeRam !== undefined && Number.isFinite(freeRam) ? freeRam : undefined,
-      nvme_mib_s: nvme !== undefined && Number.isFinite(nvme) ? nvme : undefined,
+      free_ram_gb: freeRam,
+      nvme_mib_s: nvme,
       no_draft: noDraft,
     });
   }
@@ -117,7 +123,7 @@
           <input
             type="number"
             min="0.5"
-            step="0.5"
+            step="any"
             placeholder="auto probe"
             bind:value={freeVramInput}
           />
@@ -127,7 +133,7 @@
           <input
             type="number"
             min="10"
-            step="50"
+            step="any"
             placeholder="auto probe"
             bind:value={nvmeSpeedInput}
           />
@@ -213,7 +219,11 @@
                       onclick={() =>
                         onCopySnippet(
                           "Mesh [[models]] snippet",
-                          buildMeshModelSnippet(recommendation.repo_id, rec),
+                          buildMeshModelSnippet(
+                            recommendation.repo_id,
+                            recommendation.revision,
+                            rec,
+                          ),
                         )}
                     >
                       Copy TOML

@@ -32,46 +32,47 @@ function stripCssComments(cssText) {
   return cssText.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\r\n]/g, " "));
 }
 
+function lineNumberAt(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
 export function auditStyleBlock(filePath, cssText) {
   const violations = [];
-  const lines = stripCssComments(cssText).split(/\r?\n/);
+  const stripped = stripCssComments(cssText);
+  const lines = stripped.split(/\r?\n/);
 
   lines.forEach((rawLine, idx) => {
     const line = rawLine.trim();
     if (!line) return;
-    const loc = `${filePath}:${idx + 1}`;
-
     if (LITERAL_COLOR_RE.test(line)) {
-      violations.push(`${loc}: literal color in component CSS (use var(--ls-*)): ${line}`);
-    }
-
-    for (const match of line.matchAll(/(?:^|[{;])\s*font-size\s*:\s*([^;}]+)/g)) {
-      const val = match[1].trim();
-      if (!ALLOWED_FONT_SIZES.has(val)) {
-        violations.push(
-          `${loc}: font-size '${val}' is outside the allowed scale (${[...ALLOWED_FONT_SIZES].join(", ")})`,
-        );
-      }
-    }
-
-    for (const match of line.matchAll(/(?:^|[{;])\s*font-weight\s*:\s*([^;}]+)/g)) {
-      const val = match[1].trim();
-      if (!ALLOWED_FONT_WEIGHTS.has(val)) {
-        violations.push(
-          `${loc}: font-weight '${val}' must use the standard weight (${[...ALLOWED_FONT_WEIGHTS].join(", ")})`,
-        );
-      }
-    }
-
-    for (const match of line.matchAll(/(?:^|[{;])\s*border-radius\s*:\s*([^;}]+)/g)) {
-      const val = match[1].trim();
-      if (!ALLOWED_RADII.has(val)) {
-        violations.push(
-          `${loc}: border-radius '${val}' must use a theme token (${[...ALLOWED_RADII].join(", ")})`,
-        );
-      }
+      violations.push(`${filePath}:${idx + 1}: literal color in component CSS (use var(--ls-*)): ${line}`);
     }
   });
+
+  // Scan complete CSS declarations across line breaks so multiline values cannot bypass checks.
+  const declRe = /(?:^|[{;])\s*(font-size|font-weight|border-radius)\s*:\s*([^;{}]+)/g;
+  for (const match of stripped.matchAll(declRe)) {
+    const prop = match[1];
+    const val = match[2].replace(/\s+/g, " ").trim();
+    const loc = `${filePath}:${lineNumberAt(stripped, match.index ?? 0)}`;
+    if (prop === "font-size" && !ALLOWED_FONT_SIZES.has(val)) {
+      violations.push(
+        `${loc}: font-size '${val}' is outside the allowed scale (${[...ALLOWED_FONT_SIZES].join(", ")})`,
+      );
+    } else if (prop === "font-weight" && !ALLOWED_FONT_WEIGHTS.has(val)) {
+      violations.push(
+        `${loc}: font-weight '${val}' must use the standard weight (${[...ALLOWED_FONT_WEIGHTS].join(", ")})`,
+      );
+    } else if (prop === "border-radius" && !ALLOWED_RADII.has(val)) {
+      violations.push(
+        `${loc}: border-radius '${val}' must use a theme token (${[...ALLOWED_RADII].join(", ")})`,
+      );
+    }
+  }
 
   return violations;
 }

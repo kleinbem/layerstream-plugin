@@ -34,11 +34,18 @@ describe("api formatting & status helpers", () => {
 
   it("maps preflight and quant verdicts cleanly", () => {
     expect(checkVerdictLabel("resident_vram")).toBe("Fits in VRAM");
+    expect(checkVerdictLabel("probe_failed")).toBe("Probe Failed");
     expect(checkVerdictTone("resident_vram")).toBe("good");
     expect(checkVerdictTone("ok")).toBe("good");
     expect(checkVerdictTone("no_direct_io")).toBe("warn");
     expect(checkVerdictTone("slow_storage")).toBe("bad");
+    expect(checkVerdictTone("probe_failed")).toBe("bad");
 
+    expect(quantVerdictTone("RESIDENT")).toBe("good");
+    expect(quantVerdictTone("GOOD")).toBe("good");
+    expect(quantVerdictTone("SLOW")).toBe("warn");
+    expect(quantVerdictTone("VERY_SLOW")).toBe("bad");
+    expect(quantVerdictTone("TOO_SLOW_DISK")).toBe("bad");
     expect(quantVerdictTone("Hybrid Stream")).toBe("good");
     expect(quantVerdictTone("Heavy Stream")).toBe("warn");
     expect(quantVerdictTone("Too Slow")).toBe("bad");
@@ -65,11 +72,24 @@ describe("api formatting & status helpers", () => {
       "http://127.0.0.1:41234/metrics",
     );
     const rec = rustContracts.recommend.candidates[0]!;
-    const snippet = buildMeshModelSnippet(rustContracts.recommend.repo_id, rec);
+    const snippet = buildMeshModelSnippet(
+      rustContracts.recommend.repo_id,
+      rustContracts.recommend.revision,
+      rec,
+    );
     expect(snippet).toContain("[[models]]");
     expect(snippet).toContain(`model = "${rustContracts.recommend.repo_id}"`);
     expect(snippet).toContain('provider = "layerstream"');
     expect(snippet).toContain(`variant = "${rec.candidate.primary_file}"`);
+    expect(snippet).not.toContain("[models.source]");
+
+    const pinnedSnippet = buildMeshModelSnippet(
+      rustContracts.recommend.repo_id,
+      "review-branch",
+      rec,
+    );
+    expect(pinnedSnippet).toContain("[models.source]");
+    expect(pinnedSnippet).toContain('revision = "review-branch"');
   });
 
   it("extracts error messages from Error, object, and string inputs", () => {

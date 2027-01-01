@@ -123,14 +123,16 @@
     }
   }
 
-  async function loadCache(): Promise<void> {
+  async function loadCache(): Promise<boolean> {
     try {
       const res = await callTool<CacheListResponse>(host, "cache_list", {});
       if (mounted) cache = res;
+      return true;
     } catch (err: unknown) {
       if (mounted) {
         notifyFeedback("bad", "Cache list failed", errorMessage(err));
       }
+      return false;
     }
   }
 
@@ -221,8 +223,32 @@
       const res = await callTool<CacheDeleteResponse>(host, "cache_delete", {
         relative_path: relativePath,
       });
-      await loadCache();
-      notifyFeedback("good", "Deleted cached model", `${res.deleted} (${formatGiB(res.freed_gib)} freed)`);
+      if (mounted && cache) {
+        const remaining = cache.entries.filter((e) => e.relative_path !== relativePath);
+        const totalBytes = remaining.reduce((sum, e) => sum + e.size_bytes, 0);
+        cache = {
+          ...cache,
+          entry_count: remaining.length,
+          total_bytes: totalBytes,
+          total_gib: totalBytes / (1024 * 1024 * 1024),
+          entries: remaining,
+        };
+      }
+      const refreshed = await loadCache();
+      if (!mounted) return;
+      if (refreshed) {
+        notifyFeedback(
+          "good",
+          "Deleted cached model",
+          `${res.deleted} (${formatGiB(res.freed_gib)} freed)`,
+        );
+      } else {
+        notifyFeedback(
+          "warn",
+          "Deleted cached model (refresh failed)",
+          `${res.deleted} (${formatGiB(res.freed_gib)} freed) — inventory may be stale`,
+        );
+      }
     });
   }
 
