@@ -121,6 +121,135 @@ pub(crate) fn apply_thinking_prefill(mut prompt: String, disable_thinking: bool)
     prompt
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolChoicePolicy {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+fn tool_def_name(tool: &Value) -> Option<&str> {
+    tool.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_tool_choice(
+    tool_choice: Option<&Value>,
+    tools: Option<&[Value]>,
+) -> std::result::Result<ToolChoicePolicy, String> {
+    match tool_choice {
+        None => Ok(ToolChoicePolicy::Auto),
+        Some(Value::String(s)) if s == "auto" => Ok(ToolChoicePolicy::Auto),
+        Some(Value::String(s)) if s == "none" => Ok(ToolChoicePolicy::None),
+        Some(Value::String(s)) if s == "required" => {
+            if tools.is_none_or(<[Value]>::is_empty) {
+                return Err(
+                    "tool_choice \"required\" requires at least one tool in `tools`".to_string(),
+                );
+            }
+            Ok(ToolChoicePolicy::Required)
+        }
+        Some(Value::Object(map)) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            let name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (kind, name) {
+                (Some("function"), Some(fn_name)) => {
+                    let exists = tools
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|t| tool_def_name(t) == Some(fn_name));
+                    if !exists {
+                        return Err(format!(
+                            "tool_choice function '{fn_name}' is not present in `tools`"
+                        ));
+                    }
+                    Ok(ToolChoicePolicy::Named(fn_name.to_string()))
+                }
+                _ => Err(format!(
+                    "unsupported tool_choice {}; expected \"auto\", \"none\", \"required\", or {{\"type\": \"function\", \"function\": {{\"name\": \"...\"}}}}",
+                    Value::Object(map.clone())
+                )),
+            }
+        }
+        Some(other) => Err(format!(
+            "unsupported tool_choice {other}; expected \"auto\", \"none\", \"required\", or {{\"type\": \"function\", \"function\": {{\"name\": \"...\"}}}}"
+        )),
+    }
+}
+
+impl ToolChoicePolicy {
+    fn allows_tool_call(&self, name: &str) -> bool {
+        match self {
+            Self::Auto | Self::Required => true,
+            Self::None => false,
+            Self::Named(expected) => expected == name,
+        }
+    }
+
+    fn inject_into_messages(&self, messages: &mut Vec<ChatMessage>, tools: Option<&[Value]>) {
+        let Some(tools) = tools.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        match self {
+            Self::None => {}
+            Self::Auto => inject_tools_into_messages(messages, tools),
+            Self::Required => {
+                inject_tools_into_messages(messages, tools);
+                if let Some(sys) = messages.first_mut()
+                    && sys.role == "system"
+                {
+                    sys.content
+                        .push_str("\nYou must call one of the provided tools.");
+                }
+            }
+            Self::Named(target) => {
+                let focused: Vec<Value> = tools
+                    .iter()
+                    .filter(|t| tool_def_name(t) == Some(target.as_str()))
+                    .cloned()
+                    .collect();
+                inject_tools_into_messages(
+                    messages,
+                    if focused.is_empty() { tools } else { &focused },
+                );
+                if let Some(sys) = messages.first_mut()
+                    && sys.role == "system"
+                {
+                    sys.content
+                        .push_str(&format!("\nYou must call the `{target}` tool."));
+                }
+            }
+        }
+    }
+
+    fn filter_stream_deltas(&self, deltas: Vec<StreamDelta>) -> Vec<StreamDelta> {
+        match self {
+            Self::Auto | Self::Required => deltas,
+            Self::None => deltas
+                .into_iter()
+                .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
+                .collect(),
+            Self::Named(expected) => deltas
+                .into_iter()
+                .filter(|d| match d {
+                    StreamDelta::ToolCall { name, .. } => name == expected,
+                    _ => true,
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(crate) async fn chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
@@ -130,18 +259,10 @@ pub(crate) async fn chat_completions(
         Err(resp) => return *resp,
     };
 
-    let allow_tool_calls = match &req.tool_choice {
-        None => true,
-        Some(Value::String(s)) if s == "auto" => true,
-        Some(Value::String(s)) if s == "none" => false,
-        Some(other) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "unsupported tool_choice {other}; only \"auto\" and \"none\" are supported"
-                ),
-            );
-        }
+    let tool_choice_policy = match parse_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref())
+    {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
 
     let sample = LsSampleParams {
@@ -183,9 +304,7 @@ pub(crate) async fn chat_completions(
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
 
-    if allow_tool_calls && let Some(tools) = &req.tools {
-        inject_tools_into_messages(&mut messages, tools);
-    }
+    tool_choice_policy.inject_into_messages(&mut messages, req.tools.as_deref());
 
     let effective_ctx = if state.config.n_ctx == 0 {
         2048
@@ -309,6 +428,7 @@ pub(crate) async fn chat_completions(
 
                 let t0 = std::time::Instant::now();
                 let mut tag_parser = StreamTagParser::new();
+                let mut emitted_tool_call = false;
                 let res = pair.target.generate_stream_with_cancel(
                     &prompt,
                     &opts,
@@ -328,23 +448,15 @@ pub(crate) async fn chat_completions(
                                 &cancel_worker,
                                 &mut shutdown_rx,
                             )
-                        } else if allow_tool_calls {
-                            let deltas = tag_parser.push(piece);
-                            emit_stream_deltas(
-                                deltas,
-                                &req_id_bg,
-                                created,
-                                &model_bg,
-                                &tx_stream,
-                                &cancel_worker,
-                                &mut shutdown_rx,
-                            )
                         } else {
-                            let deltas: Vec<_> = tag_parser
-                                .push(piece)
-                                .into_iter()
-                                .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
-                                .collect();
+                            let deltas =
+                                tool_choice_policy.filter_stream_deltas(tag_parser.push(piece));
+                            if deltas
+                                .iter()
+                                .any(|d| matches!(d, StreamDelta::ToolCall { .. }))
+                            {
+                                emitted_tool_call = true;
+                            }
                             emit_stream_deltas(
                                 deltas,
                                 &req_id_bg,
@@ -370,15 +482,14 @@ pub(crate) async fn chat_completions(
                                 &pair.target,
                             );
                             let flushed_ok = if !expects_json {
-                                let flushed: Vec<_> = if allow_tool_calls {
-                                    tag_parser.flush()
-                                } else {
-                                    tag_parser
-                                        .flush()
-                                        .into_iter()
-                                        .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
-                                        .collect()
-                                };
+                                let flushed =
+                                    tool_choice_policy.filter_stream_deltas(tag_parser.flush());
+                                if flushed
+                                    .iter()
+                                    .any(|d| matches!(d, StreamDelta::ToolCall { .. }))
+                                {
+                                    emitted_tool_call = true;
+                                }
                                 emit_stream_deltas(
                                     flushed,
                                     &req_id_bg,
@@ -394,10 +505,7 @@ pub(crate) async fn chat_completions(
                             if !flushed_ok {
                                 false
                             } else {
-                                let finish_reason = if !expects_json
-                                    && allow_tool_calls
-                                    && tag_parser.has_tool_calls()
-                                {
+                                let finish_reason = if !expects_json && emitted_tool_call {
                                     "tool_calls".to_string()
                                 } else {
                                     summary.finish_reason
@@ -525,11 +633,11 @@ pub(crate) async fn chat_completions(
             } else {
                 parse_assistant_output(&raw_output)
             };
-            let tool_calls = if allow_tool_calls {
-                parsed.tool_calls
-            } else {
-                Vec::new()
-            };
+            let tool_calls: Vec<_> = parsed
+                .tool_calls
+                .into_iter()
+                .filter(|tc| tool_choice_policy.allows_tool_call(&tc.function.name))
+                .collect();
             let finish_reason = if !tool_calls.is_empty() {
                 "tool_calls".to_string()
             } else {
@@ -584,9 +692,13 @@ pub(crate) async fn chat_completions(
 
 #[cfg(test)]
 mod tests {
+    use layerstream_core::ChatMessage;
     use serde_json::{Map, Value, json};
 
-    use super::{apply_thinking_prefill, resolve_disable_thinking};
+    use super::{
+        StreamDelta, ToolChoicePolicy, apply_thinking_prefill, parse_tool_choice,
+        resolve_disable_thinking,
+    };
 
     #[test]
     fn resolve_disable_thinking_honors_precedence_and_validates_inputs() {
@@ -618,5 +730,79 @@ mod tests {
         let disabled = apply_thinking_prefill(base, true);
         assert!(disabled.ends_with("<think>\n\n</think>\n"));
         assert_eq!(apply_thinking_prefill(disabled.clone(), true), disabled);
+    }
+
+    #[test]
+    fn parse_tool_choice_supports_required_and_named_function_strictly() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "get_weather", "parameters": {}}}),
+            json!({"type": "function", "function": {"name": "search_docs", "parameters": {}}}),
+        ];
+
+        assert_eq!(
+            parse_tool_choice(None, Some(&tools)).unwrap(),
+            ToolChoicePolicy::Auto
+        );
+        assert_eq!(
+            parse_tool_choice(Some(&json!("auto")), Some(&tools)).unwrap(),
+            ToolChoicePolicy::Auto
+        );
+        assert_eq!(
+            parse_tool_choice(Some(&json!("none")), Some(&tools)).unwrap(),
+            ToolChoicePolicy::None
+        );
+        assert_eq!(
+            parse_tool_choice(Some(&json!("required")), Some(&tools)).unwrap(),
+            ToolChoicePolicy::Required
+        );
+        assert!(parse_tool_choice(Some(&json!("required")), None).is_err());
+        assert!(parse_tool_choice(Some(&json!("required")), Some(&[])).is_err());
+
+        let named = json!({"type": "function", "function": {"name": "get_weather"}});
+        let policy = parse_tool_choice(Some(&named), Some(&tools)).unwrap();
+        assert_eq!(policy, ToolChoicePolicy::Named("get_weather".to_string()));
+        assert!(policy.allows_tool_call("get_weather"));
+        assert!(!policy.allows_tool_call("search_docs"));
+
+        // Unknown function name or invalid object shapes fail closed.
+        let missing = json!({"type": "function", "function": {"name": "not_defined"}});
+        assert!(parse_tool_choice(Some(&missing), Some(&tools)).is_err());
+        assert!(parse_tool_choice(Some(&json!({"type": "custom"})), Some(&tools)).is_err());
+        assert!(parse_tool_choice(Some(&json!("bogus")), Some(&tools)).is_err());
+
+        // Named policy focuses the system prompt and filters mismatched tool deltas.
+        let mut msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "weather?".to_string(),
+        }];
+        policy.inject_into_messages(&mut msgs, Some(&tools));
+        assert_eq!(msgs[0].role, "system");
+        assert!(msgs[0].content.contains("get_weather"));
+        assert!(!msgs[0].content.contains("search_docs"));
+        assert!(
+            msgs[0]
+                .content
+                .contains("You must call the `get_weather` tool.")
+        );
+
+        let filtered = policy.filter_stream_deltas(vec![
+            StreamDelta::Content("hi".to_string()),
+            StreamDelta::ToolCall {
+                index: 0,
+                id: "call_1".to_string(),
+                name: "search_docs".to_string(),
+                arguments: "{}".to_string(),
+            },
+            StreamDelta::ToolCall {
+                index: 1,
+                id: "call_2".to_string(),
+                name: "get_weather".to_string(),
+                arguments: "{}".to_string(),
+            },
+        ]);
+        assert_eq!(filtered.len(), 2);
+        assert!(
+            matches!(filtered[1], StreamDelta::ToolCall { ref name, .. } if name == "get_weather")
+        );
     }
 }

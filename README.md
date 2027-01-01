@@ -132,9 +132,9 @@ url = "http://127.0.0.1:8080/v1"
 
 Attach mode registers the endpoint as non-managed and never starts or stops the upstream server.
 
-### OpenAI Thinking / Reasoning Controls
+### OpenAI Thinking & Tool-Choice Controls
 
-On thinking GGUF models (Qwen3, DeepSeek-R1, QwQ), `/v1/chat/completions` accepts `enable_thinking: false`, `chat_template_kwargs: { "enable_thinking": false }` (the form Mesh-LLM forwards), or `reasoning_effort: "none"` to emit direct assistant content without spending tokens on `<think>` blocks.
+On thinking GGUF models (Qwen3, DeepSeek-R1, QwQ), `/v1/chat/completions` accepts `enable_thinking: false`, `chat_template_kwargs: { "enable_thinking": false }` (the form Mesh-LLM forwards), or `reasoning_effort: "none"` to emit direct assistant content without spending tokens on `<think>` blocks. For OpenAI function calling, `tool_choice` supports `"auto"`, `"none"`, `"required"`, and named `{"type": "function", "function": {"name": "..."}}` (validating that matching tool definitions exist in `tools` and filtering emitted tool calls accordingly).
 
 ## Standalone CLI Mode (No Mesh-LLM Required)
 

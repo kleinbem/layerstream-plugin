@@ -538,9 +538,48 @@ async fn server_chat_text_streaming_unload_errors_and_graceful_serve() {
     assert!(text_sse_str.contains("text_completion"));
     assert!(text_sse_str.contains("[DONE]"));
 
-    // 4. Error branches: unsupported tool_choice, invalid temperature, invalid response_format.
+    // 4. Strict tool_choice ("required" and named function) succeeds when matching tools exist
+    //    and rejects missing/unknown tools, invalid temperature, and invalid response_format.
+    for valid_tc in [
+        json!({
+            "model": "tiny",
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+            "tool_choice": "required",
+            "max_tokens": 4
+        }),
+        json!({
+            "model": "tiny",
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+            "tool_choice": {"type": "function", "function": {"name": "ping"}},
+            "max_tokens": 4
+        }),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_tc.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
     for bad in [
         json!({"model": "tiny", "messages": [{"role": "user", "content": "a"}], "tool_choice": "required"}),
+        json!({
+            "model": "tiny",
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        }),
+        json!({"model": "tiny", "messages": [{"role": "user", "content": "a"}], "tool_choice": "bogus"}),
         json!({"model": "tiny", "messages": [{"role": "user", "content": "a"}], "temperature": -1.0}),
         json!({"model": "tiny", "messages": [{"role": "user", "content": "a"}], "response_format": {"type": "bogus"}}),
     ] {
