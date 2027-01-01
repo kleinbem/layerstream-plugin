@@ -825,13 +825,26 @@ jobs:
               --clobber \
               artifacts/SHA256SUMS
           else
+            tag_ver="${TAG_NAME#v}"
+            notes_args=(--generate-notes)
+            if gh api "repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${GITHUB_SHA}" \
+              -H 'Accept: application/vnd.github.raw' > CHANGELOG.md 2>/dev/null; then
+              awk -v ver="$tag_ver" '
+                index($0, "## [" ver "]") == 1 { found = 1; next }
+                found && index($0, "## [") == 1 { exit }
+                found { print }
+              ' CHANGELOG.md > release-notes.md
+              if [ -n "$(tr -d '[:space:]' < release-notes.md)" ]; then
+                notes_args=(--notes-file release-notes.md --generate-notes)
+              fi
+            fi
             gh release create "$TAG_NAME" \
               --repo "${GITHUB_REPOSITORY}" \
               --target "$GITHUB_SHA" \
               --title "$TAG_NAME" \
               "${binary_assets[@]}" \
               artifacts/SHA256SUMS \
-              --generate-notes
+              "${notes_args[@]}"
           fi
 
   publish-pypi:
