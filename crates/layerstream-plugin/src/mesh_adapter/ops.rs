@@ -796,11 +796,21 @@ async fn run_loopback_smoke_test(
         anyhow::bail!("HTTP {}: {msg}", status_code.as_u16());
     }
 
-    let reply = parsed
+    let content = parsed
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let reasoning = parsed
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply = if !content.is_empty() {
+        content.to_string()
+    } else if !reasoning.is_empty() {
+        format!("[reasoning] {reasoning}")
+    } else {
+        String::new()
+    };
     let finish_reason = parsed
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
