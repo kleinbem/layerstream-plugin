@@ -66,7 +66,9 @@ def _gguf_u32(val: int) -> bytes:
     return struct.pack("<I", val)
 
 
-def test_export_hf_dataset_normalizes_without_fabricated_versions(tmp_path: Path) -> None:
+def test_export_hf_dataset_normalizes_without_fabricated_versions(
+    tmp_path: Path,
+) -> None:
     out_dir = tmp_path / "hf-dataset"
     proc = subprocess.run(  # noqa: S603 — repo-local test invocation
         [
@@ -180,7 +182,9 @@ def test_sync_hf_dry_run_generates_dataset_and_plans_upload(tmp_path: Path) -> N
     assert (tmp_path / "hf-dataset/data/benchmarks.json").is_file()
 
 
-def test_hf_estimator_gguf_header_parser_and_hf_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hf_estimator_gguf_header_parser_and_hf_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
 
     raw = _build_synthetic_gguf(
@@ -232,7 +236,9 @@ def test_hf_estimator_gguf_header_parser_and_hf_headers(monkeypatch: pytest.Monk
     assert meta_arr["expert_used_count"] == 8
 
 
-def test_hf_estimator_recommender_and_mocked_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hf_estimator_recommender_and_mocked_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     est = _load_module("layerstream_hf_estimator_test", BENCHMARKS_DIR / "hf_estimator.py")
 
     rec = est.recommend_edge_model(8.0, "coding")
@@ -295,7 +301,11 @@ def test_hf_estimator_recommender_and_mocked_fit(monkeypatch: pytest.MonkeyPatch
         patch.object(
             est,
             "_probe_remote_gguf_header",
-            return_value={"architecture": "qwen3", "block_count": 36, "context_length": 40960},
+            return_value={
+                "architecture": "qwen3",
+                "block_count": 36,
+                "context_length": 40960,
+            },
         ),
     ):
         md = est.estimate_hf_gguf_fit("kleinbem/Qwen3-4B-Edge-GGUF", 8.0, 1500.0)
@@ -402,7 +412,9 @@ def test_bench_colibri_tree_rss_and_group_termination(tmp_path: Path) -> None:
     assert out_s == ""
 
 
-def test_hf_compare_dry_manifest_isolation_baseline_label_and_sse_errors(tmp_path: Path) -> None:
+def test_hf_compare_dry_manifest_isolation_baseline_label_and_sse_errors(
+    tmp_path: Path,
+) -> None:
     bash_bin = shutil.which("bash")
     assert bash_bin is not None
     work = tmp_path / "hf-work"
@@ -586,7 +598,9 @@ def test_mcp_server_benchmark_queries(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mcp.build_app() is not None
 
 
-def test_export_hf_dataset_rejects_missing_results_dir_without_overwriting(tmp_path: Path) -> None:
+def test_export_hf_dataset_rejects_missing_results_dir_without_overwriting(
+    tmp_path: Path,
+) -> None:
     out_dir = tmp_path / "hf-dataset"
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True)
@@ -611,7 +625,9 @@ def test_export_hf_dataset_rejects_missing_results_dir_without_overwriting(tmp_p
     assert json_path.read_text(encoding="utf-8") == sentinel
 
 
-def test_export_hf_dataset_require_parquet_fails_before_writing_json(tmp_path: Path) -> None:
+def test_export_hf_dataset_require_parquet_fails_before_writing_json(
+    tmp_path: Path,
+) -> None:
     out_dir = tmp_path / "hf-dataset"
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True)
@@ -690,7 +706,9 @@ def test_bench_colibri_ina3221_voltage_current_fallback(tmp_path: Path) -> None:
     assert watts == pytest.approx(10.0)
 
 
-def test_hf_compare_dry_run_supports_relative_workdir_and_labels_simulated(tmp_path: Path) -> None:
+def test_hf_compare_dry_run_supports_relative_workdir_and_labels_simulated(
+    tmp_path: Path,
+) -> None:
     env = os.environ.copy()
     env.update(
         {
@@ -725,13 +743,16 @@ def test_hf_compare_dry_run_supports_relative_workdir_and_labels_simulated(tmp_p
     assert all(json.loads(line)["simulated"] is True for line in jsonl_lines)
 
 
-def test_bench_llama_cpp_keeps_null_decode_and_consistent_total_interval(tmp_path: Path) -> None:
+def test_bench_llama_cpp_keeps_null_decode_and_consistent_total_interval(
+    tmp_path: Path,
+) -> None:
     fake_bin = tmp_path / "fake-llama"
     fake_bin.write_text(
         "#!/usr/bin/env bash\n"
         'if [ "${FAKE_FAIL:-0}" = "1" ]; then exit 1; fi\n'
         "cat >&2 <<'EOF'\n"
         "llama_perf_context_print:        load time =   2000.00 ms\n"
+        "llama_perf_sampler_print:  sampling time =    12.00 ms /    16 runs   (    0.75 ms per token,  1333.33 tokens per second)\n"
         "llama_perf_context_print: prompt eval time =   1000.00 ms /    10 tokens (  100.00 ms per token,    10.00 tokens per second)\n"
         "llama_perf_context_print:        eval time =   3000.00 ms /    15 runs   (  200.00 ms per token,     5.00 tokens per second)\n"
         "EOF\n",
@@ -757,9 +778,10 @@ def test_bench_llama_cpp_keeps_null_decode_and_consistent_total_interval(tmp_pat
         check=True,
     )
     ok_rec = json.loads(ok_proc.stdout)[0]
+    assert ok_rec["completion_tokens"] == 16
     assert ok_rec["decode_time_s"] == pytest.approx(3.0)
     assert ok_rec["total_time_s"] == pytest.approx(4.0)
-    assert ok_rec["total_tok_per_s"] == pytest.approx(15.0 / 4.0, rel=1e-3)
+    assert ok_rec["total_tok_per_s"] == pytest.approx(16.0 / 4.0, rel=1e-3)
     assert isinstance(ok_rec["wall_time_s"], float)
 
     fail_env = os.environ.copy()

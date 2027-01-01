@@ -69,6 +69,23 @@ WORKLOADS = [
 ]
 
 TOK_S_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*tok/s", re.IGNORECASE)
+GEN_TOKENS_RE = re.compile(
+    r"(?:generated|decoded|completion)\s*(?:tokens?)?\s*[:=]\s*(\d+)"
+    r"|\b(\d+)\s+tokens?\s+(?:generated|decoded)\b"
+    r"|\((\d+)\s+tokens?\b",
+    re.IGNORECASE,
+)
+
+
+def parse_colibri_generated_tokens(output: str) -> int | None:
+    """Extract the actual generated token count reported by colibri, if present."""
+    match = GEN_TOKENS_RE.search(output)
+    if not match:
+        return None
+    for group in match.groups():
+        if group is not None:
+            return int(group)
+    return None
 
 
 def read_proc_kb(path: str, prefix: str) -> int:
@@ -297,19 +314,21 @@ def main() -> int:
         avg_w = (sum(watts) / len(watts)) if watts else None
         net_w = (max(0.0, avg_w - idle_w)) if (avg_w is not None and idle_w is not None) else None
 
+        combined_out = stderr_txt + "\n" + stdout_txt
         decode_tps = None
-        m = TOK_S_RE.search(stderr_txt + "\n" + stdout_txt)
+        m = TOK_S_RE.search(combined_out)
         if m:
             decode_tps = round(float(m.group(1)), 3)
 
+        comp_toks = parse_colibri_generated_tokens(combined_out) if status == "ok" else None
         j_per_tok = (
-            round((avg_w * elapsed) / max_toks, 2)
-            if (avg_w is not None and status == "ok")
+            round((avg_w * elapsed) / comp_toks, 2)
+            if (avg_w is not None and status == "ok" and comp_toks is not None and comp_toks > 0)
             else None
         )
         net_j_per_tok = (
-            round((net_w * elapsed) / max_toks, 2)
-            if (net_w is not None and status == "ok")
+            round((net_w * elapsed) / comp_toks, 2)
+            if (net_w is not None and status == "ok" and comp_toks is not None and comp_toks > 0)
             else None
         )
 
@@ -321,7 +340,7 @@ def main() -> int:
                 "status": status,
                 "model": args.model.name,
                 "workload": wl_id,
-                "completion_tokens": max_toks if status == "ok" else 0,
+                "completion_tokens": comp_toks,
                 "total_time_s": round(elapsed, 3),
                 "decode_tok_per_s": decode_tps,
                 "peak_rss_mib": round(peak_rss_mib, 1),

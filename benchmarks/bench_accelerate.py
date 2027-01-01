@@ -129,13 +129,15 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="HF repo id or local HF snapshot dir")
     ap.add_argument("--offload-dir", required=True)
-    ap.add_argument("--mode", default="hf_accelerate_4bit_disk")
+    ap.add_argument("--mode", default=None)
     ap.add_argument("--gpu-max-mem", default="3GiB")
     ap.add_argument("--cpu-max-mem", default="1GiB")
     ap.add_argument("--workload", default=None)
     ap.add_argument("--max-tokens", type=int, default=None)
     ap.add_argument("--no-4bit", action="store_true")
     args = ap.parse_args()
+    if args.mode is None:
+        args.mode = "hf_accelerate_fp16_disk" if args.no_4bit else "hf_accelerate_4bit_disk"
 
     Path(args.offload_dir).mkdir(parents=True, exist_ok=True)
     start_snap = mem_snapshot()
