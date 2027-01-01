@@ -57,6 +57,7 @@ mod tests {
                 n_layers: 48,
                 context_length: Some(32768),
                 total_file_bytes: 8 * 1024 * 1024 * 1024,
+                has_mtp: false,
             },
         });
         reg

@@ -7,8 +7,6 @@
     formatSpeed,
     formatUnixTime,
     metricsUrlFromEndpoint,
-    stateLabel,
-    stateTone,
     type CheckResponse,
     type StatusResponse,
   } from "../lib/api";
@@ -32,7 +30,6 @@
     onCopySnippet: (label: string, text: string) => void;
   } = $props();
 
-  const tone = $derived(status ? stateTone(status.state) : "neutral");
   const gpuUsedPct = $derived.by<number | null>(() => {
     if (!check || check.gpu_total_mib == null || check.gpu_total_mib <= 0 || check.gpu_free_mib == null) {
       return null;
@@ -45,99 +42,6 @@
 
 <div class="overview">
   {#if status}
-    <section class="cards" aria-label="LayerStream status summary">
-      <article class="card">
-        <div class="card-hdr">
-          <span class="label">Residency</span>
-          <span class={["pill", tone]}>{stateLabel(status.state)}</span>
-        </div>
-        <strong class="value">
-          {#if status.loaded}
-            GPU Worker Warm
-          {:else}
-            0 MB Idle VRAM
-          {/if}
-        </strong>
-        <span class="hint">
-          {#if status.worker_isolated}
-            Isolated worker
-            {#if status.worker_pid}
-              · PID {status.worker_pid}
-            {:else}
-              · reaped
-            {/if}
-          {:else}
-            In-process runtime
-          {/if}
-        </span>
-      </article>
-
-      <article class="card">
-        <div class="card-hdr">
-          <span class="label">Hardware Profile</span>
-          {#if status.tuned_profile_loaded}
-            <span class="pill good">Tuned</span>
-          {:else}
-            <span class="pill neutral">Auto</span>
-          {/if}
-        </div>
-        <strong class="value">{status.hardware_profile.label}</strong>
-        <span class="hint">
-          {status.hardware_profile.backend} · {status.hardware_profile.topology} · {status.hardware_profile.storage}
-        </span>
-      </article>
-
-      <article class="card">
-        <div class="card-hdr">
-          <span class="label">Last Inference</span>
-          {#if status.telemetry.last_io_mib_s > 0}
-            <span class="pill neutral">{formatSpeed(status.telemetry.last_io_mib_s)}</span>
-          {/if}
-        </div>
-        <strong class="value">
-          {#if status.telemetry.last_decode_tok_s > 0}
-            {status.telemetry.last_decode_tok_s.toFixed(1)} tok/s
-          {:else}
-            —
-          {/if}
-        </strong>
-        <span class="hint">
-          {#if status.telemetry.last_model_id}
-            {status.telemetry.last_model_id}
-            {#if status.telemetry.last_total_layers > 0}
-              · {status.telemetry.last_resident_layers}/{status.telemetry.last_total_layers} layers pinned
-            {/if}
-          {:else}
-            {status.telemetry.requests_total} request{status.telemetry.requests_total === 1 ? "" : "s"} served
-          {/if}
-        </span>
-      </article>
-
-      <article class="card">
-        <div class="card-hdr">
-          <span class="label">Models &amp; Budget</span>
-          <span class="pill neutral">KV {status.kv_cache_type}</span>
-        </div>
-        <strong class="value">
-          {status.models.length} model{status.models.length === 1 ? "" : "s"}
-        </strong>
-        <span class="hint">
-          VRAM {status.vram_budget_auto ? "auto" : formatMiB(status.vram_budget_mb)} · idle timeout {status.idle_timeout_secs}s
-        </span>
-      </article>
-    </section>
-
-    {#if status.loading_status}
-      <div class="notice warn" role="status">
-        <strong>Preparing models:</strong> {status.loading_status}
-      </div>
-    {/if}
-    {#if status.loading_error}
-      <div class="notice bad" role="alert">
-        <strong>Preparation error:</strong> {status.loading_error}
-      </div>
-    {/if}
-
     <section class="panel">
       <div class="panel-hdr">
         <div>
@@ -157,7 +61,7 @@
           </button>
           <button
             type="button"
-            class="btn primary"
+            class={["btn", status.loaded && "primary"]}
             disabled={busyOp !== null || !status.loaded}
             onclick={onUnload}
           >
@@ -200,8 +104,10 @@
                   <td class="nowrap">
                     {#if model.has_draft}
                       <span class="pill good">Draft model</span>
+                    {:else if model.has_mtp}
+                      <span class="pill good">MTP + N-gram</span>
                     {:else}
-                      <span class="pill neutral">N-gram / MTP</span>
+                      <span class="pill neutral">N-gram</span>
                     {/if}
                   </td>
                 </tr>
@@ -244,6 +150,10 @@
         </div>
       {:else if !check.use_gpu}
         <p class="sub">GPU acceleration is disabled for this session (CPU mode).</p>
+      {:else}
+        <p class="sub">
+          GPU VRAM: Not probed on this backend (integrated/UMA or driver sysfs unavailable).
+        </p>
       {/if}
 
       {#if check.models.length > 0}
@@ -355,41 +265,6 @@
     display: grid;
     gap: 14px;
   }
-  .cards {
-    display: grid;
-    gap: 10px;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  }
-  .card {
-    align-content: start;
-    background: var(--ls-panel-strong);
-    border: 1px solid var(--ls-border);
-    border-radius: var(--ls-radius-lg);
-    display: grid;
-    gap: 6px;
-    padding: 12px 14px;
-  }
-  .card-hdr {
-    align-items: center;
-    display: flex;
-    gap: 8px;
-    justify-content: space-between;
-  }
-  .label {
-    color: var(--ls-muted);
-    font-size: 0.78rem;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-  }
-  .value {
-    font-size: 1rem;
-    font-weight: 600;
-  }
-  .hint {
-    color: var(--ls-muted);
-    font-size: 0.78rem;
-  }
   .panel {
     background: var(--ls-panel);
     border: 1px solid var(--ls-border);
@@ -446,7 +321,13 @@
   }
   .btn:disabled {
     cursor: not-allowed;
-    opacity: 0.5;
+    opacity: 0.6;
+  }
+  .btn.primary:disabled {
+    background: var(--ls-panel-strong);
+    border-color: var(--ls-border);
+    color: var(--ls-muted);
+    opacity: 0.65;
   }
   .pill {
     border: 1px solid var(--ls-border);
@@ -472,20 +353,6 @@
   .pill.neutral {
     border-color: var(--ls-border);
     color: var(--ls-muted);
-  }
-  .notice {
-    border: 1px solid var(--ls-border);
-    border-radius: var(--ls-radius);
-    font-size: 0.85rem;
-    padding: 10px 12px;
-  }
-  .notice.warn {
-    border-color: var(--ls-warn);
-    color: var(--ls-warn);
-  }
-  .notice.bad {
-    border-color: var(--ls-bad);
-    color: var(--ls-bad);
   }
   .table-wrap {
     overflow-x: auto;

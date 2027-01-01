@@ -122,8 +122,14 @@ describe("LayerStreamPage", () => {
       expect(calls.some((c) => c.tool === "unload")).toBe(true);
     });
     await waitFor(() => {
-      expect(screen.getByText("Worker evicted to 0 MB VRAM")).toBeInTheDocument();
+      expect(host.notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Worker evicted to 0 MB VRAM",
+          tone: "success",
+        }),
+      );
     });
+    expect(screen.queryByText("Worker evicted to 0 MB VRAM")).not.toBeInTheDocument();
   });
 
   it("switches to Model Advisor and runs recommend + inspect", async () => {

@@ -123,6 +123,7 @@ pub(super) fn build_status_response(
             file_bytes: m.meta.total_file_bytes,
             file_gib: m.meta.total_file_bytes as f64 / BYTES_PER_GIB,
             has_draft: m.draft_path.is_some(),
+            has_mtp: m.meta.has_mtp,
         })
         .collect();
 
@@ -399,13 +400,13 @@ pub(super) fn build_operation_router(
 
                     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<RecommendResponse> {
                         let (repo_id, rev) = hf::parse_repo_and_revision(&repo, revision.as_deref())?;
-                        let free_vram_bytes = if let Some(gb) = free_ram_gb {
-                            (gb.max(0.5) * BYTES_PER_GIB) as u64
+                        let (free_vram_bytes, vram_fallback) = if let Some(gb) = free_ram_gb {
+                            ((gb.max(0.5) * BYTES_PER_GIB) as u64, false)
                         } else if let Some((free, _)) = StreamEngine::probe_gpu_memory(true) {
-                            free
+                            (free, false)
                         } else {
-                            // Graceful fallback for headless/CPU-only hosts so UI advisor stays usable.
-                            (8.0 * BYTES_PER_GIB) as u64
+                            // Graceful fallback for headless/CPU-only/iGPU hosts so UI advisor stays usable.
+                            ((8.0 * BYTES_PER_GIB) as u64, true)
                         };
                         let storage_bw = if let Some(bw) = nvme_mib_s {
                             bw.max(10.0)
@@ -435,6 +436,7 @@ pub(super) fn build_operation_router(
                             repo_id,
                             revision: rev,
                             free_vram_gib: free_vram_bytes as f64 / BYTES_PER_GIB,
+                            vram_fallback,
                             storage_mib_s: storage_bw,
                             draft_enabled: !no_draft,
                             header_peek,

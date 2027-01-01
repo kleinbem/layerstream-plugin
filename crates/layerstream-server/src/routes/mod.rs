@@ -509,6 +509,7 @@ mod tests {
                 n_layers: 48,
                 context_length: Some(32768),
                 total_file_bytes: big_bytes,
+                has_mtp: false,
             },
         };
 

@@ -33,6 +33,7 @@ export type ModelStatusEntry = {
   readonly file_bytes: number;
   readonly file_gib: number;
   readonly has_draft: boolean;
+  readonly has_mtp: boolean;
 };
 
 export type HardwareProfileSummary = {
@@ -179,6 +180,7 @@ export type RecommendResponse = {
   readonly repo_id: string;
   readonly revision: string;
   readonly free_vram_gib: number;
+  readonly vram_fallback: boolean;
   readonly storage_mib_s: number;
   readonly draft_enabled: boolean;
   readonly header_peek: string | null;
