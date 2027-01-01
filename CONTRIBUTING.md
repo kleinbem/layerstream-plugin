@@ -43,15 +43,22 @@ cargo xtask test-rust
 
 `cargo xtask preflight` verifies:
 
-- All 7 version manifests match (`Cargo.toml`, `plugin.toml`,
+- All 8 version manifests match (`Cargo.toml`, `plugin.toml`,
   `bindings/python/{Cargo.toml,pyproject.toml}`,
   `bindings/python-cuda13/pyproject.toml`,
-  `bindings/node/{Cargo.toml,package.json}`).
+  `bindings/node/{Cargo.toml,package.json}`,
+  `web-ui/package.json`).
 - The pinned `ggml-org/llama.cpp` SHA is synced across `flake.nix`,
   `flake.lock`, and `.github/workflows/*.yml`.
 - Every tracked source file stays at or below 2,000 lines (`check-loc`).
 - Rust formatting (`cargo fmt --check`), Python linting/typing (`ruff`,
   `pyright`), Node linting (`biome`), and Nix formatting (`nix fmt -- --ci`).
+
+If you touch the Mesh-LLM Web UI (`web-ui/`):
+
+```bash
+(cd web-ui && npm ci && npm run check && npm test && npm run build)
+```
 
 If you touch Python bindings or CUDA wheel packaging:
 
@@ -82,6 +89,7 @@ and [`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml)
 | Job | What it checks |
 | --- | --- |
 | `check` | Version & `llama.cpp` pin sync, 2,000 LoC cap, `rustfmt`, opt-in patch check, `clippy -D warnings`, workspace tests, `cargo doc -D warnings`, Vulkan dynamic-backends release smoke archive (`--print-package-manifest` / `plugin-manifest.json`) |
+| `Web UI (Svelte)` | `npm audit --audit-level=high`, `svelte-check`, UI token audit, Vitest suite, and `bundle/register-mesh-plugin-ui.js` rebuild parity |
 | `plugin-protocol` | Mesh-LLM v3 IPC protocol & lifecycle tests on macOS (Unix socket) and Windows (named pipe) |
 | `asan-ubsan` / `tsan` | C++20 `stream_engine.cpp` parity tests under ASan+UBSan and TSan |
 | `audit` | `cargo-audit` across all 3 `Cargo.lock` files, `cargo-deny` (`deny.toml`), `osv-scanner`, and `zizmor --offline` workflow audit |
