@@ -96,6 +96,35 @@ impl DeferredPullPlan {
         !self.models.is_empty() || self.models_dir.is_some()
     }
 
+    /// Returns a filesystem path suitable for `HardwareProfile::detect` (mount / dm-crypt
+    /// inspection) without opening or reading any GGUF file, preserving model-storage profiling
+    /// when local models are deferred for background preflight.
+    pub fn storage_probe_path(&self) -> Option<PathBuf> {
+        for spec in &self.models {
+            let raw = match spec.split_once('=') {
+                Some((_, rhs)) if !rhs.is_empty() => rhs,
+                _ => spec.as_str(),
+            };
+            if raw.starts_with("hf://") {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            if p.is_dir() {
+                return Some(p);
+            }
+            if let Some(parent) = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty() && d.exists())
+            {
+                return Some(parent.to_path_buf());
+            }
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        self.models_dir.clone()
+    }
+
     pub fn execute(&self) -> Result<ModelRegistry> {
         let mut resolved_models = Vec::with_capacity(self.models.len());
         for spec in &self.models {
@@ -282,10 +311,14 @@ impl EngineArgs {
             (plan.execute()?, None)
         };
 
+        let deferred_probe_path = deferred
+            .as_ref()
+            .and_then(DeferredPullPlan::storage_probe_path);
         let probe_path = registry
             .list()
             .first()
             .map(|m| m.path.as_path())
+            .or(deferred_probe_path.as_deref())
             .unwrap_or(cache_root.as_path());
         let hw_profile = HardwareProfile::detect(probe_path, use_gpu, false, effective_override);
         let fp = layerstream_core::hardware_fingerprint(&hw_profile);
@@ -672,6 +705,20 @@ mod tests {
         // Local models defer preflight to background preparation so host connect never blocks (#1637).
         assert!(defer_cfg.registry.is_empty());
         let deferred_local = defer_plan.expect("local model deferred for background preflight");
+        assert_eq!(
+            deferred_local.storage_probe_path().as_deref(),
+            Some(dir.as_path()),
+            "deferred local model must preserve its mount path for HardwareProfile::detect"
+        );
+        let hf_only_plan = DeferredPullPlan {
+            models: vec!["hf://org/repo:model.gguf".to_string()],
+            models_dir: None,
+            draft_model: None,
+            cache_root: dir.clone(),
+            use_gpu: false,
+            allow_slow: true,
+        };
+        assert_eq!(hf_only_plan.storage_probe_path(), None);
         assert_eq!(deferred_local.execute().expect("bg execute").len(), 1);
         run_preflight_checks(&registry, false, true, true).expect("print_report=true");
         run_preflight_checks(&registry, false, false, false).expect("print_report=false");

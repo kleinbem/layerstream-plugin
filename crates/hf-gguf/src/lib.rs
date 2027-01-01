@@ -117,6 +117,18 @@ impl HfSpec {
         Self::parse_with_explicit_revision(uri).map(|(spec, _)| spec)
     }
 
+    /// Parses `hf://org/repo:path/to/file.gguf[@revision]`,
+    /// `hf://org/repo/path/to/file.gguf[@revision]`, or
+    /// `hf://org/repo/resolve/<revision>/path/to/file.gguf`, returning `(spec, has_explicit_revision)`.
+    ///
+    /// `has_explicit_revision` is `true` whenever the URI specifies a revision via `@revision` or
+    /// `/resolve/<revision>/` (including an explicit `main`), and `false` when the default `"main"`
+    /// revision was assumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HfError::InvalidSpec`] if `uri` does not start with `hf://`, lacks a valid
+    /// `org/repo` and filename, contains invalid percent-encoding, or fails repo/path safety checks.
     pub fn parse_with_explicit_revision(uri: &str) -> Result<(Self, bool)> {
         let Some(rest) = uri.strip_prefix(HF_PREFIX) else {
             return Err(HfError::InvalidSpec(format!("not an hf:// URI: {uri}")));
