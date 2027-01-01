@@ -849,16 +849,52 @@ async fn run_loopback_smoke_test(
 
 #[cfg(test)]
 mod tests {
-    use super::{measure_downloaded_shards, parse_loopback_host_port};
+    use std::time::Duration;
+
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use layerstream_core::KvCacheType;
+    use layerstream_server::{AppState, ModelRegistry, ServerConfig};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+
+    use super::{
+        BackendHandle, measure_downloaded_shards, parse_loopback_host_port, run_loopback_smoke_test,
+    };
+
+    fn test_backend_handle() -> BackendHandle {
+        BackendHandle::in_process(AppState::new(ServerConfig {
+            registry: ModelRegistry::default(),
+            n_ctx: 4096,
+            n_batch: 512,
+            n_threads: 2,
+            resident_layers: Some(0),
+            vram_budget_bytes: 0,
+            vram_budget_auto: true,
+            kv_cache_type: KvCacheType::Q8_0,
+            use_gpu: false,
+            allow_slow: false,
+            prefer_direct_io: true,
+            cpu_embeddings: false,
+            cpu_head: false,
+            stream_head: false,
+            moe_active_streaming: true,
+            io_threads: Some(4),
+            expert_cache_bytes: None,
+            idle_timeout: Duration::from_secs(60),
+            enable_ngram_speculation: true,
+            max_draft_tokens: 8,
+            max_queued_requests: 4,
+        }))
+    }
 
     #[test]
     fn loopback_endpoint_parser_rejects_remote_hosts() {
         assert_eq!(
-            parse_loopback_host_port("http://127.0.0.1:41234/v1").unwrap(),
+            parse_loopback_host_port("http://127.0.0.1:41234/v1").expect("ipv4 loopback"),
             "127.0.0.1:41234"
         );
         assert_eq!(
-            parse_loopback_host_port("http://[::1]:41234/v1").unwrap(),
+            parse_loopback_host_port("http://[::1]:41234/v1").expect("ipv6 loopback"),
             "[::1]:41234"
         );
         assert!(parse_loopback_host_port("https://127.0.0.1:41234/v1").is_err());
@@ -866,12 +902,117 @@ mod tests {
     }
 
     #[test]
-    fn measure_downloaded_shards_sums_multipart_ggufs() {
-        let dir = tempfile::tempdir().unwrap();
+    fn measure_downloaded_shards_sums_multipart_and_single_ggufs() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let s1 = dir.path().join("model-00001-of-00002.gguf");
         let s2 = dir.path().join("model-00002-of-00002.gguf");
-        std::fs::write(&s1, vec![0u8; 1024]).unwrap();
-        std::fs::write(&s2, vec![0u8; 2048]).unwrap();
+        std::fs::write(&s1, vec![0u8; 1024]).expect("write s1");
+        std::fs::write(&s2, vec![0u8; 2048]).expect("write s2");
         assert_eq!(measure_downloaded_shards(&s1), (2, 3072));
+
+        let single = dir.path().join("single.gguf");
+        std::fs::write(&single, vec![0u8; 512]).expect("write single");
+        assert_eq!(measure_downloaded_shards(&single), (1, 512));
+
+        let missing = dir.path().join("missing.gguf");
+        assert_eq!(measure_downloaded_shards(&missing), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn run_loopback_smoke_test_handles_content_reasoning_empty_and_errors() {
+        async fn mock_chat(Json(body): Json<Value>) -> (StatusCode, String) {
+            match body["model"].as_str().unwrap_or("") {
+                "content-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": "4"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+                    })
+                    .to_string(),
+                ),
+                "thinking-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": "", "reasoning_content": "2+2=4"}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })
+                    .to_string(),
+                ),
+                "empty-model" => (
+                    StatusCode::OK,
+                    json!({
+                        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 0}
+                    })
+                    .to_string(),
+                ),
+                "err-model" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": {"message": "worker OOM"}}).to_string(),
+                ),
+                _ => (StatusCode::BAD_GATEWAY, "upstream died".to_string()),
+            }
+        }
+
+        let app = Router::new().route("/v1/chat/completions", post(mock_chat));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}/v1");
+        let state = test_backend_handle();
+
+        let ok = run_loopback_smoke_test(&endpoint, &state, "content-model", "2+2?", 8, 0.0)
+            .await
+            .expect("content smoke test");
+        assert_eq!(ok.reply, "4");
+        assert_eq!(ok.prompt_tokens, 10);
+        assert_eq!(ok.completion_tokens, 1);
+        assert_eq!(ok.finish_reason.as_deref(), Some("stop"));
+        assert!(ok.decode_tok_s > 0.0);
+
+        let think = run_loopback_smoke_test(&endpoint, &state, "thinking-model", "2+2?", 4, 0.0)
+            .await
+            .expect("thinking smoke test");
+        assert_eq!(think.reply, "[reasoning] 2+2=4");
+        assert_eq!(think.completion_tokens, 4);
+
+        let empty = run_loopback_smoke_test(&endpoint, &state, "empty-model", "hi", 4, 0.0)
+            .await
+            .expect("empty smoke test");
+        assert_eq!(empty.reply, "");
+        assert_eq!(empty.decode_tok_s, 0.0);
+
+        let err = run_loopback_smoke_test(&endpoint, &state, "err-model", "hi", 4, 0.0)
+            .await
+            .expect_err("500 error");
+        assert!(err.to_string().contains("HTTP 500: worker OOM"), "{err}");
+
+        let bad_json = run_loopback_smoke_test(&endpoint, &state, "bad-json", "hi", 4, 0.0)
+            .await
+            .expect_err("502 error");
+        assert!(
+            bad_json.to_string().contains("HTTP 502: upstream died"),
+            "{bad_json}"
+        );
+
+        let remote_err = run_loopback_smoke_test(
+            "http://example.com:80/v1",
+            &state,
+            "content-model",
+            "hi",
+            4,
+            0.0,
+        )
+        .await
+        .expect_err("non-loopback error");
+        assert!(
+            remote_err.to_string().contains("non-loopback"),
+            "{remote_err}"
+        );
+
+        srv.abort();
     }
 }
