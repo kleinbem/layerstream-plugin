@@ -705,18 +705,19 @@
 
 <style>
   .shell {
-    background: var(--ls-bg);
     color: var(--ls-fg);
     display: grid;
-    gap: 14px;
-    padding: 16px;
+    gap: 16px;
+    width: 100%;
   }
   .topbar {
     align-items: flex-start;
+    border-bottom: 1px solid var(--ls-border-soft);
     display: flex;
     flex-wrap: wrap;
     gap: 12px;
     justify-content: space-between;
+    padding-bottom: 12px;
   }
   .title-block {
     display: grid;
@@ -758,29 +759,28 @@
     color: var(--ls-muted);
     cursor: pointer;
     font: inherit;
-    font-size: 0.78rem;
-    font-weight: 600;
+    font-size: 0.85rem;
     padding: 4px 10px;
   }
   .seg.active {
     background: var(--ls-panel-strong);
     border-color: var(--ls-border);
     color: var(--ls-fg);
+    font-weight: 600;
   }
   .btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
     padding: 6px 12px;
   }
   .cards {
     display: grid;
-    gap: 10px;
+    gap: 12px;
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   }
   .card {
@@ -789,8 +789,8 @@
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-lg);
     display: grid;
-    gap: 6px;
-    padding: 12px 14px;
+    gap: 8px;
+    padding: 14px 16px;
   }
   .card-hdr {
     align-items: center;
@@ -801,7 +801,6 @@
   .label {
     color: var(--ls-muted);
     font-size: 0.78rem;
-    font-weight: 600;
     letter-spacing: 0.03em;
     text-transform: uppercase;
   }
@@ -811,14 +810,15 @@
   }
   .hint {
     color: var(--ls-muted);
-    font-size: 0.78rem;
+    font-size: 0.85rem;
+    line-height: 1.4;
   }
   .tabs {
-    border-bottom: 1px solid var(--ls-border);
+    border-bottom: 1px solid var(--ls-border-soft);
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    padding-bottom: 10px;
+    gap: 8px;
+    padding-bottom: 8px;
   }
   .tab {
     background: transparent;
@@ -827,14 +827,14 @@
     color: var(--ls-muted);
     cursor: pointer;
     font: inherit;
-    font-size: 0.85rem;
-    font-weight: 600;
+    font-size: 0.9rem;
     padding: 6px 12px;
   }
   .tab.active {
     background: var(--ls-panel-strong);
     border-color: var(--ls-border);
     color: var(--ls-fg);
+    font-weight: 600;
   }
   .seg:focus-visible,
   .btn:focus-visible,

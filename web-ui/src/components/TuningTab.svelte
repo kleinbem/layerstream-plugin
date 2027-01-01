@@ -210,7 +210,7 @@
     gap: 14px;
   }
   .panel {
-    background: var(--ls-panel);
+    background: var(--ls-panel-strong);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-lg);
     display: grid;
@@ -258,7 +258,7 @@
   }
   input[type="text"],
   select {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
@@ -281,14 +281,13 @@
     gap: 6px;
   }
   .btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
     padding: 6px 12px;
   }
   .btn.primary {
@@ -344,7 +343,7 @@
     width: 100%;
   }
   tr.winner td {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
   }
   .nowrap {
     white-space: nowrap;
@@ -352,13 +351,15 @@
   th,
   td {
     border-bottom: 1px solid var(--ls-border-soft);
-    padding: 8px 10px;
+    padding: 10px;
     text-align: left;
   }
   th {
     color: var(--ls-muted);
     font-size: 0.78rem;
     font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
   }
   .pill {
     border: 1px solid var(--ls-border);

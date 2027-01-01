@@ -502,7 +502,7 @@
     gap: 14px;
   }
   .panel {
-    background: var(--ls-panel);
+    background: var(--ls-panel-strong);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-lg);
     display: grid;
@@ -536,14 +536,13 @@
     gap: 8px;
   }
   .btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
     cursor: pointer;
     font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
     padding: 6px 12px;
   }
   .btn.primary {
@@ -609,14 +608,13 @@
     gap: 6px;
   }
   .copy-btn {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-muted);
     cursor: pointer;
     font: inherit;
     font-size: 0.78rem;
-    font-weight: 600;
     padding: 2px 6px;
   }
   .copy-btn:focus-visible {
@@ -626,7 +624,7 @@
   th,
   td {
     border-bottom: 1px solid var(--ls-border-soft);
-    padding: 8px 10px;
+    padding: 10px;
     text-align: left;
     vertical-align: top;
   }
@@ -634,6 +632,8 @@
     color: var(--ls-muted);
     font-size: 0.78rem;
     font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
   }
   .model-id {
     font-weight: 600;
@@ -664,7 +664,7 @@
     justify-content: space-between;
   }
   .meter-track {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border-soft);
     border-radius: 999px;
     height: 8px;
@@ -730,7 +730,7 @@
   input[type="text"],
   input[type="number"],
   select {
-    background: var(--ls-panel-strong);
+    background: var(--ls-panel);
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius);
     color: var(--ls-fg);
@@ -754,7 +754,7 @@
     gap: 6px;
   }
   .smoke-reply {
-    background: var(--ls-panel-strong);
+    background: var(--ls-bg);
     border: 1px solid var(--ls-border-soft);
     border-radius: var(--ls-radius);
     font-family: inherit;
