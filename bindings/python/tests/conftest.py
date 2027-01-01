@@ -1,5 +1,7 @@
 import math
+import os
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -281,3 +283,45 @@ def incompatible_vocab_gguf(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def synthetic_json_gguf(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("gguf-json") / "synthetic-json.gguf"
     return write_synthetic_mixed_dense_moe_gguf(path, include_json_tokens=True)
+
+
+def open_exit_waiter(pid: int) -> object | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    synchronize = 0x00100000
+    handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)  # type: ignore[attr-defined]
+    if not handle:
+        raise OSError(f"OpenProcess({pid}) failed: {ctypes.GetLastError()}")  # type: ignore[attr-defined]
+    return handle
+
+
+def wait_pid_exit(pid: int, waiter: object | None, timeout: float) -> None:
+    if os.name == "nt":
+        import ctypes
+
+        wait_object_0 = 0
+        wait_timeout = 0x102
+        assert waiter is not None
+        try:
+            rc = ctypes.windll.kernel32.WaitForSingleObject(waiter, int(timeout * 1000))  # type: ignore[attr-defined]
+        finally:
+            ctypes.windll.kernel32.CloseHandle(waiter)  # type: ignore[attr-defined]
+        if rc == wait_timeout:
+            raise AssertionError(f"worker pid {pid} still alive after {timeout}s")
+        if rc != wait_object_0:
+            raise AssertionError(f"WaitForSingleObject({pid}) failed with rc={rc}")
+        return
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            raise AssertionError(f"unexpected os.kill({pid}, 0) error: {exc}") from exc
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"worker pid {pid} still alive after {timeout}s")
+        time.sleep(0.05)
