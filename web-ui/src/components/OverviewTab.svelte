@@ -8,25 +8,37 @@
     formatUnixTime,
     metricsUrlFromEndpoint,
     type CheckResponse,
+    type MetricsResponse,
+    type SmokeHistoryEntry,
     type SmokeTestResponse,
     type StatusResponse,
   } from "../lib/api";
   import type { UiViewMode } from "../lib/view-mode";
+  import SetupChecklist from "./SetupChecklist.svelte";
 
   let {
     status,
     check,
     smokeTest,
+    smokeHistory,
+    metrics,
     viewMode,
     busyOp,
     onUnload,
     onRunCheck,
     onRunSmokeTest,
+    onClearSmokeHistory,
+    onRefreshMetrics,
+    onOpenAdvisor,
+    onRunTuneSave,
+    onOpenTuning,
     onCopySnippet,
   }: {
     status: StatusResponse | null;
     check: CheckResponse | null;
     smokeTest: SmokeTestResponse | null;
+    smokeHistory: readonly SmokeHistoryEntry[];
+    metrics: MetricsResponse | null;
     viewMode: UiViewMode;
     busyOp: string | null;
     onUnload: () => void;
@@ -37,6 +49,11 @@
       max_tokens: number;
       temperature: number;
     }) => void;
+    onClearSmokeHistory: () => void;
+    onRefreshMetrics: () => void;
+    onOpenAdvisor: () => void;
+    onRunTuneSave: () => void;
+    onOpenTuning: () => void;
     onCopySnippet: (label: string, text: string) => void;
   } = $props();
 
@@ -85,6 +102,16 @@
 
 <div class="overview">
   {#if status}
+    <SetupChecklist
+      {status}
+      {check}
+      {busyOp}
+      {onOpenAdvisor}
+      {onRunTuneSave}
+      {onOpenTuning}
+      {onCopySnippet}
+    />
+
     <section class="panel">
       <div class="panel-hdr">
         <div>
@@ -238,6 +265,53 @@
             <pre class="smoke-reply">{smokeTest.reply || "(empty response)"}</pre>
           </div>
         {/if}
+
+        {#if smokeHistory.length > 0}
+          <div class="history-block">
+            <div class="history-hdr">
+              <span class="label">Session Smoke-Test History ({smokeHistory.length})</span>
+              <button type="button" class="copy-btn" onclick={onClearSmokeHistory}>
+                Clear History
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Prompt</th>
+                    <th>Tokens</th>
+                    <th>Decode</th>
+                    <th>I/O</th>
+                    <th>Pinned</th>
+                    <th>Elapsed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each smokeHistory as entry (entry.id)}
+                    <tr>
+                      <td class="nowrap"><code>{entry.result.model}</code></td>
+                      <td class="history-prompt">{entry.prompt}</td>
+                      <td class="nowrap">
+                        {entry.result.prompt_tokens}/{entry.result.completion_tokens}
+                      </td>
+                      <td class="nowrap">
+                        <strong>{entry.result.decode_tok_s.toFixed(1)} tok/s</strong>
+                      </td>
+                      <td class="nowrap">{formatSpeed(entry.result.io_mib_s)}</td>
+                      <td class="nowrap">
+                        {entry.result.total_layers > 0
+                          ? `${entry.result.resident_layers}/${entry.result.total_layers}`
+                          : "—"}
+                      </td>
+                      <td class="nowrap">{entry.result.elapsed_secs.toFixed(2)}s</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        {/if}
       </section>
     {/if}
   {/if}
@@ -379,6 +453,38 @@
           <dd>{formatUnixTime(status.telemetry.last_updated_unix_secs)}</dd>
         </div>
       </dl>
+
+      <div class="metrics-viewer" aria-label="Live Prometheus metrics">
+        <div class="metrics-hdr">
+          <span class="label">Live Prometheus Metrics Snapshot</span>
+          <div class="actions">
+            <button
+              type="button"
+              class="copy-btn"
+              disabled={busyOp !== null}
+              onclick={onRefreshMetrics}
+            >
+              {busyOp === "Load metrics"
+                ? "Loading…"
+                : metrics
+                  ? "Refresh Metrics"
+                  : "Load Live Metrics"}
+            </button>
+            {#if metrics}
+              <button
+                type="button"
+                class="copy-btn"
+                onclick={() => onCopySnippet("Prometheus metrics text", metrics.text)}
+              >
+                Copy Metrics
+              </button>
+            {/if}
+          </div>
+        </div>
+        {#if metrics}
+          <pre class="metrics-raw">{metrics.text}</pre>
+        {/if}
+      </div>
     </section>
   {/if}
 </div>
@@ -643,5 +749,44 @@
     padding: 10px 12px;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .history-block,
+  .metrics-viewer {
+    border-top: 1px solid var(--ls-border-soft);
+    display: grid;
+    gap: 8px;
+    padding-top: 10px;
+  }
+  .history-hdr,
+  .metrics-hdr {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .label {
+    color: var(--ls-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+  .history-prompt {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .metrics-raw {
+    background: var(--ls-bg);
+    border: 1px solid var(--ls-border-soft);
+    border-radius: var(--ls-radius);
+    font-size: 0.78rem;
+    margin: 0;
+    max-height: 260px;
+    overflow: auto;
+    padding: 10px 12px;
+    white-space: pre;
   }
 </style>

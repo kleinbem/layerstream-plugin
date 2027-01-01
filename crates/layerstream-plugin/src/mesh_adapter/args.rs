@@ -118,6 +118,26 @@ pub struct SmokeTestOpArgs {
     pub temperature: Option<f32>,
 }
 
+/// Arguments for the `search_hf` operation (read-only Hugging Face Hub GGUF repository search).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct SearchHfOpArgs {
+    /// Free-text query for public GGUF repositories (e.g. `Qwen3`, `Llama-3.3-70B`).
+    pub query: String,
+    /// Maximum results to return (clamped to `1..=15`, default `8`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for the `register_cached` operation (activate a cached `.gguf` inside `cache_dir`).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct RegisterCachedOpArgs {
+    /// Relative path inside `cache_dir` (as returned by `cache_list`) to register at runtime.
+    pub relative_path: String,
+    /// Optional explicit model ID alias (defaults to the GGUF filename stem).
+    #[serde(default)]
+    pub model_id: Option<String>,
+}
+
 /// Negotiated optional host capabilities observed during `initialize`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct NegotiatedCaps {
@@ -296,6 +316,32 @@ pub struct SmokeTestResponse {
     pub io_mib_s: f64,
     pub resident_layers: u32,
     pub total_layers: u32,
+}
+
+/// Response payload for `search_hf`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHfResponse {
+    pub query: String,
+    pub items: Vec<layerstream_core::hf::HfSearchItem>,
+}
+
+/// Response payload for `register_cached`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterCachedResponse {
+    pub model: ModelStatusEntry,
+    pub already_registered: bool,
+}
+
+/// Response payload for `metrics` (live Prometheus exposition snapshot).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsResponse {
+    pub endpoint_url: String,
+    pub metrics_url: String,
+    pub text: String,
+    pub requests_total: u64,
+    pub loaded: bool,
+    pub worker_isolated: bool,
+    pub worker_pid: Option<u32>,
 }
 
 pub(super) fn trim_non_blank(raw: Option<String>) -> Option<String> {

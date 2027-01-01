@@ -1,16 +1,30 @@
 <script lang="ts">
-  import { formatGiB, formatUnixTime, type CacheListResponse } from "../lib/api";
+  import {
+    buildCachedModelTomlSnippet,
+    formatGiB,
+    formatUnixTime,
+    joinCachePath,
+    type CacheListResponse,
+  } from "../lib/api";
 
   let {
     cache,
     busyOp,
+    activatingPath,
     onRefreshCache,
+    onActivateCache,
+    onInspectCache,
     onDeleteCache,
+    onCopySnippet,
   }: {
     cache: CacheListResponse | null;
     busyOp: string | null;
+    activatingPath: string | null;
     onRefreshCache: () => void;
+    onActivateCache: (relativePath: string) => void;
+    onInspectCache: (fullPath: string) => void;
     onDeleteCache: (relativePath: string) => void;
+    onCopySnippet: (label: string, text: string) => void;
   } = $props();
 
   let confirmTarget = $state<string | null>(null);
@@ -37,8 +51,8 @@
     <div>
       <h2>NVMe Model Cache</h2>
       <p class="sub">
-        Cached Hugging Face GGUF artifacts in <code>{cache?.cache_dir ?? "…"}</code>. Active
-        registered models are protected from deletion.
+        Cached Hugging Face GGUF artifacts in <code>{cache?.cache_dir ?? "…"}</code>. Activate any
+        cached file immediately (0 MB idle VRAM), inspect its GGUF header, or reclaim NVMe space.
       </p>
     </div>
     <div class="hdr-right">
@@ -69,7 +83,7 @@
             <th>Size</th>
             <th>Modified</th>
             <th>Status</th>
-            <th>Action</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -89,10 +103,8 @@
                 {/if}
               </td>
               <td class="nowrap">
-                {#if entry.active}
-                  <span class="muted-note">In use</span>
-                {:else if confirmTarget === entry.relative_path}
-                  <div class="confirm-row">
+                {#if confirmTarget === entry.relative_path}
+                  <div class="action-row">
                     <button
                       type="button"
                       class="btn danger"
@@ -111,14 +123,59 @@
                     </button>
                   </div>
                 {:else}
-                  <button
-                    type="button"
-                    class="btn"
-                    disabled={busyOp !== null}
-                    onclick={() => requestDelete(entry.relative_path)}
-                  >
-                    Delete
-                  </button>
+                  <div class="action-row">
+                    {#if !entry.active}
+                      <button
+                        type="button"
+                        class="btn primary"
+                        disabled={busyOp !== null}
+                        onclick={() => onActivateCache(entry.relative_path)}
+                      >
+                        {activatingPath === entry.relative_path ? "Activating…" : "Activate"}
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busyOp !== null}
+                      onclick={() =>
+                        onInspectCache(joinCachePath(cache.cache_dir, entry.relative_path))}
+                    >
+                      Inspect
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      onclick={() =>
+                        onCopySnippet(
+                          "GGUF path",
+                          joinCachePath(cache.cache_dir, entry.relative_path),
+                        )}
+                    >
+                      Copy Path
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      onclick={() =>
+                        onCopySnippet(
+                          "Plugin config snippet",
+                          buildCachedModelTomlSnippet(cache.cache_dir, entry.relative_path),
+                        )}
+                    >
+                      Copy TOML
+                    </button>
+                    {#if !entry.active}
+                      <button
+                        type="button"
+                        class="btn danger"
+                        disabled={busyOp !== null}
+                        onclick={() => requestDelete(entry.relative_path)}
+                      >
+                        Delete
+                      </button>
+                    {/if}
+                  </div>
                 {/if}
               </td>
             </tr>
@@ -171,7 +228,7 @@
   table {
     border-collapse: collapse;
     font-size: 0.85rem;
-    min-width: 560px;
+    min-width: 680px;
     width: 100%;
   }
   .nowrap {
@@ -198,9 +255,9 @@
     font-size: 0.78rem;
     word-break: break-all;
   }
-  .confirm-row {
+  .action-row {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
   }
   .btn {
@@ -212,7 +269,12 @@
     font: inherit;
     font-size: 0.78rem;
     font-weight: 600;
-    padding: 4px 10px;
+    padding: 4px 8px;
+  }
+  .btn.primary {
+    background: var(--ls-accent);
+    border-color: var(--ls-accent);
+    color: var(--ls-accent-ink);
   }
   .btn.danger {
     border-color: var(--ls-bad);
@@ -247,7 +309,6 @@
     border-color: var(--ls-border);
     color: var(--ls-muted);
   }
-  .muted-note,
   .empty {
     color: var(--ls-muted);
     font-size: 0.85rem;

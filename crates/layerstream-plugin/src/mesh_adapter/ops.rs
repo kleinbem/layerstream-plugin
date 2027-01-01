@@ -15,6 +15,7 @@ use layerstream_core::{
 };
 use layerstream_server::{
     ModelRegistry, OVERSIZE_GUARD_BYTES, VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
+    format_prometheus_metrics,
 };
 use mesh_llm_plugin::{OperationRouter, PluginError, json_schema_operation};
 use parking_lot::RwLock as StdRwLock;
@@ -26,11 +27,12 @@ use super::BackendHandle;
 use super::VERSION;
 use super::args::{
     CacheDeleteOpArgs, CheckModelVerdict, CheckResponse, EmptyArgs, HardwareProfileSummary,
-    InspectOpArgs, ModelStatusEntry, NegotiatedCaps, PullOpArgs, PullResponse, RecommendOpArgs,
-    RecommendResponse, SmokeTestOpArgs, SmokeTestResponse, StatusResponse, TuneMode, TuneOpArgs,
-    TuneResponse, UnloadResponse, trim_non_blank,
+    InspectOpArgs, MetricsResponse, ModelStatusEntry, NegotiatedCaps, PullOpArgs, PullResponse,
+    RecommendOpArgs, RecommendResponse, RegisterCachedOpArgs, RegisterCachedResponse,
+    SearchHfOpArgs, SearchHfResponse, SmokeTestOpArgs, SmokeTestResponse, StatusResponse, TuneMode,
+    TuneOpArgs, TuneResponse, UnloadResponse, trim_non_blank,
 };
-use super::cache::{delete_cached_model, list_cached_models};
+use super::cache::{delete_cached_model, list_cached_models, resolve_cached_gguf};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -597,6 +599,7 @@ pub(super) fn build_operation_router(
 
     // 9. pull
     {
+        let cache_dir = cache_dir.clone();
         router.add_json::<PullOpArgs, Value, _>(
             json_schema_operation::<PullOpArgs>(
                 "pull",
@@ -636,6 +639,8 @@ pub(super) fn build_operation_router(
 
     // 10. smoke_test
     {
+        let endpoint_url = endpoint_url.clone();
+        let state = state.clone();
         router.add_json::<SmokeTestOpArgs, Value, _>(
             json_schema_operation::<SmokeTestOpArgs>(
                 "smoke_test",
@@ -701,7 +706,163 @@ pub(super) fn build_operation_router(
         );
     }
 
+    // 11. search_hf
+    {
+        router.add_json::<SearchHfOpArgs, Value, _>(
+            json_schema_operation::<SearchHfOpArgs>(
+                "search_hf",
+                "Search public Hugging Face Hub GGUF model repositories sorted by downloads without forwarding credentials.",
+            ),
+            move |args, _ctx| {
+                Box::pin(async move {
+                    let query = args.query.trim().to_string();
+                    if query.is_empty() {
+                        return Err(PluginError::invalid_params("query must not be empty"));
+                    }
+                    let limit = args.limit.unwrap_or(8).clamp(1, 15);
+                    let query_for_task = query.clone();
+                    let items = tokio::task::spawn_blocking(move || {
+                        hf::search_hf_gguf_repos(&query_for_task, limit)
+                    })
+                    .await
+                    .map_err(|e| PluginError::internal(format!("search_hf join failed: {e}")))?
+                    .map_err(|e| PluginError::internal(format!("{e:#}")))?;
+
+                    let resp = SearchHfResponse { query, items };
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    // 12. register_cached
+    {
+        let state = state.clone();
+        router.add_json::<RegisterCachedOpArgs, Value, _>(
+            json_schema_operation::<RegisterCachedOpArgs>(
+                "register_cached",
+                "Register a cached .gguf artifact strictly inside cache_dir into the live runtime registry with 0 MB idle VRAM.",
+            ),
+            move |args, _ctx| {
+                let state = state.clone();
+                let cache_dir = cache_dir.read().clone();
+                Box::pin(async move {
+                    let rel = args.relative_path;
+                    let explicit_id = trim_non_blank(args.model_id);
+                    let resp = tokio::task::spawn_blocking(move || {
+                        register_cached_model(&state, &cache_dir, &rel, explicit_id)
+                    })
+                    .await
+                    .map_err(|e| {
+                        PluginError::internal(format!("register_cached join failed: {e}"))
+                    })?
+                    .map_err(|e| PluginError::invalid_params(format!("{e:#}")))?;
+
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
+    // 13. metrics
+    {
+        router.add_json_default::<EmptyArgs, Value, _>(
+            json_schema_operation::<EmptyArgs>(
+                "metrics",
+                "Return the live Prometheus /metrics exposition snapshot alongside residency and request totals.",
+            ),
+            move |_args, _ctx| {
+                let endpoint_url = endpoint_url.clone();
+                let state = state.clone();
+                Box::pin(async move {
+                    let resp = build_metrics_response(&endpoint_url, &state);
+                    serde_json::to_value(resp).map_err(|e| PluginError::internal(e.to_string()))
+                })
+            },
+        );
+    }
+
     router
+}
+
+fn metrics_url_from_endpoint(endpoint_url: &str) -> String {
+    let trimmed = endpoint_url.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/v1") {
+        format!("{prefix}/metrics")
+    } else {
+        format!("{trimmed}/metrics")
+    }
+}
+
+fn build_metrics_response(endpoint_url: &str, state: &BackendHandle) -> MetricsResponse {
+    let loaded = state.is_loaded();
+    let worker_isolated = state.is_isolated();
+    let telemetry = state.telemetry_snapshot();
+    let text = format_prometheus_metrics(loaded, state.model_count(), worker_isolated, &telemetry);
+    MetricsResponse {
+        endpoint_url: endpoint_url.to_string(),
+        metrics_url: metrics_url_from_endpoint(endpoint_url),
+        text,
+        requests_total: telemetry.requests_total,
+        loaded,
+        worker_isolated,
+        worker_pid: state.worker_pid(),
+    }
+}
+
+fn register_cached_model(
+    state: &BackendHandle,
+    cache_dir: &Path,
+    relative_path: &str,
+    explicit_id: Option<String>,
+) -> anyhow::Result<RegisterCachedResponse> {
+    let (_canon_root, canon_target, _) = resolve_cached_gguf(cache_dir, relative_path)?;
+    let mut registry = state.registry_snapshot();
+
+    if let Some(existing) = registry
+        .list()
+        .into_iter()
+        .find(|m| std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target)
+    {
+        return Ok(RegisterCachedResponse {
+            model: ModelStatusEntry {
+                id: existing.id.clone(),
+                path: existing.path.display().to_string(),
+                architecture: existing.meta.architecture.clone(),
+                n_layers: existing.meta.n_layers,
+                context_length: existing.meta.context_length,
+                file_bytes: existing.meta.total_file_bytes,
+                file_gib: existing.meta.total_file_bytes as f64 / BYTES_PER_GIB,
+                has_draft: existing.draft_path.is_some(),
+                has_mtp: existing.meta.has_mtp,
+            },
+            already_registered: true,
+        });
+    }
+
+    registry.register_file(&canon_target, explicit_id, None)?;
+    let entry = registry
+        .list()
+        .into_iter()
+        .find(|m| std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target)
+        .ok_or_else(|| anyhow::anyhow!("registered model disappeared from registry"))?
+        .clone();
+    state.set_registry(registry);
+
+    Ok(RegisterCachedResponse {
+        model: ModelStatusEntry {
+            id: entry.id,
+            path: entry.path.display().to_string(),
+            architecture: entry.meta.architecture,
+            n_layers: entry.meta.n_layers,
+            context_length: entry.meta.context_length,
+            file_bytes: entry.meta.total_file_bytes,
+            file_gib: entry.meta.total_file_bytes as f64 / BYTES_PER_GIB,
+            has_draft: entry.draft_path.is_some(),
+            has_mtp: entry.meta.has_mtp,
+        },
+        already_registered: false,
+    })
 }
 
 fn measure_downloaded_shards(primary: &Path) -> (usize, u64) {
@@ -858,7 +1019,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        BackendHandle, measure_downloaded_shards, parse_loopback_host_port, run_loopback_smoke_test,
+        BackendHandle, build_metrics_response, measure_downloaded_shards,
+        metrics_url_from_endpoint, parse_loopback_host_port, run_loopback_smoke_test,
     };
 
     fn test_backend_handle() -> BackendHandle {
@@ -1014,5 +1176,22 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn metrics_response_derives_url_and_formats_prometheus_text() {
+        assert_eq!(
+            metrics_url_from_endpoint("http://127.0.0.1:41234/v1/"),
+            "http://127.0.0.1:41234/metrics"
+        );
+        assert_eq!(
+            metrics_url_from_endpoint("http://127.0.0.1:41234"),
+            "http://127.0.0.1:41234/metrics"
+        );
+        let state = test_backend_handle();
+        let resp = build_metrics_response("http://127.0.0.1:41234/v1", &state);
+        assert_eq!(resp.metrics_url, "http://127.0.0.1:41234/metrics");
+        assert!(!resp.loaded);
+        assert!(resp.text.contains("layerstream_requests_total 0"));
     }
 }

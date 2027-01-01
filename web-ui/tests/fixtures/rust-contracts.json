@@ -9,7 +9,10 @@
     "cache_list",
     "cache_delete",
     "pull",
-    "smoke_test"
+    "smoke_test",
+    "search_hf",
+    "register_cached",
+    "metrics"
   ],
   "status": {
     "plugin_name": "layerstream",
@@ -230,5 +233,41 @@
     "io_mib_s": 3150.0,
     "resident_layers": 18,
     "total_layers": 48
+  },
+  "search_hf": {
+    "query": "Qwen2.5",
+    "items": [
+      {
+        "id": "Qwen/Qwen2.5-14B-Instruct-GGUF",
+        "downloads": 125000,
+        "likes": 850,
+        "pipeline_tag": "text-generation",
+        "gated": false,
+        "url": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-GGUF"
+      }
+    ]
+  },
+  "register_cached": {
+    "model": {
+      "id": "qwen2.5-14b-q4_k_m",
+      "path": "/home/user/.cache/layerstream/models/qwen2.5-14b-q4_k_m.gguf",
+      "architecture": "qwen2",
+      "n_layers": 48,
+      "context_length": 32768,
+      "file_bytes": 8988115328,
+      "file_gib": 8.37,
+      "has_draft": true,
+      "has_mtp": false
+    },
+    "already_registered": false
+  },
+  "metrics": {
+    "endpoint_url": "http://127.0.0.1:41234/v1",
+    "metrics_url": "http://127.0.0.1:41234/metrics",
+    "text": "layerstream_requests_total 12\n",
+    "requests_total": 12,
+    "loaded": false,
+    "worker_isolated": true,
+    "worker_pid": null
   }
 }

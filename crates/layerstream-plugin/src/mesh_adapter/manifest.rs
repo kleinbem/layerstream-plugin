@@ -4,13 +4,13 @@ use mesh_llm_plugin::plugin_status::plugin_status;
 use mesh_llm_plugin::{
     capability, config_boolean, config_integer, config_path, config_schema, config_setting,
     config_string, openai_http_inference_endpoint, operation, plugin_manifest, proto, web_ui,
-    web_ui_bundle, web_ui_config_section, web_ui_page,
+    web_ui_bundle, web_ui_config_section, web_ui_contribution, web_ui_page,
 };
 use serde_json::json;
 
 use super::args::{
-    CacheDeleteOpArgs, EmptyArgs, InspectOpArgs, PullOpArgs, RecommendOpArgs, SmokeTestOpArgs,
-    TuneOpArgs,
+    CacheDeleteOpArgs, EmptyArgs, InspectOpArgs, PullOpArgs, RecommendOpArgs, RegisterCachedOpArgs,
+    SearchHfOpArgs, SmokeTestOpArgs, TuneOpArgs,
 };
 
 pub const ENDPOINT_ID: &str = "layerstream";
@@ -96,6 +96,15 @@ fn build_web_ui_manifest() -> mesh_llm_plugin::PluginWebUiBuilder {
             .parent_tab("integrations")
             .bundle_id("main"),
         )
+        .contribution(
+            web_ui_contribution(
+                "logs-streaming",
+                "logs_request",
+                "LayerStream",
+                "register-mesh-plugin-ui.js",
+            )
+            .bundle_id("main"),
+        )
 }
 
 /// Builds the Mesh-LLM v3 `PluginManifest` for `layerstream`.
@@ -152,6 +161,18 @@ pub fn build_manifest(plugin_name: &str, endpoint_base: Option<&str>) -> proto::
         .item(operation::<SmokeTestOpArgs>(
             "smoke_test",
             "Run a bounded chat-completion smoke test against a registered model and return the reply alongside live decode tok/s and streaming I/O telemetry.",
+        ))
+        .item(operation::<SearchHfOpArgs>(
+            "search_hf",
+            "Search public Hugging Face Hub GGUF model repositories sorted by downloads without forwarding credentials.",
+        ))
+        .item(operation::<RegisterCachedOpArgs>(
+            "register_cached",
+            "Register a cached .gguf artifact strictly inside cache_dir into the live runtime registry with 0 MB idle VRAM.",
+        ))
+        .item(operation::<EmptyArgs>(
+            "metrics",
+            "Return the live Prometheus /metrics exposition snapshot alongside residency and request totals.",
         ));
 
     if let Some(addr) = endpoint_base {
