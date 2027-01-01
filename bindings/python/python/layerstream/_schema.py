@@ -157,12 +157,14 @@ def _dataclass_to_json_schema(
 
 
 def _coerce_value_for_type(val: Any, tp: Any) -> Any:
-    if val is None or isinstance(tp, str):
+    if isinstance(tp, str):
         return val
     if isinstance(tp, type):
         cls = typing.cast(type[Any], tp)
         if issubclass(cls, enum.Enum):
             return cls(val)
+        if val is None:
+            return None
         if dataclasses.is_dataclass(cls):
             if isinstance(val, Mapping):
                 return _instantiate_dataclass(cls, typing.cast(Mapping[str, Any], val))
@@ -190,6 +192,10 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
             if not isinstance(val, list):
                 raise TypeError("expected list")
             return typing.cast(list[Any], val)
+        if cls is tuple:
+            if not isinstance(val, list):
+                raise TypeError("expected list for tuple")
+            return tuple(typing.cast(list[Any], val))
         if cls is dict:
             if not isinstance(val, dict):
                 raise TypeError("expected dict")
@@ -207,6 +213,14 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
                 return a
         raise TypeError(f"expected one of {args!r}")
     if origin in (types.UnionType, typing.Union):
+        if val is None:
+            for branch in args:
+                if isinstance(branch, type) and issubclass(branch, enum.Enum):
+                    try:
+                        return branch(None)
+                    except ValueError:
+                        continue
+            return None
         if type(val) in args:
             return val
         for branch in args:
@@ -215,6 +229,8 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
             except (TypeError, ValueError, KeyError):
                 continue
         return val
+    if val is None:
+        return None
     if origin in (list, Sequence) and args:
         if not isinstance(val, list):
             raise TypeError("expected list")
@@ -226,8 +242,12 @@ def _coerce_value_for_type(val: Any, tp: Any) -> Any:
         items = typing.cast(list[Any], val)
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce_value_for_type(v, args[0]) for v in items)
-        if args and len(args) == len(items):
+        if args:
+            if len(args) != len(items):
+                raise TypeError(f"expected tuple of length {len(args)}, got {len(items)}")
             return tuple(_coerce_value_for_type(v, a) for v, a in zip(items, args, strict=True))
+        if getattr(tp, "__args__", None) == () and items:
+            raise TypeError(f"expected empty tuple, got {len(items)} items")
         return tuple(items)
     if origin in (dict, Mapping) and len(args) == 2:
         if not isinstance(val, Mapping):
@@ -276,11 +296,13 @@ def parse_structured_text(raw_text: str, parser_target: Any) -> Any:
         return None
     if hasattr(parser_target, "model_validate_json"):
         return parser_target.model_validate_json(raw_text)
-    data = json.loads(raw_text)
     if isinstance(parser_target, type) and dataclasses.is_dataclass(parser_target):
+        if (pydantic := _get_pydantic()) is not None:
+            return pydantic.TypeAdapter(parser_target).validate_json(raw_text)
+        data = json.loads(raw_text)
         if not isinstance(data, Mapping):
             raise ValueError("expected JSON object for dataclass response_format")
         return _instantiate_dataclass(
             typing.cast(type[Any], parser_target), typing.cast(Mapping[str, Any], data)
         )
-    return data
+    return json.loads(raw_text)

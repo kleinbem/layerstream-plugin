@@ -17,8 +17,8 @@ use pyo3::types::{PyDict, PyString, PyType};
 use crate::LayerStreamError;
 use crate::convert::{
     VramBudgetArg, build_progress_callback, build_sample_params, map_open_err, parse_chat_messages,
-    parse_stop_sequences, parse_tools_arg, resolve_grammar_arg, serialize_to_py,
-    serialize_to_pydict,
+    parse_stop_sequences, parse_tools_arg, resolve_grammar_arg, run_interruptible_with_progress,
+    serialize_to_py, serialize_to_pydict,
 };
 use crate::stream::{StreamEvent, StreamState, TokenStream, send_event_or_cancel};
 
@@ -117,13 +117,15 @@ impl AutoModel {
             stream_head,
             moe_active_streaming,
             max_draft_tokens,
-            on_progress: progress_cb,
+            on_progress: None,
         };
 
-        let loaded_res = py.detach(move || LoadedSession::open(&model_owned, open_opts));
-        if let Some(py_err) = cb_err_slot.lock().take() {
-            return Err(py_err);
-        }
+        let loaded_res =
+            run_interruptible_with_progress(py, progress_cb, &cb_err_slot, move |cb, _cancel| {
+                let mut open_opts = open_opts;
+                open_opts.on_progress = Some(cb);
+                LoadedSession::open(&model_owned, open_opts)
+            })?;
         let loaded = loaded_res.map_err(map_open_err)?;
         let model_path = loaded.model_path.to_string_lossy().into_owned();
         let initial_stats = loaded.stats_snapshot();

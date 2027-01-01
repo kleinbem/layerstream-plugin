@@ -157,13 +157,14 @@ impl NativeWorkerStream {
                 return Ok(None);
             }
             let res = stream.next_chunk_with_cancel(&closed);
-            if closed.load(Ordering::SeqCst) {
+            let is_closed = closed.load(Ordering::SeqCst);
+            if is_closed {
                 stream.close();
             }
             if let Some(s) = stream.summary() {
                 *last_summary.lock() = Some(s);
             }
-            if closed.load(Ordering::SeqCst) {
+            if is_closed {
                 return Ok(None);
             }
             res.map_err(map_worker_err)
@@ -174,10 +175,11 @@ impl NativeWorkerStream {
     #[napi]
     pub async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.cancel_handle.cancel();
+        let cancel_handle = self.cancel_handle.clone();
         let inner = Arc::clone(&self.inner);
         let last_summary = Arc::clone(&self.last_summary);
         run_blocking(move || {
+            let _ = cancel_handle.cancel();
             let mut guard = inner.lock();
             if let Some(stream) = guard.as_mut() {
                 stream.close();

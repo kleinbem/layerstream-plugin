@@ -155,7 +155,7 @@ impl NativeAutoModel {
         let wire: GenerateOptionsWire = serde_json::from_str(&opts_json)
             .map_err(|e| invalid_arg(format!("invalid generate options: {e}")))?;
         let opts = build_generate_options(&wire)?;
-        self.spawn_token_stream(prompt, opts)
+        self.spawn_token_stream(prompt, opts, None)
     }
 
     #[napi]
@@ -272,13 +272,14 @@ impl NativeAutoModel {
         {
             return Err(generic_err("ABORT_ERR: operation aborted"));
         }
-        self.spawn_token_stream(prompt, opts)
+        self.spawn_token_stream(prompt, opts, cancel)
     }
 
     fn spawn_token_stream(
         &self,
         prompt: String,
         mut opts: GenerateOptions,
+        parent_cancel: Option<Arc<CancelState>>,
     ) -> Result<NativeTokenStream> {
         let cancel = Arc::new(CancelState::new());
         let shared = Arc::new(StreamShared::new(cancel.clone()));
@@ -291,6 +292,20 @@ impl NativeAutoModel {
             active.push(Arc::downgrade(&shared));
         }
 
+        let parent_cancel_cb = parent_cancel.and_then(|parent| {
+            let weak_shared = Arc::downgrade(&shared);
+            let cb_id = parent.register_callback(move || {
+                if let Some(st) = weak_shared.upgrade() {
+                    st.cancel_and_disconnect();
+                }
+            });
+            cb_id.map(|id| (parent, id))
+        });
+        let exit_guard = WorkerExitGuard {
+            shared: Arc::clone(&shared),
+            parent_cancel_cb,
+        };
+
         let worker_shared = Arc::clone(&shared);
         let gate = Arc::clone(&self.gate);
         let inner = Arc::clone(&self.inner);
@@ -299,44 +314,43 @@ impl NativeAutoModel {
         std::thread::Builder::new()
             .name("layerstream-node-stream".to_string())
             .spawn(move || {
-                let _exit_guard = WorkerExitGuard {
-                    shared: Arc::clone(&worker_shared),
+                let _exit_guard = exit_guard;
+                let permit = gate.acquire_sync(&cancel);
+                let res = match permit.as_ref() {
+                    None => Ok(None),
+                    Some(_) => (|| -> anyhow::Result<Option<GenerateSummary>> {
+                        let mut guard = inner.lock();
+                        let loaded = guard
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("model has been unloaded"))?;
+                        if opts.max_draft_tokens == 0 {
+                            opts.max_draft_tokens = loaded.default_max_draft_tokens;
+                        }
+                        let summary = loaded.engine.generate_stream_with_cancel(
+                            &prompt,
+                            &opts,
+                            loaded.draft.as_mut(),
+                            Some(&cancel.flag),
+                            |_tok, piece| {
+                                if cancel.is_cancelled() {
+                                    return false;
+                                }
+                                if piece.is_empty() {
+                                    return true;
+                                }
+                                worker_shared.send_chunk(piece.to_string())
+                            },
+                        )?;
+                        Ok(Some(summary))
+                    })(),
                 };
-                let res = (|| -> anyhow::Result<Option<GenerateSummary>> {
-                    let Some(_permit) = gate.acquire_sync(&cancel) else {
-                        return Ok(None);
-                    };
-                    let mut guard = inner.lock();
-                    let loaded = guard
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("model has been unloaded"))?;
-                    if opts.max_draft_tokens == 0 {
-                        opts.max_draft_tokens = loaded.default_max_draft_tokens;
-                    }
-                    let summary = loaded.engine.generate_stream_with_cancel(
-                        &prompt,
-                        &opts,
-                        loaded.draft.as_mut(),
-                        Some(&cancel.flag),
-                        |_tok, piece| {
-                            if cancel.is_cancelled() {
-                                return false;
-                            }
-                            if piece.is_empty() {
-                                return true;
-                            }
-                            worker_shared.send_chunk(piece.to_string())
-                        },
-                    )?;
-                    Ok(Some(summary))
-                })();
 
+                // Publish `last_summary` before releasing `permit` so summaries commit strictly
+                // in engine-generation order.
                 worker_shared.finish_producer(res, &last_summary);
+                drop(permit);
             })
-            .map_err(|e| {
-                shared.mark_worker_exited();
-                generic_err(format!("failed to start stream worker thread: {e}"))
-            })?;
+            .map_err(|e| generic_err(format!("failed to start stream worker thread: {e}")))?;
 
         Ok(NativeTokenStream { shared })
     }
@@ -473,17 +487,17 @@ impl NativeAutoModel {
         if path.trim().is_empty() {
             return Err(invalid_arg("path must be a non-empty string"));
         }
-        let p = PathBuf::from(&path);
-        if !p.is_file() {
-            return Err(Error::new(
-                Status::GenericFailure,
-                format!("ENOENT: KV state file not found: '{path}'"),
-            ));
-        }
         let permit = self.gate.acquire_async(None).await?;
         let inner = self.inner.clone();
         run_blocking(move || {
             let _permit = permit;
+            let p = PathBuf::from(&path);
+            if !p.is_file() {
+                return Err(Error::new(
+                    Status::GenericFailure,
+                    format!("ENOENT: KV state file not found: '{path}'"),
+                ));
+            }
             let mut guard = inner.lock();
             let loaded = guard
                 .as_mut()

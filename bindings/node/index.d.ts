@@ -235,6 +235,7 @@ export interface ApplyChatTemplateOptions {
 }
 
 export declare class TokenStream implements AsyncIterable<string>, AsyncDisposable {
+  private constructor();
   readonly summary: GenerateSummary | null;
   cancel(): void;
   close(): Promise<void>;
@@ -243,6 +244,7 @@ export declare class TokenStream implements AsyncIterable<string>, AsyncDisposab
 }
 
 export declare class AutoModel implements AsyncDisposable {
+  private constructor();
   static fromPretrained(model: string, opts?: FromPretrainedOptions): Promise<AutoModel>;
 
   generate(prompt: string, opts: GenerateOptions & { stream: true }): Promise<TokenStream>;

@@ -18,27 +18,43 @@ fn push_waker(list: &mut Vec<Waker>, waker: &Waker) {
     }
 }
 
+struct CancelInner {
+    next_id: u64,
+    wakers: Vec<(u64, Waker)>,
+    callbacks: Vec<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
 pub(crate) struct CancelState {
     pub(crate) flag: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    inner: Mutex<CancelInner>,
 }
 
 impl CancelState {
     pub(crate) fn new() -> Self {
         Self {
             flag: AtomicBool::new(false),
-            wakers: Mutex::new(Vec::new()),
+            inner: Mutex::new(CancelInner {
+                next_id: 0,
+                wakers: Vec::new(),
+                callbacks: Vec::new(),
+            }),
         }
     }
 
     pub(crate) fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
-        let drained = {
-            let mut list = self.wakers.lock();
-            std::mem::take(&mut *list)
+        let (drained_wakers, drained_callbacks) = {
+            let mut inner = self.inner.lock();
+            self.flag.store(true, Ordering::Release);
+            (
+                std::mem::take(&mut inner.wakers),
+                std::mem::take(&mut inner.callbacks),
+            )
         };
-        for w in drained {
+        for (_, w) in drained_wakers {
             w.wake();
+        }
+        for (_, cb) in drained_callbacks {
+            cb();
         }
     }
 
@@ -46,9 +62,60 @@ impl CancelState {
         self.flag.load(Ordering::Acquire)
     }
 
-    pub(crate) fn register_waker(&self, waker: &Waker) {
-        let mut list = self.wakers.lock();
-        push_waker(&mut list, waker);
+    /// Registers or refreshes a keyed waker slot while not yet cancelled.
+    /// Returns `false` if already cancelled.
+    pub(crate) fn upsert_waker(&self, slot: &mut Option<u64>, waker: &Waker) -> bool {
+        let mut inner = self.inner.lock();
+        if self.is_cancelled() {
+            return false;
+        }
+        if let Some(id) = *slot
+            && let Some((_, existing)) = inner.wakers.iter_mut().find(|(k, _)| *k == id)
+        {
+            if !existing.will_wake(waker) {
+                *existing = waker.clone();
+            }
+            return true;
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.wakers.push((id, waker.clone()));
+        *slot = Some(id);
+        true
+    }
+
+    pub(crate) fn remove_waker(&self, id: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(pos) = inner.wakers.iter().position(|(k, _)| *k == id) {
+            inner.wakers.swap_remove(pos);
+        }
+    }
+
+    /// Registers a one-shot callback invoked when `cancel()` fires. If already cancelled,
+    /// invokes `cb` immediately after releasing the lock and returns `None`.
+    pub(crate) fn register_callback(&self, cb: impl FnOnce() + Send + 'static) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        if self.is_cancelled() {
+            drop(inner);
+            cb();
+            return None;
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.callbacks.push((id, Box::new(cb)));
+        Some(id)
+    }
+
+    pub(crate) fn remove_callback(&self, id: u64) {
+        let removed = {
+            let mut inner = self.inner.lock();
+            inner
+                .callbacks
+                .iter()
+                .position(|(k, _)| *k == id)
+                .map(|pos| inner.callbacks.swap_remove(pos))
+        };
+        drop(removed);
     }
 }
 
@@ -241,10 +308,6 @@ impl StreamShared {
             if self.cancel.is_cancelled() {
                 return Poll::Ready(Ok(None));
             }
-            self.cancel.register_waker(cx.waker());
-            if self.cancel.is_cancelled() {
-                return Poll::Ready(Ok(None));
-            }
             let mut st = self.inner.lock();
             if st.closed_by_consumer {
                 return Poll::Ready(Ok(None));
@@ -281,11 +344,15 @@ impl StreamShared {
 
 pub(crate) struct WorkerExitGuard {
     pub(crate) shared: Arc<StreamShared>,
+    pub(crate) parent_cancel_cb: Option<(Arc<CancelState>, u64)>,
 }
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
         self.shared.mark_worker_exited();
+        if let Some((parent, cb_id)) = self.parent_cancel_cb.take() {
+            parent.remove_callback(cb_id);
+        }
     }
 }
 
@@ -369,15 +436,23 @@ impl EngineGate {
         self: &Arc<Self>,
         cancel: Option<&Arc<CancelState>>,
     ) -> Result<EnginePermit> {
+        struct CancelWakerGuard<'a> {
+            cancel: Option<&'a Arc<CancelState>>,
+            id: Option<u64>,
+        }
+        impl Drop for CancelWakerGuard<'_> {
+            fn drop(&mut self) {
+                if let (Some(c), Some(id)) = (self.cancel, self.id.take()) {
+                    c.remove_waker(id);
+                }
+            }
+        }
+        let mut cancel_guard = CancelWakerGuard { cancel, id: None };
         poll_fn(|cx| {
-            if let Some(c) = cancel {
-                if c.is_cancelled() {
-                    return Poll::Ready(Err(generic_err("ABORT_ERR: operation aborted")));
-                }
-                c.register_waker(cx.waker());
-                if c.is_cancelled() {
-                    return Poll::Ready(Err(generic_err("ABORT_ERR: operation aborted")));
-                }
+            if let Some(c) = cancel
+                && c.is_cancelled()
+            {
+                return Poll::Ready(Err(generic_err("ABORT_ERR: operation aborted")));
             }
             let mut g = self.inner.lock();
             if !g.busy {
@@ -387,6 +462,12 @@ impl EngineGate {
                 }));
             }
             push_waker(&mut g.wakers, cx.waker());
+            drop(g);
+            if let Some(c) = cancel
+                && !c.upsert_waker(&mut cancel_guard.id, cx.waker())
+            {
+                return Poll::Ready(Err(generic_err("ABORT_ERR: operation aborted")));
+            }
             Poll::Pending
         })
         .await
@@ -410,5 +491,116 @@ impl EngineGate {
         Some(EnginePermit {
             gate: Arc::clone(self),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(test)]
+    impl CancelState {
+        fn waker_count(&self) -> usize {
+            self.inner.lock().wakers.len()
+        }
+
+        fn callback_count(&self) -> usize {
+            self.inner.lock().callbacks.len()
+        }
+    }
+
+    #[test]
+    fn reused_cancel_token_does_not_accumulate_wakers_or_callbacks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        let gate = Arc::new(EngineGate::new());
+        let reused_cancel = Arc::new(CancelState::new());
+
+        // Uncontended acquisitions never register wakers.
+        rt.block_on(async {
+            for _ in 0..8 {
+                let permit = gate
+                    .acquire_async(Some(&reused_cancel))
+                    .await
+                    .expect("uncontended permit");
+                assert_eq!(reused_cancel.waker_count(), 0);
+                drop(permit);
+            }
+        });
+
+        // Contended acquisition registers while pending and cleans up once acquired or dropped.
+        rt.block_on(async {
+            let held = gate.acquire_async(None).await.expect("initial permit");
+            let gate_waiter = Arc::clone(&gate);
+            let cancel_waiter = Arc::clone(&reused_cancel);
+            let waiter = tokio::spawn(async move {
+                gate_waiter
+                    .acquire_async(Some(&cancel_waiter))
+                    .await
+                    .expect("contended permit")
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(reused_cancel.waker_count(), 1);
+            drop(held);
+            let acquired = waiter.await.expect("waiter task");
+            assert_eq!(reused_cancel.waker_count(), 0);
+
+            // Dropped contended future also removes its waker slot.
+            let gate_dropped = Arc::clone(&gate);
+            let cancel_dropped = Arc::clone(&reused_cancel);
+            let dropped_task =
+                tokio::spawn(
+                    async move { gate_dropped.acquire_async(Some(&cancel_dropped)).await },
+                );
+            tokio::task::yield_now().await;
+            assert_eq!(reused_cancel.waker_count(), 1);
+            dropped_task.abort();
+            let _ = dropped_task.await;
+            assert_eq!(reused_cancel.waker_count(), 0);
+            drop(acquired);
+        });
+
+        // Stream cancellation is strictly one-way (parent -> stream) and cleans up on exit.
+        let child_cancel = Arc::new(CancelState::new());
+        let shared = Arc::new(StreamShared::new(Arc::clone(&child_cancel)));
+        let weak_shared = Arc::downgrade(&shared);
+        let cb_id = reused_cancel
+            .register_callback(move || {
+                if let Some(st) = weak_shared.upgrade() {
+                    st.cancel_and_disconnect();
+                }
+            })
+            .expect("callback registered");
+        assert_eq!(reused_cancel.callback_count(), 1);
+        let guard = WorkerExitGuard {
+            shared: Arc::clone(&shared),
+            parent_cancel_cb: Some((Arc::clone(&reused_cancel), cb_id)),
+        };
+        shared.cancel_and_disconnect();
+        assert!(!reused_cancel.is_cancelled());
+        drop(guard);
+        assert_eq!(reused_cancel.callback_count(), 0);
+
+        // Cancelling the parent token cancels an active stream and unblocks a full buffer.
+        let parent2 = Arc::new(CancelState::new());
+        let child2 = Arc::new(CancelState::new());
+        let shared2 = Arc::new(StreamShared::new(Arc::clone(&child2)));
+        for i in 0..STREAM_BUFFER_CAPACITY {
+            assert!(shared2.send_chunk(format!("c{i}")));
+        }
+        let weak2 = Arc::downgrade(&shared2);
+        let _ = parent2.register_callback(move || {
+            if let Some(st) = weak2.upgrade() {
+                st.cancel_and_disconnect();
+            }
+        });
+        let producer_shared = Arc::clone(&shared2);
+        let producer = std::thread::spawn(move || producer_shared.send_chunk("overflow".into()));
+        std::thread::sleep(Duration::from_millis(15));
+        parent2.cancel();
+        assert!(!producer.join().expect("producer thread"));
+        assert!(child2.is_cancelled());
     }
 }

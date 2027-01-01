@@ -382,11 +382,29 @@ def test_openai_schema_coercion_response_format_and_extra_body(
     class _Size(enum.StrEnum):
         SMALL = "small"
 
+    class _NullableEnum(enum.Enum):
+        NIL = None
+        VAL = "v"
+
     assert _schema._coerce_value_for_type(None, int) is None
+    assert _schema._coerce_value_for_type(None, _NullableEnum) is _NullableEnum.NIL
+    assert _schema._coerce_value_for_type(None, _NullableEnum | str) is _NullableEnum.NIL
+    assert _schema._coerce_value_for_type(None, _Color | None) is None
+    assert _schema._coerce_value_for_type(None, list[int]) is None
     assert _schema._coerce_value_for_type("raw", "ForwardRef") == "raw"
     assert _schema._coerce_value_for_type("not-a-color", _Color | _Size) == "not-a-color"
+    assert _schema._coerce_value_for_type([1, 2], tuple) == (1, 2)
+    with pytest.raises(TypeError, match="expected list for tuple"):
+        _schema._coerce_value_for_type("not-a-list", tuple)
     assert _schema._coerce_value_for_type([1, 2], tuple[int, ...]) == (1, 2)
-    assert _schema._coerce_value_for_type([1, 2, 3], tuple[int, int]) == (1, 2, 3)
+    assert _schema._coerce_value_for_type([], tuple[()]) == ()
+    with pytest.raises(TypeError, match="expected empty tuple"):
+        _schema._coerce_value_for_type([1], tuple[()])
+    with pytest.raises(TypeError, match="expected tuple of length 2"):
+        _schema._coerce_value_for_type([1, 2, 3], tuple[int, int])
+    assert _schema._coerce_value_for_type(
+        [{"count": 7}], tuple[int, int] | tuple[_SchemaTestDetail]
+    ) == (_SchemaTestDetail(count=7),)
     assert _schema._coerce_value_for_type({"k": "red"}, dict[str, _Color]) == {"k": _Color.RED}
     assert _schema._coerce_value_for_type([1, 2], list) == [1, 2]
     with pytest.raises(TypeError, match="expected list"):
@@ -398,7 +416,7 @@ def test_openai_schema_coercion_response_format_and_extra_body(
         _schema._coerce_value_for_type("not-none", type(None))
     assert _schema._coerce_value_for_type("passthrough", object) == "passthrough"
 
-    # Fake pydantic path in _dataclass_to_json_schema and _instantiate_dataclass
+    # Fake pydantic path in _dataclass_to_json_schema, _instantiate_dataclass, and parse_structured_text
     @dataclasses.dataclass
     class _SimpleDC:
         x: int
@@ -421,10 +439,14 @@ def test_openai_schema_coercion_response_format_and_extra_body(
         def validate_python(self, data: Mapping[str, Any]) -> Any:
             return self._cls(**data)
 
+        def validate_json(self, raw: str) -> Any:
+            return self._cls(**json.loads(raw))
+
     fake_pyd = types.SimpleNamespace(TypeAdapter=_FakeAdapter)
     monkeypatch.setattr(_schema, "_get_pydantic", lambda: fake_pyd)
     assert _schema._dataclass_to_json_schema(_SimpleDC)["type"] == "object"
     assert _schema._instantiate_dataclass(_SimpleDC, {"x": 7}) == _SimpleDC(x=7)
+    assert _schema.parse_structured_text('{"x": 9}', _SimpleDC) == _SimpleDC(x=9)
 
     @dataclasses.dataclass
     class _SelfFieldDC:
@@ -487,31 +509,69 @@ async def test_openai_streams_model_manager_and_fallback_engines(
     assert any(c.choices[0].delta.content == '{"ok": true}' for c in chunks2)
     assert chunks2[-1].choices[0].finish_reason == "stop"
 
-    # AsyncStreamMixin.__anext__ cancellation closes stream (including double-CancelledError during close)
+    # AsyncStreamMixin.__anext__ cancellation closes stream & shuts down its dedicated executor
     cancel_inner = _FakeTokenStream(["x"])
     cancel_stream = ls_openai.CompletionStream(cancel_inner, "id3", 100, "m")
+    loop_cancel = asyncio.get_running_loop()
+    orig_run_in_exec = loop_cancel.run_in_executor
 
-    async def _cancelled_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        if getattr(fn, "__name__", "") == "_step":
-            raise asyncio.CancelledError
-        return fn(*args, **kwargs)
+    def _cancelled_run_in_executor(executor: Any, fn: Any, *args: Any) -> asyncio.Future[Any]:
+        fut: asyncio.Future[Any] = loop_cancel.create_future()
+        fut.set_exception(asyncio.CancelledError())
+        return fut
 
-    monkeypatch.setattr(_streams.asyncio, "to_thread", _cancelled_to_thread)
-    with pytest.raises(asyncio.CancelledError):
-        await anext(cancel_stream)
+    monkeypatch.setattr(loop_cancel, "run_in_executor", _cancelled_run_in_executor)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await anext(cancel_stream)
+    finally:
+        monkeypatch.setattr(loop_cancel, "run_in_executor", orig_run_in_exec)
     assert cancel_inner.closed is True
 
-    cancel_inner2 = _FakeTokenStream(["x"])
-    cancel_stream2 = ls_openai.CompletionStream(cancel_inner2, "id3b", 100, "m")
+    # Explicit close racing an in-flight read leaves no queued events (#1605)
+    class _CloseDuringReadStream:
+        def __init__(self, owner_ref: list[Any], *, eof: bool) -> None:
+            self._owner_ref = owner_ref
+            self._eof = eof
+            self.closed = False
+            self.summary = {"prompt_tokens": 1, "completion_tokens": 1, "finish_reason": "stop"}
 
-    async def _always_cancelled_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        raise asyncio.CancelledError
+        def __next__(self) -> str:
+            self._owner_ref[0].close()
+            if self._eof:
+                raise StopIteration
+            return "late-chunk"
 
-    monkeypatch.setattr(_streams.asyncio, "to_thread", _always_cancelled_to_thread)
-    with pytest.raises(asyncio.CancelledError):
-        await anext(cancel_stream2)
-    assert cancel_inner2.closed is True
-    monkeypatch.undo()
+        def close(self) -> None:
+            self.closed = True
+
+    for eof_flag in (True, False):
+        chat_ref: list[Any] = []
+        chat_race = ls_openai.ChatCompletionStream(
+            _CloseDuringReadStream(chat_ref, eof=eof_flag),
+            "race-chat",
+            100,
+            "m",
+            structured_json=False,
+        )
+        chat_ref.append(chat_race)
+        _ = next(chat_race)  # drain initial assistant role chunk
+        assert chat_race._tag_parser is not None
+        chat_race._tag_parser.push("<thi")
+        with pytest.raises(StopIteration):
+            next(chat_race)
+        assert not chat_race._pending
+
+        comp_ref: list[Any] = []
+        comp_race = ls_openai.CompletionStream(
+            _CloseDuringReadStream(comp_ref, eof=eof_flag),
+            "race-comp",
+            100,
+            "m",
+        )
+        comp_ref.append(comp_race)
+        with pytest.raises(StopIteration):
+            next(comp_race)
 
     # _ModelManager: invalid model type, empty resolve, existing AutoModel instance, lazy load
     with pytest.raises(TypeError, match="model must be None"):
@@ -893,6 +953,41 @@ async def test_pass2_pr205_enum_literal_detached_cancel_and_async_chat_parity(
                 assert msg.reasoning_content == "first\nsecond"
                 assert msg.content is None
                 assert msg.tool_calls is not None and msg.tool_calls[0].function.name == "ping"
+
+        # Concurrent streaming reads do not deadlock on a 1-worker default executor (#1604).
+        release_a = threading.Event()
+        stream_b_waiting = threading.Event()
+
+        class _BlockingStream:
+            def __init__(self, *, wait_first: bool) -> None:
+                self._wait_first = wait_first
+                self._done = False
+                self.closed = False
+
+            def __next__(self) -> str:
+                if self._done:
+                    raise StopIteration
+                self._done = True
+                if self._wait_first:
+                    stream_b_waiting.set()
+                    assert release_a.wait(timeout=5.0)
+                    return "b"
+                assert stream_b_waiting.wait(timeout=5.0)
+                release_a.set()
+                return "a"
+
+            def close(self) -> None:
+                self.closed = True
+
+        s_a = ls_openai.CompletionStream(_BlockingStream(wait_first=False), "sa", 100, "m")
+        s_b = ls_openai.CompletionStream(_BlockingStream(wait_first=True), "sb", 100, "m")
+
+        async def _drain(stream: ls_openai.CompletionStream) -> list[str]:
+            async with stream:
+                return [c.choices[0].text for c in [ch async for ch in stream] if c.choices[0].text]
+
+        out_a, out_b = await asyncio.wait_for(asyncio.gather(_drain(s_a), _drain(s_b)), timeout=5.0)
+        assert out_a == ["a"] and out_b == ["b"]
     finally:
         loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
         one_worker.shutdown(wait=True)

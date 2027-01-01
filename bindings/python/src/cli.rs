@@ -19,7 +19,7 @@ use layerstream_core::{
     normalize_kv_cache_type, normalize_vram_budget_mb, validate_sample_params,
 };
 
-fn build_cancel_progress_cb(cancel: Arc<AtomicBool>) -> ProgressCallback {
+pub(crate) fn build_cancel_progress_cb(cancel: Arc<AtomicBool>) -> ProgressCallback {
     Arc::new(move |ev: &DownloadProgress| {
         if cancel.load(Ordering::Acquire) {
             return Err(HfError::DownloadFailed("cancelled by user".into()));
@@ -595,6 +595,34 @@ fn cmd_pull(py: Python<'_>, args: &[String]) -> PyResult<i32> {
     Ok(0)
 }
 
+fn save_chat_state_on_exit(
+    session: &mut LoadedSession,
+    save_state: Option<&str>,
+    turn_res: PyResult<()>,
+) -> PyResult<()> {
+    match (turn_res, save_state) {
+        (Ok(()), Some(sp)) => {
+            let saved = session
+                .engine
+                .save_state(sp)
+                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            eprintln!("[layerstream] saved {saved} KV tokens to {sp}");
+            Ok(())
+        }
+        (Ok(()), None) => Ok(()),
+        (Err(err), Some(sp)) => {
+            match session.engine.save_state(sp) {
+                Ok(saved) => eprintln!("[layerstream] saved {saved} KV tokens to {sp}"),
+                Err(save_err) => eprintln!(
+                    "[layerstream] warning: failed to save KV state to {sp}: {save_err:#}"
+                ),
+            }
+            Err(err)
+        }
+        (Err(err), None) => Err(err),
+    }
+}
+
 fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>) -> PyResult<i32> {
     let mut model: Option<String> = None;
     let mut draft_model: Option<String> = None;
@@ -890,29 +918,33 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
             role: "user".to_string(),
             content: single_prompt,
         });
-        let formatted = session
-            .engine
-            .apply_chat_template(&messages, true)
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
-        let t0 = Instant::now();
-        let summary = run_interruptible_chat(py, &mut session, &formatted, &gen_opts, None)?;
-        println!();
-        let elapsed = t0.elapsed().as_secs_f64();
-        if let Some(ref sp) = save_state {
-            let saved = session
+        let turn_res: PyResult<(GenerateSummary, f64)> = (|| {
+            let formatted = session
                 .engine
-                .save_state(sp)
+                .apply_chat_template(&messages, true)
                 .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
-            eprintln!("[layerstream] saved {saved} KV tokens to {sp}");
+            let t0 = Instant::now();
+            let summary = run_interruptible_chat(py, &mut session, &formatted, &gen_opts, None)?;
+            println!();
+            Ok((summary, t0.elapsed().as_secs_f64()))
+        })();
+        match turn_res {
+            Ok((summary, elapsed)) => {
+                save_chat_state_on_exit(&mut session, save_state.as_deref(), Ok(()))?;
+                if !quiet_stats {
+                    let snap = session.stats_snapshot();
+                    eprintln!(
+                        "[layerstream] {}",
+                        format_turn_telemetry(elapsed, Some(&summary), &snap)
+                    );
+                }
+                return Ok(0);
+            }
+            Err(err) => {
+                save_chat_state_on_exit(&mut session, save_state.as_deref(), Err(err))?;
+                return Ok(0);
+            }
         }
-        if !quiet_stats {
-            let snap = session.stats_snapshot();
-            eprintln!(
-                "[layerstream] {}",
-                format_turn_telemetry(elapsed, Some(&summary), &snap)
-            );
-        }
-        return Ok(0);
     }
 
     let st0 = session.stats_snapshot();
@@ -925,111 +957,108 @@ fn cmd_chat(py: Python<'_>, args: &[String], input_fn: Option<&Bound<'_, PyAny>>
         st0.n_layers
     );
 
-    loop {
-        let user_line = match input_fn {
-            Some(func) => match func.call1(("\n> ",)) {
-                Ok(val) => val.extract::<String>()?.trim().to_string(),
-                Err(err)
-                    if err.is_instance_of::<PyEOFError>(py)
-                        || err.is_instance_of::<PyKeyboardInterrupt>(py) =>
-                {
-                    eprintln!();
-                    break;
-                }
-                Err(err) => return Err(err),
-            },
-            None => {
-                let mut line = String::new();
-                print!("\n> ");
-                let _ = std::io::stdout().flush();
-                match std::io::stdin().read_line(&mut line) {
-                    Ok(0) => {
+    let loop_res: PyResult<()> = (|| {
+        loop {
+            let user_line = match input_fn {
+                Some(func) => match func.call1(("\n> ",)) {
+                    Ok(val) => val.extract::<String>()?.trim().to_string(),
+                    Err(err)
+                        if err.is_instance_of::<PyEOFError>(py)
+                            || err.is_instance_of::<PyKeyboardInterrupt>(py) =>
+                    {
                         eprintln!();
                         break;
                     }
-                    Ok(_) => line.trim().to_string(),
-                    Err(_) => break,
+                    Err(err) => return Err(err),
+                },
+                None => {
+                    let mut line = String::new();
+                    print!("\n> ");
+                    let _ = std::io::stdout().flush();
+                    match std::io::stdin().read_line(&mut line) {
+                        Ok(0) => {
+                            eprintln!();
+                            break;
+                        }
+                        Ok(_) => line.trim().to_string(),
+                        Err(_) => break,
+                    }
                 }
-            }
-        };
-        if user_line.is_empty() {
-            continue;
-        }
-        match user_line.as_str() {
-            "/quit" | "/exit" => break,
-            "/clear" => {
-                session.engine.kv_clear();
-                messages = system
-                    .as_ref()
-                    .map(|s| {
-                        vec![ChatMessage {
-                            role: "system".to_string(),
-                            content: s.clone(),
-                        }]
-                    })
-                    .unwrap_or_default();
-                eprintln!("[layerstream] cleared KV cache and conversation history");
+            };
+            if user_line.is_empty() {
                 continue;
             }
-            "/stats" => {
-                if let Ok(text) = serde_json::to_string_pretty(&session.stats_snapshot()) {
-                    eprintln!("{text}");
+            match user_line.as_str() {
+                "/quit" | "/exit" => break,
+                "/clear" => {
+                    session.engine.kv_clear();
+                    messages = system
+                        .as_ref()
+                        .map(|s| {
+                            vec![ChatMessage {
+                                role: "system".to_string(),
+                                content: s.clone(),
+                            }]
+                        })
+                        .unwrap_or_default();
+                    eprintln!("[layerstream] cleared KV cache and conversation history");
+                    continue;
+                }
+                "/stats" => {
+                    if let Ok(text) = serde_json::to_string_pretty(&session.stats_snapshot()) {
+                        eprintln!("{text}");
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(target) = user_line.strip_prefix("/save ") {
+                let target = target.trim();
+                match session.engine.save_state(target) {
+                    Ok(n_tok) => eprintln!("[layerstream] saved {n_tok} KV tokens -> {target}"),
+                    Err(err) => eprintln!("[layerstream] save failed: {err:#}"),
                 }
                 continue;
             }
-            _ => {}
-        }
-        if let Some(target) = user_line.strip_prefix("/save ") {
-            let target = target.trim();
-            match session.engine.save_state(target) {
-                Ok(n_tok) => eprintln!("[layerstream] saved {n_tok} KV tokens -> {target}"),
-                Err(err) => eprintln!("[layerstream] save failed: {err:#}"),
+            if let Some(target) = user_line.strip_prefix("/load ") {
+                let target = target.trim();
+                match session.engine.load_state(target) {
+                    Ok(n_tok) => eprintln!("[layerstream] restored {n_tok} KV tokens <- {target}"),
+                    Err(err) => eprintln!("[layerstream] load failed: {err:#}"),
+                }
+                continue;
             }
-            continue;
-        }
-        if let Some(target) = user_line.strip_prefix("/load ") {
-            let target = target.trim();
-            match session.engine.load_state(target) {
-                Ok(n_tok) => eprintln!("[layerstream] restored {n_tok} KV tokens <- {target}"),
-                Err(err) => eprintln!("[layerstream] load failed: {err:#}"),
+
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: user_line,
+            });
+            let formatted = session
+                .engine
+                .apply_chat_template(&messages, true)
+                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+            let t0 = Instant::now();
+            let mut reply = String::new();
+            let summary =
+                run_interruptible_chat(py, &mut session, &formatted, &gen_opts, Some(&mut reply))?;
+            println!();
+            messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: reply,
+            });
+            let elapsed = t0.elapsed().as_secs_f64();
+            if !quiet_stats {
+                let snap = session.stats_snapshot();
+                eprintln!(
+                    "[{}]",
+                    format_turn_telemetry(elapsed, Some(&summary), &snap)
+                );
             }
-            continue;
         }
+        Ok(())
+    })();
 
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: user_line,
-        });
-        let formatted = session
-            .engine
-            .apply_chat_template(&messages, true)
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
-        let t0 = Instant::now();
-        let mut reply = String::new();
-        let summary =
-            run_interruptible_chat(py, &mut session, &formatted, &gen_opts, Some(&mut reply))?;
-        println!();
-        messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: reply,
-        });
-        let elapsed = t0.elapsed().as_secs_f64();
-        if !quiet_stats {
-            let snap = session.stats_snapshot();
-            eprintln!(
-                "[{}]",
-                format_turn_telemetry(elapsed, Some(&summary), &snap)
-            );
-        }
-    }
-
-    if let Some(ref sp) = save_state {
-        let saved = session
-            .engine
-            .save_state(sp)
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
-        eprintln!("[layerstream] saved {saved} KV tokens to {sp}");
-    }
+    save_chat_state_on_exit(&mut session, save_state.as_deref(), loop_res)?;
     Ok(0)
 }
 

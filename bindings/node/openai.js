@@ -315,9 +315,11 @@ class ModelManager {
       throw new Error("OpenAI client is closed");
     }
     const rp = (async () => {
-      await this._ensureInitialLoaded();
-      if (this._closed) {
-        throw new Error("OpenAI client is closed");
+      if (!requestedModel || requestedModel === this._initialModel) {
+        await this._ensureInitialLoaded();
+        if (this._closed) {
+          throw new Error("OpenAI client is closed");
+        }
       }
       const key = requestedModel || this._defaultId;
       if (!key) {
@@ -343,7 +345,7 @@ class ModelManager {
             const loaded = await AutoModel.fromPretrained(key, this._openOptions);
             this._models.set(key, loaded);
             this._owned.add(key);
-            if (!this._defaultId) {
+            if (!this._defaultId && !this._initialModel) {
               this._defaultId = key;
             }
             return loaded;

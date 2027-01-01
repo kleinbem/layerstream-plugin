@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 import typing
 from collections import deque
@@ -84,6 +85,22 @@ async def run_detached[T](
 class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
     """Generic PEP 695 sync + async context-managed stream base."""
 
+    _async_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def _ensure_async_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._async_executor is None:
+            self._async_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="layerstream-async-read",
+            )
+        return self._async_executor
+
+    def _shutdown_async_executor(self) -> None:
+        executor = self._async_executor
+        if executor is not None:
+            self._async_executor = None
+            executor.shutdown(wait=False)
+
     def close(self) -> None:
         raise NotImplementedError
 
@@ -114,12 +131,16 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
             except StopIteration:
                 return False, None
 
+        loop = asyncio.get_running_loop()
+        executor = self._ensure_async_executor()
         try:
-            has_item, chunk = await asyncio.to_thread(_step)
+            has_item, chunk = await loop.run_in_executor(executor, _step)
         except asyncio.CancelledError:
             await run_detached(self.close)
+            self._shutdown_async_executor()
             raise
         if not has_item or chunk is None:
+            self._shutdown_async_executor()
             raise StopAsyncIteration
         return chunk
 
@@ -136,6 +157,7 @@ class AsyncStreamMixin[T](Iterator[T], AsyncIterator[T]):
 
     async def aclose(self) -> None:
         await run_detached(self.close)
+        self._shutdown_async_executor()
 
 
 class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
@@ -154,6 +176,7 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
         self._created = created
         self._model_id = model_id
         self._tag_parser = None if structured_json else StreamTagParser()
+        self._lock = threading.Lock()
         self._pending: deque[ChatCompletionChunk] = deque(
             [
                 ChatCompletionChunk(
@@ -165,11 +188,14 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
             ]
         )
         self._finished = False
+        self._closed = False
 
     @override
     def close(self) -> None:
-        self._finished = True
-        self._pending.clear()
+        with self._lock:
+            self._closed = True
+            self._finished = True
+            self._pending.clear()
         self._stream.close()
 
     def _enqueue_deltas(self, deltas: Sequence[Mapping[str, Any]]) -> None:
@@ -206,48 +232,59 @@ class ChatCompletionStream(AsyncStreamMixin[ChatCompletionChunk]):
 
     @override
     def __next__(self) -> ChatCompletionChunk:
-        while not self._pending:
-            if self._finished:
-                raise StopIteration
+        while True:
+            with self._lock:
+                if self._pending:
+                    return self._pending.popleft()
+                if self._finished or self._closed:
+                    raise StopIteration
             try:
                 piece = next(self._stream)
             except StopIteration:
-                self._finished = True
-                if self._tag_parser is not None:
-                    self._enqueue_deltas(self._tag_parser.flush())
-                summary = getattr(self._stream, "summary", None)
-                raw_reason = summary["finish_reason"] if summary else "stop"
-                finish_reason = normalize_finish_reason(
-                    raw_reason,
-                    bool(self._tag_parser is not None and self._tag_parser.has_tool_calls),
-                )
-                self._pending.append(
-                    ChatCompletionChunk(
-                        id=self._id,
-                        created=self._created,
-                        model=self._model_id,
-                        choices=[
-                            ChunkChoice(index=0, delta=ChoiceDelta(), finish_reason=finish_reason)
-                        ],
-                        usage=usage_from_summary(summary),
+                with self._lock:
+                    if self._closed:
+                        self._pending.clear()
+                        raise StopIteration from None
+                    self._finished = True
+                    if self._tag_parser is not None:
+                        self._enqueue_deltas(self._tag_parser.flush())
+                    summary = getattr(self._stream, "summary", None)
+                    raw_reason = summary["finish_reason"] if summary else "stop"
+                    finish_reason = normalize_finish_reason(
+                        raw_reason,
+                        bool(self._tag_parser is not None and self._tag_parser.has_tool_calls),
                     )
-                )
-                break
-
-            if self._tag_parser is None:
-                if piece:
                     self._pending.append(
                         ChatCompletionChunk(
                             id=self._id,
                             created=self._created,
                             model=self._model_id,
-                            choices=[ChunkChoice(index=0, delta=ChoiceDelta(content=piece))],
+                            choices=[
+                                ChunkChoice(
+                                    index=0, delta=ChoiceDelta(), finish_reason=finish_reason
+                                )
+                            ],
+                            usage=usage_from_summary(summary),
                         )
                     )
-            else:
-                self._enqueue_deltas(self._tag_parser.push(piece))
+                    return self._pending.popleft()
 
-        return self._pending.popleft()
+            with self._lock:
+                if self._closed:
+                    self._pending.clear()
+                    raise StopIteration
+                if self._tag_parser is None:
+                    if piece:
+                        self._pending.append(
+                            ChatCompletionChunk(
+                                id=self._id,
+                                created=self._created,
+                                model=self._model_id,
+                                choices=[ChunkChoice(index=0, delta=ChoiceDelta(content=piece))],
+                            )
+                        )
+                else:
+                    self._enqueue_deltas(self._tag_parser.push(piece))
 
 
 class CompletionStream(AsyncStreamMixin[Completion]):
@@ -264,35 +301,46 @@ class CompletionStream(AsyncStreamMixin[Completion]):
         self.req_id = req_id
         self.created = created
         self.model_id = model_id
+        self._lock = threading.Lock()
         self._finished = False
+        self._closed = False
         self.raw_summary: Mapping[str, Any] | None = None
 
     @override
     def close(self) -> None:
-        self._finished = True
+        with self._lock:
+            self._closed = True
+            self._finished = True
         self._stream.close()
 
     @override
     def __next__(self) -> Completion:
-        if self._finished:
-            raise StopIteration
+        with self._lock:
+            if self._finished or self._closed:
+                raise StopIteration
         try:
             piece = next(self._stream)
-            return Completion(
-                id=self.req_id,
-                created=self.created,
-                model=self.model_id,
-                choices=[CompletionChoice(text=piece, index=0, finish_reason=None)],
-            )
+            with self._lock:
+                if self._closed:
+                    raise StopIteration
+                return Completion(
+                    id=self.req_id,
+                    created=self.created,
+                    model=self.model_id,
+                    choices=[CompletionChoice(text=piece, index=0, finish_reason=None)],
+                )
         except StopIteration:
-            self._finished = True
-            summary = getattr(self._stream, "summary", None)
-            self.raw_summary = summary
-            reason = summary["finish_reason"] if summary else "stop"
-            return Completion(
-                id=self.req_id,
-                created=self.created,
-                model=self.model_id,
-                choices=[CompletionChoice(text="", index=0, finish_reason=reason)],
-                usage=usage_from_summary(summary),
-            )
+            with self._lock:
+                if self._closed:
+                    raise StopIteration from None
+                self._finished = True
+                summary = getattr(self._stream, "summary", None)
+                self.raw_summary = summary
+                reason = summary["finish_reason"] if summary else "stop"
+                return Completion(
+                    id=self.req_id,
+                    created=self.created,
+                    model=self.model_id,
+                    choices=[CompletionChoice(text="", index=0, finish_reason=reason)],
+                    usage=usage_from_summary(summary),
+                )

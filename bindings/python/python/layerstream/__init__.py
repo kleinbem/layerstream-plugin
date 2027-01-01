@@ -33,6 +33,7 @@ def _configure_native_backends() -> list[str]:
 
     # On NixOS, store-built `python3` ignores `NIX_LD_LIBRARY_PATH` and `/run/opengl-driver/lib`
     # when `dlopen`ing portable manylinux wheels; preload host C++/Vulkan/CUDA driver libraries if present.
+    # no-link: NixOS dynamic-linker architecture (not an upstream bug to wait on).
     nix_host_dirs = [
         p
         for raw_dir in os.environ.get("NIX_LD_LIBRARY_PATH", "").split(os.pathsep)

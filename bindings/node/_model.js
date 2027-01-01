@@ -160,6 +160,7 @@ class TokenStream {
     this._inner = inner;
     this._signal = signal;
     this._closed = false;
+    this._closePromise = null;
     this._onAbort = null;
     if (signal) {
       if (signal.aborted) {
@@ -188,13 +189,15 @@ class TokenStream {
     this._inner.cancel();
   }
 
-  async close() {
+  close() {
     this._detachAbort();
-    if (this._closed) {
-      return;
+    if (!this._closePromise) {
+      this._closed = true;
+      this._closePromise = (async () => {
+        await this._inner.close();
+      })();
     }
-    this._closed = true;
-    await this._inner.close();
+    return this._closePromise;
   }
 
   async [ASYNC_DISPOSE]() {

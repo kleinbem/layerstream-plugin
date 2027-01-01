@@ -34,6 +34,7 @@ pub(crate) fn map_worker_err(err: anyhow::Error) -> PyErr {
 #[pyclass(name = "NativeWorkerStream")]
 pub(crate) struct PyWorkerStream {
     inner: Mutex<Option<WorkerStream>>,
+    client: Mutex<Option<Arc<WorkerClient>>>,
     cancel_handle: layerstream_core::worker_ipc::WorkerCancelHandle,
     closed: AtomicBool,
 }
@@ -62,6 +63,8 @@ impl PyWorkerStream {
                     stream
                 });
                 *self.inner.lock() = Some(stream);
+                let released_client = self.client.lock().take();
+                py.detach(move || drop(released_client));
                 return Err(err);
             }
             if self.closed.load(Ordering::SeqCst) {
@@ -70,6 +73,8 @@ impl PyWorkerStream {
                     stream
                 });
                 *self.inner.lock() = Some(stream);
+                let released_client = self.client.lock().take();
+                py.detach(move || drop(released_client));
                 return Ok(None);
             }
 
@@ -88,6 +93,8 @@ impl PyWorkerStream {
                             stream
                         });
                         *self.inner.lock() = Some(stream);
+                        let released_client = self.client.lock().take();
+                        py.detach(move || drop(released_client));
                         return Ok(None);
                     }
                     *self.inner.lock() = Some(stream);
@@ -101,6 +108,8 @@ impl PyWorkerStream {
                         });
                     }
                     *self.inner.lock() = Some(stream);
+                    let released_client = self.client.lock().take();
+                    py.detach(move || drop(released_client));
                     return Ok(None);
                 }
                 Err(err) => {
@@ -111,9 +120,13 @@ impl PyWorkerStream {
                             stream
                         });
                         *self.inner.lock() = Some(stream);
+                        let released_client = self.client.lock().take();
+                        py.detach(move || drop(released_client));
                         return Ok(None);
                     }
                     *self.inner.lock() = Some(stream);
+                    let released_client = self.client.lock().take();
+                    py.detach(move || drop(released_client));
                     return Err(map_worker_err(err));
                 }
             }
@@ -126,15 +139,16 @@ impl PyWorkerStream {
         py.detach(move || {
             let _ = cancel_handle.cancel();
         });
-        let Some(mut stream) = self.inner.lock().take() else {
-            return Ok(());
-        };
-
-        let stream = py.detach(move || {
-            stream.close();
-            stream
-        });
-        *self.inner.lock() = Some(stream);
+        let taken = self.inner.lock().take();
+        if let Some(mut stream) = taken {
+            let stream = py.detach(move || {
+                stream.close();
+                stream
+            });
+            *self.inner.lock() = Some(stream);
+        }
+        let released_client = self.client.lock().take();
+        py.detach(move || drop(released_client));
         Ok(())
     }
 
@@ -453,6 +467,7 @@ impl PyWorkerClient {
         };
         let client = Arc::clone(&self.inner);
         if stream {
+            let stream_client = Arc::clone(&client);
             let ws = py
                 .detach(move || client.generate_stream(&prompt, &params))
                 .map_err(map_worker_err)?;
@@ -461,6 +476,7 @@ impl PyWorkerClient {
                 py,
                 PyWorkerStream {
                     inner: Mutex::new(Some(ws)),
+                    client: Mutex::new(Some(stream_client)),
                     cancel_handle,
                     closed: AtomicBool::new(false),
                 },
@@ -602,6 +618,7 @@ impl PyWorkerClient {
         };
         let client = Arc::clone(&self.inner);
         if stream {
+            let stream_client = Arc::clone(&client);
             let ws = py
                 .detach(move || client.chat_stream(&msgs, &params))
                 .map_err(map_worker_err)?;
@@ -610,6 +627,7 @@ impl PyWorkerClient {
                 py,
                 PyWorkerStream {
                     inner: Mutex::new(Some(ws)),
+                    client: Mutex::new(Some(stream_client)),
                     cancel_handle,
                     closed: AtomicBool::new(false),
                 },
