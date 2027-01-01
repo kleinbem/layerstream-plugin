@@ -29,7 +29,7 @@
   });
 
   const starterStanza = $derived(
-    `[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = "${status?.plugin_name ?? "layerstream"}"\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`,
+    `[runtime]\nmode = "on_demand"  # avoid keeping Skippy resident beside LayerStream\n\n[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = "${status?.plugin_name ?? "layerstream"}"\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`,
   );
 </script>
 

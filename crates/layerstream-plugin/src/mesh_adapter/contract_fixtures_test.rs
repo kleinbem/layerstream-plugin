@@ -101,6 +101,7 @@ fn manifest_registers_inference_provider_web_ui_config_schema_and_all_ops() {
         "allow_slow",
         "draft_model",
         "cache_dir",
+        "url",
     ] {
         assert!(
             setting_keys.contains(&expected),
@@ -149,7 +150,7 @@ fn package_manifest_json_contains_web_ui_and_config_schema() {
         .expect("config_schema field in package manifest");
     assert_eq!(
         schema["settings"].as_array().expect("settings array").len(),
-        8
+        9
     );
 }
 
@@ -548,4 +549,37 @@ async fn status_builder_dependencies_and_publisher_handle_lifecycle() {
     });
     pub_handle.install(stop_tx, jh).await;
     pub_handle.shutdown().await;
+}
+
+#[test]
+fn normalize_attach_url_and_extract_settings_validate_and_normalize() {
+    use super::{extract_settings_attach_url, normalize_attach_url};
+
+    assert_eq!(
+        normalize_attach_url("http://127.0.0.1:8080").expect("append v1"),
+        "http://127.0.0.1:8080/v1"
+    );
+    assert_eq!(
+        normalize_attach_url("https://gpu-box.lan:8443/v1/").expect("strip trailing slash"),
+        "https://gpu-box.lan:8443/v1"
+    );
+    assert!(normalize_attach_url("").is_err());
+    assert!(normalize_attach_url("tcp://127.0.0.1:8080").is_err());
+    assert!(normalize_attach_url("http://user:pass@127.0.0.1:8080/v1").is_err());
+    assert!(normalize_attach_url("http://127.0.0.1:8080/v1?foo=bar").is_err());
+    assert!(normalize_attach_url("http://127.0.0.1:8080/v1#frag").is_err());
+    assert!(normalize_attach_url("http://:8080/v1").is_err());
+
+    assert_eq!(extract_settings_attach_url("{}").expect("empty"), None);
+    assert_eq!(
+        extract_settings_attach_url(r#"{"url":"   "}"#).expect("blank"),
+        None
+    );
+    assert_eq!(
+        extract_settings_attach_url(r#"{"url":"http://127.0.0.1:8080"}"#)
+            .expect("valid")
+            .as_deref(),
+        Some("http://127.0.0.1:8080/v1")
+    );
+    assert!(extract_settings_attach_url(r#"{"url":"ftp://bad"}"#).is_err());
 }

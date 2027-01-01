@@ -167,7 +167,7 @@ describe("SettingsSection", () => {
     const cacheInput = screen.getByLabelText(/Hugging Face GGUF Cache Directory/);
     await fireEvent.input(cacheInput, { target: { value: "/new/cache/path" } });
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
-    await fireEvent.click(saveButtons[saveButtons.length - 1]!);
+    await fireEvent.click(saveButtons[saveButtons.length - 2]!);
 
     await waitFor(() => {
       expect(host.notifications.show).toHaveBeenCalledWith(
@@ -180,6 +180,29 @@ describe("SettingsSection", () => {
     await fireEvent.click(toggle);
     await waitFor(() => {
       expect(toggle).not.toBeChecked();
+    });
+  });
+
+  it("validates and saves optional attach-mode upstream URL", async () => {
+    const { host, mutations, toasts } = makeSettingsHost({});
+    render(SettingsSection, { props: { host, section: SECTION } });
+
+    const urlInput = screen.getByLabelText(/Upstream URL/);
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    const urlSave = saveButtons[saveButtons.length - 1]!;
+
+    await fireEvent.input(urlInput, { target: { value: "ftp://bad-host" } });
+    await fireEvent.click(urlSave);
+    expect(mutations).toHaveLength(0);
+    expect(toasts.some((t) => t.tone === "error" && t.title === "Invalid upstream URL")).toBe(true);
+
+    await fireEvent.input(urlInput, { target: { value: "http://127.0.0.1:8080/v1" } });
+    await fireEvent.click(urlSave);
+    await waitFor(() => {
+      expect(mutations).toContainEqual({
+        plugin: "layerstream",
+        settings: { url: "http://127.0.0.1:8080/v1" },
+      });
     });
   });
 });

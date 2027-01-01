@@ -423,6 +423,11 @@ fn main() -> Result<()> {
                 api_key,
                 engine,
             }) => {
+                if engine.url.is_some() {
+                    anyhow::bail!(
+                        "--url is only valid in plugin attach mode, not standalone serve"
+                    );
+                }
                 validate_api_key(api_key.as_deref())?;
                 let in_process = engine.in_process;
                 let server_cfg = engine.into_server_config()?;
@@ -492,6 +497,20 @@ fn main() -> Result<()> {
 }
 
 async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
+    let attach_url = match engine
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if engine.has_model_sources() {
+                anyhow::bail!("cannot combine --url (attach mode) with --model or --models-dir");
+            }
+            Some(mesh_adapter::normalize_attach_url(raw)?)
+        }
+        None => None,
+    };
     let in_process = engine.in_process;
     let has_cli_sources = engine.has_model_sources();
     let default_draft_model = engine.draft_model.clone();
@@ -525,6 +544,7 @@ async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
         has_cli_sources,
         deferred,
         managed_startup,
+        attach_url,
     )
     .await
 }

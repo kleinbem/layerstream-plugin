@@ -48,6 +48,7 @@
       prompt: string;
       max_tokens: number;
       temperature: number;
+      enable_thinking?: boolean;
     }) => void;
     onClearSmokeHistory: () => void;
     onRefreshMetrics: () => void;
@@ -61,6 +62,7 @@
   let smokePrompt = $state("Say hello in one short sentence.");
   let smokeMaxTokens = $state<number | null>(32);
   let smokeTemperature = $state<number | null>(0);
+  let disableThinking = $state(false);
 
   const effectiveModel = $derived.by<string>(() => {
     const models = status?.models ?? [];
@@ -87,6 +89,7 @@
       prompt,
       max_tokens: maxTokens,
       temperature,
+      enable_thinking: disableThinking ? false : undefined,
     });
   }
 
@@ -222,6 +225,10 @@
             <label class="field num-field">
               <span>Temp</span>
               <input type="number" min="0" max="2" step="0.1" bind:value={smokeTemperature} />
+            </label>
+            <label class="check">
+              <input type="checkbox" bind:checked={disableThinking} />
+              <span>Disable thinking</span>
             </label>
           </div>
           <div class="smoke-prompt-row">
@@ -712,6 +719,13 @@
   }
   .num-field {
     flex: 0 1 110px;
+  }
+  .check {
+    align-items: center;
+    display: flex;
+    font-size: 0.85rem;
+    gap: 6px;
+    padding: 6px 0;
   }
   input[type="text"],
   input[type="number"],

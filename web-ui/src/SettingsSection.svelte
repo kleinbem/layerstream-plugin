@@ -20,7 +20,8 @@
     | "low_vram"
     | "allow_slow"
     | "draft_model"
-    | "cache_dir";
+    | "cache_dir"
+    | "url";
 
   type SettingValues = {
     vram_budget_mb: string;
@@ -31,6 +32,7 @@
     allow_slow: boolean;
     draft_model: string;
     cache_dir: string;
+    url: string;
   };
 
   function readSetting<K extends SettingKey>(
@@ -56,6 +58,8 @@
         return String(source.draft_model ?? "") as SettingValues[K];
       case "cache_dir":
         return String(source.cache_dir ?? "") as SettingValues[K];
+      case "url":
+        return String(source.url ?? "") as SettingValues[K];
     }
   }
 
@@ -83,6 +87,7 @@
       allow_slow: savedOverrides.allow_slow ?? readSetting(visible, "allow_slow"),
       draft_model: savedOverrides.draft_model ?? readSetting(visible, "draft_model"),
       cache_dir: savedOverrides.cache_dir ?? readSetting(visible, "cache_dir"),
+      url: savedOverrides.url ?? readSetting(visible, "url"),
     };
   });
 
@@ -123,6 +128,18 @@
         host.notifications.show({
           title: "Invalid idle timeout",
           description: "Enter 0 or a positive number of seconds.",
+          tone: "error",
+        });
+        return;
+      }
+    }
+    if (key === "url") {
+      const trimmed = String(submitted).trim();
+      if (trimmed && !/^https?:\/\/[^/\s@?#]+/i.test(trimmed)) {
+        host.notifications.show({
+          title: "Invalid upstream URL",
+          description:
+            "Enter an http:// or https:// base URL without credentials, or leave empty for local managed mode.",
           tone: "error",
         });
         return;
@@ -333,6 +350,26 @@
           type="button"
           disabled={savingKeys.has("cache_dir")}
           onclick={() => saveSetting("cache_dir", fieldValue("cache_dir").trim())}
+        >
+          Save
+        </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="ls-attach-url">Upstream URL (Optional Attach Mode)</label>
+      <div class="row">
+        <input
+          id="ls-attach-url"
+          type="text"
+          value={fieldValue("url")}
+          placeholder="Leave empty for local managed mode, or http://host:8080/v1"
+          oninput={(e) => setDraft("url", e.currentTarget.value)}
+        />
+        <button
+          type="button"
+          disabled={savingKeys.has("url")}
+          onclick={() => saveSetting("url", fieldValue("url").trim())}
         >
           Save
         </button>

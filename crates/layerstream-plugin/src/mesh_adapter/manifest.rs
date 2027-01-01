@@ -3,8 +3,8 @@
 use mesh_llm_plugin::plugin_status::plugin_status;
 use mesh_llm_plugin::{
     capability, config_boolean, config_integer, config_path, config_schema, config_setting,
-    config_string, openai_http_inference_endpoint, operation, plugin_manifest, proto, web_ui,
-    web_ui_bundle, web_ui_config_section, web_ui_contribution, web_ui_page,
+    config_string, config_url, openai_http_inference_endpoint, operation, plugin_manifest, proto,
+    web_ui, web_ui_bundle, web_ui_config_section, web_ui_contribution, web_ui_page,
 };
 use serde_json::json;
 
@@ -71,6 +71,15 @@ fn build_config_schema(plugin_name: &str) -> mesh_llm_plugin::PluginConfigSchema
                 "Hugging Face GGUF cache directory (defaults to $XDG_CACHE_HOME/layerstream/models).",
             ),
         )
+        .setting(
+            config_setting("url", config_url())
+                .restart_scope(proto::PluginConfigRestartScope::PluginProcess)
+                .label("Upstream URL")
+                .description(
+                    "Optional base URL of an already-running layerstream serve endpoint (attach mode; disables local managed serving).",
+                )
+                .default_value(&json!("")),
+        )
 }
 
 fn build_web_ui_manifest() -> mesh_llm_plugin::PluginWebUiBuilder {
@@ -107,13 +116,19 @@ fn build_web_ui_manifest() -> mesh_llm_plugin::PluginWebUiBuilder {
         )
 }
 
-/// Builds the Mesh-LLM v3 `PluginManifest` for `layerstream`.
-///
-/// When `endpoint_base` is `Some`, includes the managed OpenAI-compatible inference endpoint
-/// bound for the live session; when `None`, emits the static package manifest for
-/// `--print-package-manifest` and `plugin-manifest.json`.
+/// Builds the Mesh-LLM v3 `PluginManifest` for `layerstream` in managed mode (or static package manifest).
 #[must_use]
 pub fn build_manifest(plugin_name: &str, endpoint_base: Option<&str>) -> proto::PluginManifest {
+    build_manifest_with_mode(plugin_name, endpoint_base, true)
+}
+
+/// Builds the Mesh-LLM v3 `PluginManifest` with explicit managed vs. attached endpoint mode.
+#[must_use]
+pub fn build_manifest_with_mode(
+    plugin_name: &str,
+    endpoint_base: Option<&str>,
+    managed_endpoint: bool,
+) -> proto::PluginManifest {
     let mut builder = plugin_manifest()
         .item(capability("endpoint:inference"))
         .item(capability("endpoint:inference/openai_compatible"))
@@ -176,8 +191,9 @@ pub fn build_manifest(plugin_name: &str, endpoint_base: Option<&str>) -> proto::
         ));
 
     if let Some(addr) = endpoint_base {
-        builder =
-            builder.item(openai_http_inference_endpoint(ENDPOINT_ID, addr).managed_by_plugin(true));
+        builder = builder.item(
+            openai_http_inference_endpoint(ENDPOINT_ID, addr).managed_by_plugin(managed_endpoint),
+        );
     }
 
     builder.build()

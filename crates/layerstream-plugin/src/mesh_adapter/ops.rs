@@ -696,6 +696,7 @@ pub(super) fn build_operation_router(
                         &prompt,
                         max_tokens,
                         temperature,
+                        args.enable_thinking,
                     )
                     .await
                     .map_err(|e| PluginError::internal(format!("{e:#}")))?;
@@ -909,16 +910,23 @@ async fn run_loopback_smoke_test(
     prompt: &str,
     max_tokens: u32,
     temperature: f32,
+    enable_thinking: Option<bool>,
 ) -> anyhow::Result<SmokeTestResponse> {
     let host_port = parse_loopback_host_port(endpoint_url)?;
     let started = Instant::now();
-    let payload = serde_json::to_vec(&json!({
+    let mut body = json!({
         "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": false
-    }))?;
+    });
+    if let Some(thinking) = enable_thinking
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("enable_thinking".to_string(), json!(thinking));
+    }
+    let payload = serde_json::to_vec(&body)?;
 
     let (status_code, body_bytes) = tokio::time::timeout(SMOKE_TEST_TIMEOUT, async move {
         let stream = TcpStream::connect(&host_port).await?;
@@ -1126,33 +1134,42 @@ mod tests {
         let endpoint = format!("http://{addr}/v1");
         let state = test_backend_handle();
 
-        let ok = run_loopback_smoke_test(&endpoint, &state, "content-model", "2+2?", 8, 0.0)
-            .await
-            .expect("content smoke test");
+        let ok = run_loopback_smoke_test(
+            &endpoint,
+            &state,
+            "content-model",
+            "2+2?",
+            8,
+            0.0,
+            Some(false),
+        )
+        .await
+        .expect("content smoke test");
         assert_eq!(ok.reply, "4");
         assert_eq!(ok.prompt_tokens, 10);
         assert_eq!(ok.completion_tokens, 1);
         assert_eq!(ok.finish_reason.as_deref(), Some("stop"));
         assert!(ok.decode_tok_s > 0.0);
 
-        let think = run_loopback_smoke_test(&endpoint, &state, "thinking-model", "2+2?", 4, 0.0)
-            .await
-            .expect("thinking smoke test");
+        let think =
+            run_loopback_smoke_test(&endpoint, &state, "thinking-model", "2+2?", 4, 0.0, None)
+                .await
+                .expect("thinking smoke test");
         assert_eq!(think.reply, "[reasoning] 2+2=4");
         assert_eq!(think.completion_tokens, 4);
 
-        let empty = run_loopback_smoke_test(&endpoint, &state, "empty-model", "hi", 4, 0.0)
+        let empty = run_loopback_smoke_test(&endpoint, &state, "empty-model", "hi", 4, 0.0, None)
             .await
             .expect("empty smoke test");
         assert_eq!(empty.reply, "");
         assert_eq!(empty.decode_tok_s, 0.0);
 
-        let err = run_loopback_smoke_test(&endpoint, &state, "err-model", "hi", 4, 0.0)
+        let err = run_loopback_smoke_test(&endpoint, &state, "err-model", "hi", 4, 0.0, None)
             .await
             .expect_err("500 error");
         assert!(err.to_string().contains("HTTP 500: worker OOM"), "{err}");
 
-        let bad_json = run_loopback_smoke_test(&endpoint, &state, "bad-json", "hi", 4, 0.0)
+        let bad_json = run_loopback_smoke_test(&endpoint, &state, "bad-json", "hi", 4, 0.0, None)
             .await
             .expect_err("502 error");
         assert!(
@@ -1167,6 +1184,7 @@ mod tests {
             "hi",
             4,
             0.0,
+            None,
         )
         .await
         .expect_err("non-loopback error");

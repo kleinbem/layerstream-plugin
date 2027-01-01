@@ -116,6 +116,9 @@ pub struct SmokeTestOpArgs {
     /// Sampling temperature (`0.0..=2.0`, default `0.0` greedy).
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Optional thinking-mode toggle (`false` suppresses `<think>` tokens on Qwen3 / R1 models).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
 }
 
 /// Arguments for the `search_hf` operation (read-only Hugging Face Hub GGUF repository search).

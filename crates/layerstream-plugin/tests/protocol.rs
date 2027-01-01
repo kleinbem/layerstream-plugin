@@ -1133,3 +1133,98 @@ async fn saved_settings_json_applies_to_backend_and_rejects_invalid_values() -> 
     let _ = timeout(Duration::from_secs(5), bad_child.wait()).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn attach_mode_supports_cli_url_and_settings_url_without_local_server() -> Result<()> {
+    // 1. CLI --url attach mode
+    let dir = tempfile::tempdir()?;
+    let listener = HostListener::bind(dir.path())?;
+    let mut child = plugin_command(&listener)
+        .args(["--url", "http://127.0.0.1:18080"])
+        .spawn()?;
+    let mut stream = timeout(Duration::from_secs(10), listener.accept()).await??;
+    let init = exchange(
+        &mut stream,
+        1,
+        proto::envelope::Payload::InitializeRequest(proto::InitializeRequest {
+            host_protocol_version: PROTOCOL_VERSION,
+            host_version: "layerstream-attach-test".into(),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let proto::envelope::Payload::InitializeResponse(init_resp) = init else {
+        bail!("expected InitializeResponse, got {init:?}");
+    };
+    let manifest = init_resp.manifest.context("missing manifest")?;
+    assert_eq!(manifest.endpoints.len(), 1);
+    assert!(!manifest.endpoints[0].managed_by_plugin);
+    assert_eq!(
+        manifest.endpoints[0].address.as_deref(),
+        Some("http://127.0.0.1:18080/v1")
+    );
+
+    let health = exchange(
+        &mut stream,
+        2,
+        proto::envelope::Payload::HealthRequest(proto::HealthRequest {}),
+    )
+    .await?;
+    let proto::envelope::Payload::HealthResponse(hr) = health else {
+        bail!("expected HealthResponse, got {health:?}");
+    };
+    assert!(hr.detail.contains("external_url=http://127.0.0.1:18080/v1"));
+    assert!(hr.detail.contains("state=attached"));
+
+    let _ = exchange(
+        &mut stream,
+        3,
+        proto::envelope::Payload::ShutdownRequest(proto::ShutdownRequest {
+            reason: "attach cli test done".into(),
+        }),
+    )
+    .await?;
+    drop(stream);
+    let exit = timeout(Duration::from_secs(10), child.wait()).await??;
+    assert!(exit.success());
+
+    // 2. [plugin.settings].url attach mode (no CLI --model or --url)
+    let dir2 = tempfile::tempdir()?;
+    let listener2 = HostListener::bind(dir2.path())?;
+    let mut child2 = plugin_command(&listener2).spawn()?;
+    let mut stream2 = timeout(Duration::from_secs(10), listener2.accept()).await??;
+    let init2 = exchange(
+        &mut stream2,
+        1,
+        proto::envelope::Payload::InitializeRequest(proto::InitializeRequest {
+            host_protocol_version: PROTOCOL_VERSION,
+            host_version: "layerstream-attach-settings-test".into(),
+            settings_json: json!({ "url": "http://127.0.0.1:18081/v1/" }).to_string(),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let proto::envelope::Payload::InitializeResponse(init_resp2) = init2 else {
+        bail!("expected InitializeResponse for settings.url, got {init2:?}");
+    };
+    let manifest2 = init_resp2.manifest.context("missing manifest2")?;
+    assert_eq!(manifest2.endpoints.len(), 1);
+    assert!(!manifest2.endpoints[0].managed_by_plugin);
+    assert_eq!(
+        manifest2.endpoints[0].address.as_deref(),
+        Some("http://127.0.0.1:18081/v1")
+    );
+
+    let _ = exchange(
+        &mut stream2,
+        2,
+        proto::envelope::Payload::ShutdownRequest(proto::ShutdownRequest {
+            reason: "attach settings test done".into(),
+        }),
+    )
+    .await?;
+    drop(stream2);
+    let exit2 = timeout(Duration::from_secs(10), child2.wait()).await??;
+    assert!(exit2.success());
+    Ok(())
+}
