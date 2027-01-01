@@ -20,7 +20,7 @@ Out-of-core GGUF layer-streaming LLM inference engine, Axum OpenAI HTTP/SSE serv
 | `bindings/node/` | `layerstream` Node-API (`napi9`, Node.js `>=22`, `ES2024`, Vulkan on Linux/Windows, Metal on macOS 15+) SDK and TypeScript definitions. |
 | `xtask/` | Zero-dependency pure-Rust task runner (`cargo xtask ...`). |
 | `patches/` | Opt-in `LAYERSTREAM_PATCHES` A/B benchmark overlay for local `llama.cpp` experiments (never required for default builds). |
-| `docs/` | Architecture map (`docs/architecture.md`), competitive comparison (`docs/COMPARISON.md`), hardware benchmarks (`docs/DETAILS.md`), and upstream `llama.cpp` tracking (`docs/UPSTREAM_LLAMA_CPP.md`). |
+| `docs/` | Architecture map (`docs/architecture.md`), AI agent guide (`docs/ai-agents.md`), competitive comparison (`docs/COMPARISON.md`), Web UI preview (`docs/web-ui-preview.png`), hardware benchmarks (`docs/DETAILS.md`), and upstream `llama.cpp` tracking (`docs/UPSTREAM_LLAMA_CPP.md`). |
 | `CHANGELOG.md` | Curated release notes (prepended to GitHub Release notes automatically by `release.yml`). |
 | `flake.nix` | Nix devShells (`default`, `python`, `node`, `cuda`) pinning `llama-cpp-src`. |
 
