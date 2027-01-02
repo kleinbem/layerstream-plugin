@@ -16,7 +16,6 @@ export async function callTool<T = Record<string, unknown>>(
 
 export type StatusTone = "good" | "warn" | "bad" | "neutral";
 export type ResidencyState = "idle_0mb_vram" | "loaded" | "downloading" | "error";
-export type KvCacheType = "f16" | "q8_0" | "q4_0";
 export type HardwareProfileOverride = "auto" | "edge" | "balanced" | "performance";
 
 export type NegotiatedCaps = {
@@ -115,7 +114,13 @@ export type CheckModelVerdict = {
   readonly storage_mib_s: number;
   readonly direct_io: boolean;
   readonly est_base_tps: number;
-  readonly verdict: "resident_vram" | "ok" | "no_direct_io" | "slow_storage" | string;
+  readonly verdict:
+    | "resident_vram"
+    | "ok"
+    | "no_direct_io"
+    | "slow_storage"
+    | "probe_failed"
+    | string;
   readonly warning: string | null;
 };
 
@@ -273,8 +278,32 @@ export type SmokeHistoryEntry = {
   readonly id: number;
   readonly prompt: string;
   readonly result: SmokeTestResponse;
-  readonly timestamp_ms: number;
 };
+
+/**
+ * Validate an optional attach-mode base URL matching Rust's `normalize_attach_url`:
+ * `http://` or `https://`, non-empty host, no embedded credentials, query, fragment,
+ * backslashes, or whitespace/control characters.
+ */
+export function isValidAttachUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/[\s\u0000-\u001f\u007f\\?#]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (!parsed.hostname) return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.search || parsed.hash) return false;
+    // Reject bare `user@host` (even with empty password) that `URL` strips or normalizes.
+    const afterScheme = trimmed.slice(trimmed.indexOf("://") + 3);
+    const authority = afterScheme.split("/")[0] ?? "";
+    if (!authority || authority.includes("@")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -426,14 +455,14 @@ export function buildMeshModelSnippet(
 ): string {
   const lines = [
     "[[models]]",
-    `model = "${repoId}"`,
+    `model = ${JSON.stringify(repoId)}`,
     'provider = "layerstream"',
-    `variant = "${rec.candidate.primary_file}"`,
+    `variant = ${JSON.stringify(rec.candidate.primary_file)}`,
   ];
   const rev = revision.trim();
   if (rev && rev !== "main") {
     lines.push("[models.source]");
-    lines.push(`revision = "${rev}"`);
+    lines.push(`revision = ${JSON.stringify(rev)}`);
   }
   return lines.join("\n");
 }
@@ -445,5 +474,5 @@ export function joinCachePath(cacheDir: string, relativePath: string): string {
 
 export function buildCachedModelTomlSnippet(cacheDir: string, relativePath: string): string {
   const fullPath = joinCachePath(cacheDir, relativePath);
-  return `[[plugin]]\nname = "layerstream"\nargs = ["--model", "${fullPath}"]`;
+  return `[[plugin]]\nname = "layerstream"\nargs = ["--model", ${JSON.stringify(fullPath)}]`;
 }

@@ -259,6 +259,32 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         loaded: false,
         worker_isolated: true,
     };
+    let inspect_meta = hf::RemoteGgufMetadata {
+        gguf_version: 3,
+        tensor_count: 579,
+        kv_count: 28,
+        architecture: "qwen2".to_string(),
+        name: Some("Qwen2.5-14B-Instruct".to_string()),
+        block_count: Some(48),
+        context_length: Some(32768),
+        embedding_length: Some(5120),
+        expert_count: Some(64),
+        expert_used_count: Some(8),
+        mtp_layers: 1,
+        has_mtp: true,
+        is_moe: true,
+        is_hybrid_ssm: false,
+        file_type: Some(15),
+        quantization_version: Some(2),
+    };
+    let mut inspect = serde_json::to_value(&inspect_meta).expect("serialize inspect metadata");
+    inspect
+        .as_object_mut()
+        .expect("inspect json object")
+        .insert(
+            "summary_line".to_string(),
+            json!(inspect_meta.summary_line()),
+        );
     let recommend = RecommendResponse {
         repo_id: "Qwen/Qwen2.5-14B-Instruct-GGUF".to_string(),
         revision: "main".to_string(),
@@ -366,6 +392,7 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "status": status,
         "check": check,
         "unload": unload,
+        "inspect": inspect,
         "recommend": recommend,
         "tune": tune,
         "cache_list": cache_list,
@@ -423,6 +450,7 @@ fn web_ui_contract_fixture_matches_rust_dto_shapes() {
         "status",
         "check",
         "unload",
+        "inspect",
         "recommend",
         "tune",
         "cache_list",

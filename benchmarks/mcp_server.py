@@ -427,6 +427,7 @@ def build_app() -> gr.Blocks:
             f"# ⚡ LayerStream Edge LLM Benchmarks & Live HF GGUF Fit Estimator\n"
             f"Backed by **{len(_filter_df())} bare-metal runs** on an **8 GB NVIDIA Jetson Orin Nano** "
             f"([`{DATASET_REPO}`](https://huggingface.co/datasets/{DATASET_REPO})) · "
+            f"**Latest release:** [`v0.7.0`](https://github.com/kleinbem/layerstream-plugin/releases/tag/v0.7.0) · "
             f"**Round 12 (`0.6.2`, `round12_v063`) Records:** `OLMoE-1B-7B` **15.08 tok/s** (`1.04 J/tok`), "
             f"`Qwen2.5-14B` **4.87 tok/s** (`3.49 J/tok`), `Qwen3-30B-A3B` **1.66 tok/s**, "
             f"`Qwen2.5-32B` **1.59 tok/s** (`0 MiB` swap) · **Native MCP Server enabled**."

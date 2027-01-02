@@ -24,13 +24,19 @@
   const storageIssue = $derived.by(() => {
     if (!check) return null;
     return (
-      check.models.find((m) => m.verdict === "no_direct_io" || m.verdict === "slow_storage") ?? null
+      check.models.find(
+        (m) =>
+          m.verdict === "no_direct_io" ||
+          m.verdict === "slow_storage" ||
+          m.verdict === "probe_failed",
+      ) ?? null
     );
   });
 
-  const starterStanza = $derived(
-    `[[plugin]]\nname = "${status?.plugin_name ?? "layerstream"}"\nexclusive_gpu = true  # evicts on_demand native models during LayerStream requests\n\n[plugin.settings]\nidle_timeout_secs = 0  # reap worker synchronously before EOF for exclusive_gpu\n\n[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = "${status?.plugin_name ?? "layerstream"}"\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`,
-  );
+  const starterStanza = $derived.by(() => {
+    const pluginName = JSON.stringify(status?.plugin_name ?? "layerstream");
+    return `[[plugin]]\nname = ${pluginName}\nexclusive_gpu = true  # evicts on_demand native models during LayerStream requests\n\n[plugin.settings]\nidle_timeout_secs = 0  # reap worker synchronously before EOF for exclusive_gpu\n\n[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = ${pluginName}\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`;
+  });
 </script>
 
 {#if noModels || needsTuning || storageIssue}
@@ -99,7 +105,9 @@
             <strong>
               {storageIssue.verdict === "slow_storage"
                 ? `Slow storage detected for ${storageIssue.id}`
-                : `O_DIRECT inactive for ${storageIssue.id}`}
+                : storageIssue.verdict === "probe_failed"
+                  ? `Storage probe failed for ${storageIssue.id}`
+                  : `O_DIRECT inactive for ${storageIssue.id}`}
             </strong>
             <p>
               {storageIssue.warning ??

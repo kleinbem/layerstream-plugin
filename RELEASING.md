@@ -21,13 +21,13 @@ git push origin vX.Y.Z
 ```
 
 Each release publishes:
-- Native `layerstream` plugin archives (Linux x86_64/aarch64 Vulkan, Linux CUDA 13.5+ x86_64/aarch64, macOS arm64 Metal, Windows x86_64 Vulkan/CUDA) containing `layerstream`, `plugin.toml`, `plugin-manifest.json`, `bundle/register-mesh-plugin-ui.js`, and `skills/layerstream/SKILL.md`.
-- Python wheels (`layerstream`, `layerstream-cuda13`) and Node.js N-API tarballs (`@layerstream/native`).
+- Native `layerstream` plugin archives (Linux x86_64/aarch64 Vulkan, macOS arm64 Metal, Windows x86_64 Vulkan) containing `layerstream`, `plugin.toml`, `plugin-manifest.json`, `bundle/register-mesh-plugin-ui.js`, and `skills/layerstream/SKILL.md`, plus companion Linux CUDA 13.5+ backend tarballs (`layerstream-cuda13-<target>.tar.gz` containing `libggml-cuda.so`).
+- Python wheels (`layerstream`, `layerstream-cuda13`) and Node.js N-API tarballs & addons (`layerstream` package: `layerstream-node-<version>-<triple>.tgz` and `layerstream.<triple>.node`).
 - Per-artifact `.sha256` checksums and a consolidated `SHA256SUMS` uploaded last after all assets succeed.
 
 ## Recovering an Interrupted Release
 
 If a workflow job fails transiently after pushing a tag:
 1. Check the partial GitHub Release draft/assets before re-running.
-2. Re-run only the failed job(s) in the `Release` workflow run on the validated tag commit, or trigger `workflow_dispatch` from `main` with the existing tag after confirming no conflicting assets were published.
+2. Re-run only the failed job(s) in the `Release` workflow run on the validated tag commit, or trigger `workflow_dispatch` against `--ref vX.Y.Z` with `version=vX.Y.Z` after confirming no conflicting assets were published.
 3. Verify `SHA256SUMS` matches every published archive with `sha256sum -c SHA256SUMS`.

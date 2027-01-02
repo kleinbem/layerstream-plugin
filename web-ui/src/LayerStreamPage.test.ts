@@ -446,4 +446,27 @@ describe("LayerStreamPage", () => {
     await fireEvent.click(screen.getByRole("button", { name: "LayerStream · 0 MB Idle" }));
     expect(host.navigation.openPluginPage).toHaveBeenCalledWith("streaming");
   });
+
+  it("downgrades post-unload feedback to warning when status refresh fails", async () => {
+    let statusCalls = 0;
+    const { host } = createMockHost(async (tool) => {
+      if (tool === "status") {
+        statusCalls += 1;
+        if (statusCalls > 1) throw new Error("socket closed");
+        return { ...rustContracts.status, loaded: true, state: "loaded" };
+      }
+      if (tool === "unload") return rustContracts.unload;
+      throw new Error(`unexpected tool ${tool}`);
+    });
+
+    render(LayerStreamPage, { props: { host, page: PAGE } });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Unload to 0 MB VRAM" })).toBeInTheDocument();
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Unload to 0 MB VRAM" }));
+    await waitFor(() => {
+      expect(screen.getByText("Worker evicted to 0 MB VRAM (refresh failed)")).toBeInTheDocument();
+    });
+  });
 });

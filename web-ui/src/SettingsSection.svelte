@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { MeshPluginUiHost, PluginWebUiConfigSectionRaw } from "./host-contract";
-  import { errorMessage } from "./lib/api";
+  import { errorMessage, isValidAttachUrl } from "./lib/api";
   import { themeStyleVars } from "./lib/theme";
 
   let {
@@ -74,6 +75,14 @@
   let draftOverrides = $state.raw<Partial<SettingValues>>({});
   let idleTimeoutDraft = $state<string | null>(null);
   const savingKeys = new SvelteSet<SettingKey>();
+  let mounted = true;
+
+  onMount(() => {
+    mounted = true;
+    return () => {
+      mounted = false;
+    };
+  });
 
   const baseline = $derived.by<SettingValues>(() => {
     const visible = host.config.visible.settings ?? {};
@@ -135,11 +144,11 @@
     }
     if (key === "url") {
       const trimmed = String(submitted).trim();
-      if (trimmed && !/^https?:\/\/[^/\s@?#]+/i.test(trimmed)) {
+      if (trimmed && !isValidAttachUrl(trimmed)) {
         host.notifications.show({
           title: "Invalid upstream URL",
           description:
-            "Enter an http:// or https:// base URL without credentials, or leave empty for local managed mode.",
+            "Enter an http:// or https:// base URL without credentials, query, or fragment, or leave empty for local managed mode.",
           tone: "error",
         });
         return;
@@ -152,6 +161,7 @@
         plugin: host.plugin.name,
         settings: { [key]: submitted },
       });
+      if (!mounted) return;
       const confirmed =
         updated?.settings && Object.hasOwn(updated.settings, key)
           ? readSetting(updated.settings, key)
@@ -161,8 +171,12 @@
         if (idleTimeoutDraft !== null && idleTimeoutDraft.trim() === String(submitted)) {
           idleTimeoutDraft = null;
         }
-      } else if (draftOverrides[key] === submitted) {
-        clearDraft(key);
+      } else {
+        const currentDraft = draftOverrides[key];
+        const normalizedDraft = typeof currentDraft === "string" ? currentDraft.trim() : currentDraft;
+        if (normalizedDraft === submitted) {
+          clearDraft(key);
+        }
       }
       host.notifications.show({
         title: "LayerStream setting updated",
@@ -170,6 +184,7 @@
         tone: "success",
       });
     } catch (err: unknown) {
+      if (!mounted) return;
       // Revert auto-saved toggles/selects to the last confirmed value, but retain manual text/number
       // drafts so operators can fix or retry without retyping.
       if (AUTO_SAVE_KEYS.has(key) && draftOverrides[key] === submitted) {
@@ -181,7 +196,9 @@
         tone: "error",
       });
     } finally {
-      savingKeys.delete(key);
+      if (mounted) {
+        savingKeys.delete(key);
+      }
     }
   }
 </script>
