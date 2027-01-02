@@ -43,7 +43,7 @@ reported to the respective upstream project.
   `LAYERSTREAM_BACKEND_DIR`, `LAYERSTREAM_BACKEND_DIRS`,
   `MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR`, and (on NixOS) `NIX_LD_LIBRARY_PATH`
   control dynamic loading of native `ggml` backend shared libraries. They carry
-  the same trust boundary as `LD_LIBRARY_PATH`; do not run `layerstream-plugin`
+  the same trust boundary as `LD_LIBRARY_PATH`; do not run `layerstream`
   with untrusted environment variables or elevated privileges.
 - **Standalone HTTP server (`serve` / `start_server`):** Binds to `127.0.0.1` by
   default. When binding to a non-loopback address, require authentication:

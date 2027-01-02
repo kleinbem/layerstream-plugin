@@ -100,7 +100,7 @@ and [`.github/workflows/node-bindings.yml`](.github/workflows/node-bindings.yml)
 | `check` | Version & `llama.cpp` pin sync, 2,000 LoC cap, `rustfmt`, opt-in patch check, `clippy -D warnings`, workspace tests, `cargo doc -D warnings`, Vulkan dynamic-backends release smoke archive (`--print-package-manifest` / `plugin-manifest.json`) |
 | `Web UI (Svelte)` | `npm audit --audit-level=high`, `svelte-check`, UI token audit, Vitest suite, and `bundle/register-mesh-plugin-ui.js` rebuild parity |
 | `plugin-protocol` | Mesh-LLM v3 IPC protocol & lifecycle tests on macOS (Unix socket) and Windows (named pipe) |
-| `asan-ubsan` / `tsan` | C++20 `stream_engine.cpp` parity tests under ASan+UBSan and TSan |
+| `asan-ubsan` / `tsan` | C++23 `stream_engine.cpp` parity tests under ASan+UBSan and TSan |
 | `audit` | `cargo-audit` across all 3 `Cargo.lock` files, `cargo-deny` (`deny.toml`), `osv-scanner`, and `zizmor --offline` workflow audit |
 | `binary-size` | Stripped release binary (`<= 14,000 KB`) and `--version` cold-start (`<= 250 ms`) budgets |
 | `coverage` / `coverage-cpp` / `coverage-rust-core` | Per-crate Rust and per-file C++ coverage gates |

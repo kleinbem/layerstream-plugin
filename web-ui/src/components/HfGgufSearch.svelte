@@ -33,7 +33,7 @@
 <div class="hf-box">
   <button
     type="button"
-    class="btn sm"
+    class="btn"
     aria-expanded={open}
     onclick={() => (open = !open)}
   >
@@ -57,7 +57,7 @@
         />
         <button
           type="button"
-          class="btn primary sm"
+          class="btn primary"
           disabled={busyOp !== null || query.trim().length === 0}
           onclick={handleSearch}
         >
@@ -80,7 +80,7 @@
               </div>
               <button
                 type="button"
-                class="btn sm"
+                class="btn"
                 disabled={busyOp !== null}
                 onclick={() => {
                   onPickRepo(item.id);

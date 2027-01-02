@@ -76,6 +76,8 @@
   let nextHistoryId = 1;
   let activeRefreshController: AbortController | null = null;
   let consecutivePollFailures = 0;
+  let cacheRequestSeq = 0;
+  let tuneInspectSeq = 0;
 
   function setViewMode(next: UiViewMode): void {
     viewMode = next;
@@ -90,6 +92,7 @@
   }
 
   function notifyFeedback(tone: "good" | "bad" | "warn", title: string, detail?: string): void {
+    if (!mounted) return;
     // Transient success notices render in the host top bar; keep inline banners for warnings/errors.
     feedback = tone === "good" ? null : { tone, title, detail };
     host.notifications.show({
@@ -99,9 +102,9 @@
     });
   }
 
-  async function refreshStatus(periodic = false): Promise<void> {
+  async function refreshStatus(periodic = false): Promise<boolean> {
     if (periodic && (activeRefreshController !== null || document.hidden)) {
-      return;
+      return true;
     }
     activeRefreshController?.abort();
     const controller = new AbortController();
@@ -109,14 +112,15 @@
 
     try {
       const st = await callTool<StatusResponse>(host, "status", {}, controller.signal);
-      if (!mounted || controller.signal.aborted) return;
+      if (!mounted || controller.signal.aborted) return false;
       status = st;
       consecutivePollFailures = 0;
       if (feedback?.title === "Refresh failed" || feedback?.title === "Connection interrupted") {
         feedback = null;
       }
+      return true;
     } catch (err: unknown) {
-      if (!mounted || controller.signal.aborted) return;
+      if (!mounted || controller.signal.aborted) return false;
       if (periodic) {
         consecutivePollFailures += 1;
         if (consecutivePollFailures >= 2) {
@@ -130,6 +134,7 @@
         consecutivePollFailures = 0;
         feedback = { tone: "bad", title: "Refresh failed", detail: errorMessage(err) };
       }
+      return false;
     } finally {
       if (activeRefreshController === controller) {
         activeRefreshController = null;
@@ -141,12 +146,13 @@
   }
 
   async function loadCache(): Promise<boolean> {
+    const seq = ++cacheRequestSeq;
     try {
       const res = await callTool<CacheListResponse>(host, "cache_list", {});
-      if (mounted) cache = res;
+      if (mounted && seq === cacheRequestSeq) cache = res;
       return true;
     } catch (err: unknown) {
-      if (mounted) {
+      if (mounted && seq === cacheRequestSeq) {
         notifyFeedback("bad", "Cache list failed", errorMessage(err));
       }
       return false;
@@ -154,11 +160,12 @@
   }
 
   async function loadTuneInspect(): Promise<void> {
+    const seq = ++tuneInspectSeq;
     try {
       const res = await callTool<TuneResponse>(host, "tune", { mode: "inspect" });
-      if (mounted) tune = res;
+      if (mounted && seq === tuneInspectSeq) tune = res;
     } catch (err: unknown) {
-      if (mounted) {
+      if (mounted && seq === tuneInspectSeq) {
         notifyFeedback("bad", "Tuning inspect failed", errorMessage(err));
       }
     }
@@ -179,11 +186,15 @@
   function handleUnload(): void {
     void runAction("Unload worker", async () => {
       const res = await callTool<UnloadResponse>(host, "unload", {});
-      await refreshStatus(false);
-      notifyFeedback(
-        "good",
-        res.unloaded ? "Worker evicted to 0 MB VRAM" : "Already idle at 0 MB VRAM",
-      );
+      if (!mounted) return;
+      const refreshed = await refreshStatus(false);
+      if (!mounted) return;
+      const baseTitle = res.unloaded ? "Worker evicted to 0 MB VRAM" : "Already idle at 0 MB VRAM";
+      if (refreshed) {
+        notifyFeedback("good", baseTitle);
+      } else {
+        notifyFeedback("warn", `${baseTitle} (refresh failed)`, "Status panel may be stale");
+      }
     });
   }
 
@@ -243,13 +254,18 @@
       try {
         const res = await callTool<PullResponse>(host, "pull", { spec });
         if (!mounted) return;
-        await loadCache();
+        const refreshed = await loadCache();
         if (!mounted) return;
-        notifyFeedback(
-          "good",
-          `Downloaded ${quant}`,
-          `${formatGiB(res.total_gib)} (${res.shard_count} shard${res.shard_count === 1 ? "" : "s"}) — open Model Cache to Activate`,
-        );
+        const detail = `${formatGiB(res.total_gib)} (${res.shard_count} shard${res.shard_count === 1 ? "" : "s"}) — open Model Cache to Activate`;
+        if (refreshed) {
+          notifyFeedback("good", `Downloaded ${quant}`, detail);
+        } else {
+          notifyFeedback(
+            "warn",
+            `Downloaded ${quant} (cache refresh failed)`,
+            `${detail}; cache list may be stale`,
+          );
+        }
       } finally {
         if (mounted) pullingUri = null;
       }
@@ -264,13 +280,15 @@
           relative_path: relativePath,
         });
         if (!mounted) return;
-        await Promise.all([refreshStatus(false), loadCache()]);
+        const [statusOk, cacheOk] = await Promise.all([refreshStatus(false), loadCache()]);
         if (!mounted) return;
-        notifyFeedback(
-          "good",
-          res.already_registered ? "Model already active" : "Activated cached model",
-          `${res.model.id} (${res.model.architecture}, ${formatGiB(res.model.file_gib)}, 0 MB idle VRAM)`,
-        );
+        const title = res.already_registered ? "Model already active" : "Activated cached model";
+        const detail = `${res.model.id} (${res.model.architecture}, ${formatGiB(res.model.file_gib)}, 0 MB idle VRAM)`;
+        if (statusOk && cacheOk) {
+          notifyFeedback("good", title, detail);
+        } else {
+          notifyFeedback("warn", `${title} (refresh failed)`, `${detail} — view may be stale`);
+        }
       } finally {
         if (mounted) activatingPath = null;
       }
@@ -306,16 +324,16 @@
         id: nextHistoryId++,
         prompt: args.prompt,
         result: res,
-        timestamp_ms: Date.now(),
       };
       smokeHistory = [entry, ...smokeHistory].slice(0, 10);
-      await refreshStatus(false);
+      const refreshed = await refreshStatus(false);
       if (!mounted) return;
-      notifyFeedback(
-        "good",
-        "Smoke test complete",
-        `${res.model} · ${res.completion_tokens} tok in ${res.elapsed_secs.toFixed(2)}s (${res.decode_tok_s.toFixed(1)} tok/s)`,
-      );
+      const detail = `${res.model} · ${res.completion_tokens} tok in ${res.elapsed_secs.toFixed(2)}s (${res.decode_tok_s.toFixed(1)} tok/s)`;
+      if (refreshed) {
+        notifyFeedback("good", "Smoke test complete", detail);
+      } else {
+        notifyFeedback("warn", "Smoke test complete (refresh failed)", `${detail} — status may be stale`);
+      }
     });
   }
 
@@ -393,12 +411,14 @@
       const res = await callTool<TuneResponse>(host, "tune", args);
       if (!mounted) return;
       tune = res;
-      await refreshStatus(false);
-      notifyFeedback(
-        "good",
-        "I/O benchmark complete",
-        res.saved_path ? `Saved profile to ${res.saved_path}` : "Dry run complete",
-      );
+      const refreshed = await refreshStatus(false);
+      if (!mounted) return;
+      const detail = res.saved_path ? `Saved profile to ${res.saved_path}` : "Dry run complete";
+      if (refreshed) {
+        notifyFeedback("good", "I/O benchmark complete", detail);
+      } else {
+        notifyFeedback("warn", "I/O benchmark complete (refresh failed)", `${detail} — status may be stale`);
+      }
     });
   }
 

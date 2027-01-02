@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import rustContracts from "../../tests/fixtures/rust-contracts.json";
 import {
+  buildCachedModelTomlSnippet,
   buildMeshModelSnippet,
   checkVerdictLabel,
   checkVerdictTone,
@@ -9,6 +10,7 @@ import {
   formatGiB,
   formatMiB,
   formatSpeed,
+  isValidAttachUrl,
   metricsUrlFromEndpoint,
   quantVerdictTone,
   stateLabel,
@@ -16,6 +18,7 @@ import {
   type CacheDeleteResponse,
   type CacheListResponse,
   type CheckResponse,
+  type InspectResponse,
   type MetricsResponse,
   type PullResponse,
   type RecommendResponse,
@@ -95,6 +98,29 @@ describe("api formatting & status helpers", () => {
     );
     expect(pinnedSnippet).toContain("[models.source]");
     expect(pinnedSnippet).toContain('revision = "review-branch"');
+
+    // Escapes Windows backslashes and quotes/newlines cleanly as TOML basic strings.
+    const winSnippet = buildCachedModelTomlSnippet("C:\\Users\\alice\\cache", "org/model.gguf");
+    expect(winSnippet).toContain('args = ["--model", "C:\\\\Users\\\\alice\\\\cache/org/model.gguf"]');
+
+    const quotedSnippet = buildMeshModelSnippet('org/repo"evil\nkey=1', "main", rec);
+    expect(quotedSnippet).toContain('model = "org/repo\\"evil\\nkey=1"');
+    expect(quotedSnippet).not.toContain("\nkey=1");
+  });
+
+  it("validates attach-mode URLs matching Rust normalize_attach_url", () => {
+    expect(isValidAttachUrl("http://127.0.0.1:8080/v1")).toBe(true);
+    expect(isValidAttachUrl("https://gpu-box.lan:8443/v1")).toBe(true);
+    expect(isValidAttachUrl("http://[::1]:8080/v1")).toBe(true);
+    expect(isValidAttachUrl("")).toBe(false);
+    expect(isValidAttachUrl("ftp://127.0.0.1:8080/v1")).toBe(false);
+    expect(isValidAttachUrl("http://user:pass@127.0.0.1:8080/v1")).toBe(false);
+    expect(isValidAttachUrl("http://user@127.0.0.1:8080/v1")).toBe(false);
+    expect(isValidAttachUrl("http://127.0.0.1:8080/v1?x=1")).toBe(false);
+    expect(isValidAttachUrl("http://127.0.0.1:8080/v1#frag")).toBe(false);
+    expect(isValidAttachUrl("http://:8080/v1")).toBe(false);
+    expect(isValidAttachUrl("http://127.0.0.1:8080/v1\\bad")).toBe(false);
+    expect(isValidAttachUrl("http://127.0.0.1:8080/v1 with space")).toBe(false);
   });
 
   it("extracts error messages from Error, object, and string inputs", () => {
@@ -107,6 +133,7 @@ describe("api formatting & status helpers", () => {
     const status: StatusResponse = rustContracts.status;
     const check: CheckResponse = rustContracts.check;
     const unload: UnloadResponse = rustContracts.unload;
+    const inspect: InspectResponse = rustContracts.inspect;
     const recommend: RecommendResponse = rustContracts.recommend;
     const tune: TuneResponse = rustContracts.tune;
     const cacheList: CacheListResponse = rustContracts.cache_list;
@@ -135,6 +162,8 @@ describe("api formatting & status helpers", () => {
     expect(status.plugin_name).toBe("layerstream");
     expect(check.hardware_fingerprint).toBe(tune.hardware_fingerprint);
     expect(unload.loaded).toBe(false);
+    expect(inspect.architecture).toBe("qwen2");
+    expect(inspect.has_mtp).toBe(true);
     expect(recommend.candidates.length).toBeGreaterThan(0);
     expect(cacheList.entries[0]?.active).toBe(true);
     expect(cacheDelete.freed_gib).toBe(4.0);

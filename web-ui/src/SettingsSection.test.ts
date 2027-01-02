@@ -191,12 +191,20 @@ describe("SettingsSection", () => {
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     const urlSave = saveButtons[saveButtons.length - 1]!;
 
-    await fireEvent.input(urlInput, { target: { value: "ftp://bad-host" } });
-    await fireEvent.click(urlSave);
+    for (const invalid of [
+      "ftp://bad-host",
+      "http://user:pass@127.0.0.1:8080/v1",
+      "http://127.0.0.1:8080/v1?x=1",
+      "http://127.0.0.1:8080/v1#frag",
+      "http://:8080/v1",
+    ]) {
+      await fireEvent.input(urlInput, { target: { value: invalid } });
+      await fireEvent.click(urlSave);
+    }
     expect(mutations).toHaveLength(0);
-    expect(toasts.some((t) => t.tone === "error" && t.title === "Invalid upstream URL")).toBe(true);
+    expect(toasts.filter((t) => t.tone === "error" && t.title === "Invalid upstream URL")).toHaveLength(5);
 
-    await fireEvent.input(urlInput, { target: { value: "http://127.0.0.1:8080/v1" } });
+    await fireEvent.input(urlInput, { target: { value: "  http://127.0.0.1:8080/v1  " } });
     await fireEvent.click(urlSave);
     await waitFor(() => {
       expect(mutations).toContainEqual({
@@ -204,5 +212,29 @@ describe("SettingsSection", () => {
         settings: { url: "http://127.0.0.1:8080/v1" },
       });
     });
+    // Trimmed draft clears cleanly once saved instead of staying padded in the input.
+    expect(urlInput).toHaveValue("http://127.0.0.1:8080/v1");
+  });
+
+  it("does not fire notifications when unmounted while save is in flight", async () => {
+    let resolveMutation!: (val: { plugin: string; settings: Record<string, unknown> }) => void;
+    const { host, toasts } = makeSettingsHost({ cache_dir: "/old" });
+    (host.config.requestMutation as ReturnType<typeof vi.fn>).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMutation = resolve;
+        }),
+    );
+
+    const { unmount } = render(SettingsSection, { props: { host, section: SECTION } });
+    const cacheInput = screen.getByLabelText(/Hugging Face GGUF Cache Directory/);
+    await fireEvent.input(cacheInput, { target: { value: "/new" } });
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await fireEvent.click(saveButtons[saveButtons.length - 2]!);
+
+    unmount();
+    resolveMutation({ plugin: "layerstream", settings: { cache_dir: "/new" } });
+    await Promise.resolve();
+    expect(toasts).toHaveLength(0);
   });
 });
