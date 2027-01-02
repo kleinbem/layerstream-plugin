@@ -1,6 +1,7 @@
 //! OperationRouter handlers backing both Mesh-LLM MCP/CLI calls and the Svelte 5 Web UI.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,8 @@ use layerstream_core::{
     run_dir_storage_sweep, run_storage_sweep,
 };
 use layerstream_server::{
-    ModelRegistry, OVERSIZE_GUARD_BYTES, VRAM_FIT_HEADROOM_BYTES, evaluate_slow_storage_guard,
-    format_prometheus_metrics,
+    ModelEntry, ModelRegistry, OVERSIZE_GUARD_BYTES, VRAM_FIT_HEADROOM_BYTES,
+    evaluate_slow_storage_guard, format_prometheus_metrics,
 };
 use mesh_llm_plugin::{OperationRouter, PluginError, json_schema_operation};
 use parking_lot::RwLock as StdRwLock;
@@ -39,6 +40,78 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 const MAX_SMOKE_PROMPT_CHARS: usize = 4096;
 const MAX_SMOKE_TOKENS: u32 = 256;
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(180);
+const GPU_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl From<&ModelEntry> for ModelStatusEntry {
+    fn from(entry: &ModelEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            path: entry.path.display().to_string(),
+            architecture: entry.meta.architecture.clone(),
+            n_layers: entry.meta.n_layers,
+            context_length: entry.meta.context_length,
+            file_bytes: entry.meta.total_file_bytes,
+            file_gib: entry.meta.total_file_bytes as f64 / BYTES_PER_GIB,
+            has_draft: entry.draft_path.is_some(),
+            has_mtp: entry.meta.has_mtp,
+        }
+    }
+}
+
+fn parse_gpu_probe_output(stdout: &str) -> Option<(u64, u64)> {
+    let mut parts = stdout.split_whitespace();
+    let free = parts.next()?.parse::<u64>().ok()?;
+    let total = parts.next()?.parse::<u64>().ok()?;
+    (total > 0 && parts.next().is_none()).then_some((free, total))
+}
+
+/// Probes GPU memory without pinning a persistent CUDA/Vulkan driver context in the
+/// parent coordinator process when isolated worker mode is active.
+pub(crate) fn probe_gpu_memory_for_state(use_gpu: bool, isolated: bool) -> Option<(u64, u64)> {
+    if !use_gpu {
+        return None;
+    }
+    if !isolated {
+        return StreamEngine::probe_gpu_memory(true);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut child = StdCommand::new(exe)
+        .arg("_probe_gpu")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + GPU_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut pipe, &mut stdout);
+                }
+                return parse_gpu_probe_output(&stdout);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!("isolated GPU memory probe timed out");
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
 
 /// Collects every on-disk GGUF file required by currently registered models, including
 /// primary weights, every shard of split GGUFs, and optional speculative draft models.
@@ -126,17 +199,7 @@ pub(super) fn build_status_response(
     let models: Vec<ModelStatusEntry> = registry
         .list()
         .into_iter()
-        .map(|m| ModelStatusEntry {
-            id: m.id.clone(),
-            path: m.path.display().to_string(),
-            architecture: m.meta.architecture.clone(),
-            n_layers: m.meta.n_layers,
-            context_length: m.meta.context_length,
-            file_bytes: m.meta.total_file_bytes,
-            file_gib: m.meta.total_file_bytes as f64 / BYTES_PER_GIB,
-            has_draft: m.draft_path.is_some(),
-            has_mtp: m.meta.has_mtp,
-        })
+        .map(ModelStatusEntry::from)
         .collect();
 
     StatusResponse {
@@ -231,11 +294,8 @@ pub(super) fn build_operation_router(
                     let resp = tokio::task::spawn_blocking(move || {
                         let cfg = state.config_snapshot();
                         let registry = state.registry_snapshot();
-                        let gpu_mem = if cfg.use_gpu {
-                            StreamEngine::probe_gpu_memory(true)
-                        } else {
-                            None
-                        };
+                        let gpu_mem =
+                            probe_gpu_memory_for_state(cfg.use_gpu, state.is_isolated());
                         let probe_path = registry
                             .list()
                             .first()
@@ -393,6 +453,7 @@ pub(super) fn build_operation_router(
 
     // 5. recommend
     {
+        let state = state.clone();
         let cache_dir = cache_dir.clone();
         router.add_json::<RecommendOpArgs, Value, _>(
             json_schema_operation::<RecommendOpArgs>(
@@ -400,6 +461,7 @@ pub(super) fn build_operation_router(
                 "Query a Hugging Face GGUF repository and rank quants for the host's GPU VRAM and NVMe bandwidth with estimated decode speed.",
             ),
             move |args, _ctx| {
+                let state = state.clone();
                 let cache_dir = cache_dir.read().clone();
                 Box::pin(async move {
                     let repo = args.repo.trim().to_string();
@@ -412,10 +474,13 @@ pub(super) fn build_operation_router(
                     let no_draft = args.no_draft;
 
                     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<RecommendResponse> {
+                        let cfg = state.config_snapshot();
                         let (repo_id, rev) = hf::parse_repo_and_revision(&repo, revision.as_deref())?;
                         let (free_vram_bytes, vram_fallback) = if let Some(gb) = free_ram_gb {
                             ((gb.max(0.5) * BYTES_PER_GIB) as u64, false)
-                        } else if let Some((free, _)) = StreamEngine::probe_gpu_memory(true) {
+                        } else if let Some((free, _)) =
+                            probe_gpu_memory_for_state(cfg.use_gpu, state.is_isolated())
+                        {
                             (free, false)
                         } else {
                             // Graceful fallback for headless/CPU-only/iGPU hosts so UI advisor stays usable.
@@ -497,7 +562,10 @@ pub(super) fn build_operation_router(
                         // Profile the exact storage stack that will be benchmarked:
                         // explicit `model` path when given, otherwise `cache_dir` (the temporary
                         // probe file default) so the saved fingerprint matches the measured drive.
-                        let _ = std::fs::create_dir_all(&cache_dir);
+                        // Keep `TuneMode::Inspect` strictly read-only without creating directories.
+                        if mode == TuneMode::Run && model_arg.is_none() {
+                            let _ = std::fs::create_dir_all(&cache_dir);
+                        }
                         let probe_path = model_arg.as_deref().unwrap_or(cache_dir.as_path());
                         let hw =
                             HardwareProfile::detect(probe_path, cfg.use_gpu, false, resolved_profile);
@@ -818,51 +886,53 @@ fn register_cached_model(
     explicit_id: Option<String>,
 ) -> anyhow::Result<RegisterCachedResponse> {
     let (_canon_root, canon_target, _) = resolve_cached_gguf(cache_dir, relative_path)?;
-    let mut registry = state.registry_snapshot();
 
-    if let Some(existing) = registry
-        .list()
-        .into_iter()
-        .find(|m| std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target)
+    if let Some(existing) =
+        state.registry_snapshot().list().into_iter().find(|m| {
+            std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target
+        })
     {
         return Ok(RegisterCachedResponse {
-            model: ModelStatusEntry {
-                id: existing.id.clone(),
-                path: existing.path.display().to_string(),
-                architecture: existing.meta.architecture.clone(),
-                n_layers: existing.meta.n_layers,
-                context_length: existing.meta.context_length,
-                file_bytes: existing.meta.total_file_bytes,
-                file_gib: existing.meta.total_file_bytes as f64 / BYTES_PER_GIB,
-                has_draft: existing.draft_path.is_some(),
-                has_mtp: existing.meta.has_mtp,
-            },
+            model: ModelStatusEntry::from(existing),
             already_registered: true,
         });
     }
 
-    registry.register_file(&canon_target, explicit_id, None)?;
-    let entry = registry
-        .list()
-        .into_iter()
-        .find(|m| std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target)
-        .ok_or_else(|| anyhow::anyhow!("registered model disappeared from registry"))?
-        .clone();
-    state.set_registry(registry);
+    // Validate GGUF headers and reject secondary shards outside the registry write lock.
+    let prepared = ModelRegistry::prepare_file_entry(&canon_target, explicit_id, None)?;
 
-    Ok(RegisterCachedResponse {
-        model: ModelStatusEntry {
-            id: entry.id,
-            path: entry.path.display().to_string(),
-            architecture: entry.meta.architecture,
-            n_layers: entry.meta.n_layers,
-            context_length: entry.meta.context_length,
-            file_bytes: entry.meta.total_file_bytes,
-            file_gib: entry.meta.total_file_bytes as f64 / BYTES_PER_GIB,
-            has_draft: entry.draft_path.is_some(),
-            has_mtp: entry.meta.has_mtp,
-        },
-        already_registered: false,
+    state.update_registry(|registry| {
+        if let Some(existing) = registry.list().into_iter().find(|m| {
+            std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target
+        }) {
+            return (
+                Ok(RegisterCachedResponse {
+                    model: ModelStatusEntry::from(existing),
+                    already_registered: true,
+                }),
+                false,
+            );
+        }
+        if let Some(conflict) = registry.get(&prepared.id) {
+            return (
+                Err(anyhow::anyhow!(
+                    "model id '{}' is already registered for '{}'; pass an explicit id to register '{}'",
+                    prepared.id,
+                    conflict.path.display(),
+                    relative_path
+                )),
+                false,
+            );
+        }
+        let status_entry = ModelStatusEntry::from(&prepared);
+        registry.register_entry(prepared);
+        (
+            Ok(RegisterCachedResponse {
+                model: status_entry,
+                already_registered: false,
+            }),
+            true,
+        )
     })
 }
 
@@ -1018,6 +1088,7 @@ async fn run_loopback_smoke_test(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use axum::{Json, Router, http::StatusCode, routing::post};
@@ -1028,7 +1099,8 @@ mod tests {
 
     use super::{
         BackendHandle, build_metrics_response, measure_downloaded_shards,
-        metrics_url_from_endpoint, parse_loopback_host_port, run_loopback_smoke_test,
+        metrics_url_from_endpoint, parse_gpu_probe_output, parse_loopback_host_port,
+        register_cached_model, run_loopback_smoke_test,
     };
 
     fn test_backend_handle() -> BackendHandle {
@@ -1211,5 +1283,119 @@ mod tests {
         assert_eq!(resp.metrics_url, "http://127.0.0.1:41234/metrics");
         assert!(!resp.loaded);
         assert!(resp.text.contains("layerstream_requests_total 0"));
+    }
+
+    #[test]
+    fn parse_gpu_probe_output_validates_format() {
+        assert_eq!(parse_gpu_probe_output("4096 8192\n"), Some((4096, 8192)));
+        assert_eq!(parse_gpu_probe_output("0 8192"), Some((0, 8192)));
+        assert_eq!(parse_gpu_probe_output("4096 0"), None);
+        assert_eq!(parse_gpu_probe_output("4096 8192 extra"), None);
+        assert_eq!(parse_gpu_probe_output("bad"), None);
+    }
+
+    #[test]
+    fn register_cached_model_rejects_secondary_shards_and_id_collisions() {
+        fn write_tiny_gguf(path: &Path) {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&2u64.to_le_bytes());
+            for (k, v_str, v_u32) in [
+                ("general.architecture", Some("llama"), None),
+                ("llama.block_count", None, Some(4u32)),
+            ] {
+                bytes.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(k.as_bytes());
+                if let Some(s) = v_str {
+                    bytes.extend_from_slice(&8u32.to_le_bytes());
+                    bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(s.as_bytes());
+                } else if let Some(n) = v_u32 {
+                    bytes.extend_from_slice(&4u32.to_le_bytes());
+                    bytes.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            while bytes.len() % 32 != 0 {
+                bytes.push(0);
+            }
+            std::fs::write(path, bytes).expect("write tiny gguf");
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_a = tmp.path().join("org-a");
+        let dir_b = tmp.path().join("org-b");
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+        write_tiny_gguf(&dir_a.join("shared.gguf"));
+        write_tiny_gguf(&dir_b.join("shared.gguf"));
+        write_tiny_gguf(&dir_a.join("split-00001-of-00002.gguf"));
+        write_tiny_gguf(&dir_a.join("split-00002-of-00002.gguf"));
+
+        let coord = crate::worker::WorkerCoordinator::new(test_backend_handle().config_snapshot())
+            .expect("isolated coordinator");
+        let state = BackendHandle::Isolated(coord.clone());
+        let gen0 = coord.registry_generation();
+
+        // Secondary shard is rejected cleanly without bumping registry_generation.
+        let shard_err =
+            register_cached_model(&state, tmp.path(), "org-a/split-00002-of-00002.gguf", None)
+                .expect_err("secondary shard must be rejected");
+        assert!(
+            shard_err.to_string().contains("secondary GGUF shard"),
+            "{shard_err}"
+        );
+        assert_eq!(coord.registry_generation(), gen0);
+
+        // First registration succeeds and increments registry_generation; duplicate is a no-op.
+        let first =
+            register_cached_model(&state, tmp.path(), "org-a/shared.gguf", None).expect("first");
+        assert!(!first.already_registered);
+        assert_eq!(first.model.id, "shared");
+        let gen1 = coord.registry_generation();
+        assert_eq!(gen1, gen0 + 1);
+
+        let again =
+            register_cached_model(&state, tmp.path(), "org-a/shared.gguf", None).expect("again");
+        assert!(again.already_registered);
+        assert_eq!(coord.registry_generation(), gen1);
+
+        // Second file with colliding default ID fails without bumping registry_generation.
+        let collision = register_cached_model(&state, tmp.path(), "org-b/shared.gguf", None)
+            .expect_err("implicit ID collision must fail");
+        assert!(
+            collision.to_string().contains("already registered"),
+            "{collision}"
+        );
+        assert_eq!(coord.registry_generation(), gen1);
+
+        // Explicit colliding ID also fails without bumping registry_generation.
+        let explicit_collision = register_cached_model(
+            &state,
+            tmp.path(),
+            "org-b/shared.gguf",
+            Some("shared".to_string()),
+        )
+        .expect_err("explicit ID collision must fail");
+        assert!(
+            explicit_collision
+                .to_string()
+                .contains("already registered"),
+            "{explicit_collision}"
+        );
+        assert_eq!(coord.registry_generation(), gen1);
+
+        // Distinct explicit ID succeeds, increments generation, and preserves the first model.
+        let second = register_cached_model(
+            &state,
+            tmp.path(),
+            "org-b/shared.gguf",
+            Some("shared-b".to_string()),
+        )
+        .expect("distinct explicit id");
+        assert!(!second.already_registered);
+        assert_eq!(state.registry_snapshot().len(), 2);
+        assert_eq!(coord.registry_generation(), gen1 + 1);
     }
 }

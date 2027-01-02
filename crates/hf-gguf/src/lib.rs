@@ -1732,7 +1732,7 @@ mod hub;
 pub use hub::*;
 
 mod search;
-pub use search::*;
+pub use search::{HfSearchItem, search_hf_gguf_repos};
 
 #[cfg(test)]
 mod tests;

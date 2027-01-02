@@ -16,7 +16,7 @@ use mesh_llm_plugin::models::{
     AssetPlan, ManagedModelConfig, ModelLifecycle, configured_models_from_env,
 };
 
-use crate::config::run_preflight_checks;
+use crate::config::{is_auto_draft_spec, resolve_auto_draft_for_target, run_preflight_checks};
 use layerstream_core::hf;
 
 const SUPPORTED_OPTIONS: &[&str] = &["file", "files", "alias", "draft_model", "draft_file"];
@@ -366,17 +366,21 @@ pub async fn prepare_managed_models(
     let needs_default_draft = plans
         .iter()
         .any(|p| matches!(p.draft_source, ManagedDraftSource::DefaultCli));
-    let default_draft_path = match default_draft_spec.filter(|_| needs_default_draft) {
-        Some(spec) => {
-            let cache = cache_root.clone();
-            Some(
-                tokio::task::spawn_blocking(move || hf::resolve_path_or_hf(&spec, &cache))
-                    .await
-                    .context("join draft resolution task")??,
-            )
-        }
-        None => None,
-    };
+    let default_draft_is_auto = default_draft_spec
+        .as_deref()
+        .is_some_and(is_auto_draft_spec);
+    let default_draft_path =
+        match default_draft_spec.filter(|_| needs_default_draft && !default_draft_is_auto) {
+            Some(spec) => {
+                let cache = cache_root.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || hf::resolve_path_or_hf(&spec, &cache))
+                        .await
+                        .context("join draft resolution task")??,
+                )
+            }
+            None => None,
+        };
 
     let total = plans.len();
     for (idx, plan) in plans.iter().enumerate() {
@@ -481,6 +485,16 @@ pub async fn prepare_managed_models(
                 })?;
                 Some(path)
             }
+            ManagedDraftSource::ExternalSpec(spec) if is_auto_draft_spec(spec) => {
+                let target = primary_path.clone();
+                let cache = cache_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut free_vram = None;
+                    resolve_auto_draft_for_target(&target, &cache, use_gpu, &mut free_vram)
+                })
+                .await
+                .context("join managed auto-draft resolution task")??
+            }
             ManagedDraftSource::ExternalSpec(spec) => {
                 let spec = spec.clone();
                 let cache = cache_root.clone();
@@ -489,6 +503,16 @@ pub async fn prepare_managed_models(
                         .await
                         .context("join managed draft resolution task")??,
                 )
+            }
+            ManagedDraftSource::DefaultCli if default_draft_is_auto => {
+                let target = primary_path.clone();
+                let cache = cache_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut free_vram = None;
+                    resolve_auto_draft_for_target(&target, &cache, use_gpu, &mut free_vram)
+                })
+                .await
+                .context("join managed auto-draft resolution task")??
             }
             ManagedDraftSource::DefaultCli => default_draft_path.clone(),
         };

@@ -611,3 +611,169 @@ fn normalize_attach_url_and_extract_settings_validate_and_normalize() {
     );
     assert!(extract_settings_attach_url(r#"{"url":"ftp://bad"}"#).is_err());
 }
+
+#[test]
+fn apply_settings_json_recomputes_profile_preserves_cli_overrides_and_executes_auto_draft() {
+    use super::{InitialSettingsFlags, apply_settings_json};
+    use crate::config::DeferredPullPlan;
+    use layerstream_core::ProfileOverride;
+    use parking_lot::RwLock as StdRwLock;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let local_model = tmp.path().join("target.gguf");
+    write_test_gguf(&local_model);
+
+    let state = BackendHandle::in_process(AppState::new(sample_server_config()));
+    let cache_dir = StdRwLock::new(tmp.path().to_path_buf());
+    let profile_override = StdRwLock::new(ProfileOverride::Auto);
+    let settings_flags = StdRwLock::new(InitialSettingsFlags::default());
+    let mut managed = Some(ManagedStartupConfig {
+        cache_root: tmp.path().to_path_buf(),
+        ..ManagedStartupConfig::default()
+    });
+    let mut deferred = Some(DeferredPullPlan {
+        models: vec![local_model.display().to_string()],
+        models_dir: None,
+        draft_model: None,
+        cache_root: tmp.path().to_path_buf(),
+        use_gpu: false,
+        allow_slow: false,
+    });
+
+    // Edge profile + schema default low_vram=false must compute Edge n_batch=256 and preserve
+    // edge stream_head defaults; blank vram_budget_mb must not error.
+    apply_settings_json(
+        r#"{"vram_budget_mb":"   ","profile":"edge","low_vram":false,"allow_slow":true,"draft_model":"auto"}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &settings_flags,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("apply settings");
+
+    assert_eq!(*profile_override.read(), ProfileOverride::Edge);
+    let cfg = state.config_snapshot();
+    assert_eq!(cfg.n_batch, 256);
+    assert!(
+        cfg.stream_head,
+        "edge stream_head default must not be clobbered by schema default low_vram=false"
+    );
+    assert!(cfg.allow_slow);
+    assert!(cfg.vram_budget_auto);
+    assert_eq!(
+        managed
+            .as_ref()
+            .expect("managed")
+            .default_draft_model
+            .as_deref(),
+        Some("auto")
+    );
+    let def = deferred.as_ref().expect("deferred");
+    assert!(def.allow_slow, "allow_slow must propagate to deferred plan");
+    assert_eq!(
+        def.draft_model.as_deref(),
+        Some("auto"),
+        "draft_model must propagate to deferred plan"
+    );
+
+    // Executing the deferred plan with draft_model="auto" must resolve automatic draft policy
+    // rather than failing on literal path "auto" and must register the CLI model cleanly.
+    let reg = def
+        .execute()
+        .expect("deferred plan with draft_model=auto must register CLI model");
+    assert_eq!(reg.len(), 1);
+    let registered = reg.get("target").expect("registered target model");
+    assert!(
+        registered.draft_path.is_none(),
+        "tiny test GGUF falls back cleanly to n-gram speculation under draft_model=auto"
+    );
+
+    // Schema defaults (allow_slow=false, draft_model="") must not overwrite CLI/deferred values.
+    apply_settings_json(
+        r#"{"allow_slow":false,"draft_model":""}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &settings_flags,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("apply schema defaults");
+    let def = deferred.as_ref().expect("deferred");
+    assert!(
+        def.allow_slow,
+        "schema default allow_slow=false must not clear CLI/deferred allow_slow"
+    );
+    assert_eq!(
+        def.draft_model.as_deref(),
+        Some("auto"),
+        "blank draft_model must not clear CLI/deferred draft_model"
+    );
+
+    // Explicit low_vram=true enables both cpu_embeddings and stream_head on any profile, and
+    // persists across a subsequent profile-only update where low_vram is omitted.
+    apply_settings_json(
+        r#"{"profile":"performance","low_vram":true}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &settings_flags,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("apply low_vram=true");
+    let cfg = state.config_snapshot();
+    assert!(cfg.cpu_embeddings && cfg.stream_head);
+    assert!(
+        cfg.n_batch >= 512,
+        "performance profile must raise n_batch above edge's 256, got {}",
+        cfg.n_batch
+    );
+
+    apply_settings_json(
+        r#"{"profile":"performance"}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &settings_flags,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("profile-only update must preserve retained low_vram");
+    let cfg = state.config_snapshot();
+    assert!(
+        cfg.cpu_embeddings && cfg.stream_head,
+        "omitted low_vram must preserve previously enabled low_vram"
+    );
+
+    // Explicit CLI --batch-size must be preserved across cache_dir and profile updates.
+    let mut custom_batch_cfg = sample_server_config();
+    custom_batch_cfg.n_batch = 64;
+    let custom_state = BackendHandle::in_process(AppState::new(custom_batch_cfg));
+    let custom_flags = StdRwLock::new(InitialSettingsFlags {
+        low_vram: false,
+        explicit_batch_size: true,
+    });
+    let custom_profile = StdRwLock::new(ProfileOverride::Auto);
+    let custom_cache = StdRwLock::new(tmp.path().to_path_buf());
+    let alt_cache = tmp.path().join("alt-cache");
+    let mut no_managed = None;
+    let mut no_deferred = None;
+    apply_settings_json(
+        &json!({ "cache_dir": alt_cache.to_string_lossy() }).to_string(),
+        &custom_state,
+        &custom_cache,
+        &custom_profile,
+        &custom_flags,
+        &mut no_managed,
+        &mut no_deferred,
+    )
+    .expect("cache_dir update with explicit batch size");
+    assert_eq!(
+        custom_state.config_snapshot().n_batch,
+        64,
+        "explicit CLI --batch-size must be preserved across cache_dir updates"
+    );
+}

@@ -345,12 +345,16 @@ impl StreamEngine {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
-            let enriched =
-                enrich_engine_create_error(msg, cfg.use_gpu, Self::probe_gpu_memory(cfg.use_gpu));
+            let gpu_mem = if needs_gpu_oom_probe(&msg, cfg.use_gpu) {
+                Self::probe_gpu_memory(true)
+            } else {
+                None
+            };
+            let enriched = enrich_engine_create_error(msg, cfg.use_gpu, gpu_mem);
             bail!("failed to create layerstream engine: {enriched}");
         };
 
-        let engine = Self {
+        let mut engine = Self {
             raw,
             io_pool: io_pool_raw,
             n_batch: cfg.n_batch.max(1) as usize,
@@ -358,8 +362,6 @@ impl StreamEngine {
             kv_tokens_known: true,
             expert_profile_path: None,
         };
-
-        let mut engine = engine;
         let st = engine.stats();
         if st.moe_active_streaming && st.moe_layers > 0 {
             engine.expert_profile_path = default_expert_profile_path(&cfg.model_path);
@@ -446,7 +448,7 @@ impl StreamEngine {
         let mut free_b = 0u64;
         let mut total_b = 0u64;
         let mut name_buf = [0 as c_char; 32];
-        // SAFETY: `self.raw` is a live `LsEngine` handle and all passed pointers/slices remain valid for the duration of the FFI call.
+        // SAFETY: Output pointers and `name_buf` are valid stack variables for the duration of the FFI probe.
         let ok = unsafe {
             ls_probe_gpu_device(
                 use_gpu,
@@ -569,7 +571,12 @@ impl StreamEngine {
         }
         let needed_usize = needed as usize;
         if needed_usize >= buf.len() {
-            buf.resize(needed_usize + 1, 0);
+            let resized = needed_usize
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("chat template buffer length overflow"))?;
+            let resized_i32 = i32::try_from(resized)
+                .map_err(|_| anyhow::anyhow!("chat template exceeds i32 buffer limit"))?;
+            buf.resize(resized, 0);
             // SAFETY: `self.raw` is a live `LsEngine` handle and all passed pointers/slices remain valid for the duration of the FFI call.
             let n2 = unsafe {
                 ls_engine_apply_chat_template(
@@ -578,7 +585,7 @@ impl StreamEngine {
                     raw_msgs.len(),
                     add_assistant_prompt,
                     buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len() as i32,
+                    resized_i32,
                 )
             };
             if n2 < 0 {
@@ -608,7 +615,12 @@ impl StreamEngine {
             )
         };
         if n < 0 {
-            let needed = (-n) as usize;
+            let needed = n
+                .checked_neg()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| anyhow::anyhow!("llama_tokenize overflowed token count ({n})"))?;
+            let needed_i32 = i32::try_from(needed)
+                .map_err(|_| anyhow::anyhow!("llama_tokenize token count exceeds i32 limit"))?;
             out.resize(needed, 0);
             // SAFETY: `self.raw` is a live `LsEngine` handle and all passed pointers/slices remain valid for the duration of the FFI call.
             let n2 = unsafe {
@@ -617,7 +629,7 @@ impl StreamEngine {
                     bytes.as_ptr().cast::<c_char>(),
                     bytes.len(),
                     out.as_mut_ptr(),
-                    needed as i32,
+                    needed_i32,
                     add_special,
                     parse_special,
                 )
@@ -644,7 +656,15 @@ impl StreamEngine {
             )
         };
         if n < 0 {
-            let needed = (-n) as usize;
+            let needed = n
+                .checked_neg()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("llama_token_to_piece overflowed piece size ({n})")
+                })?;
+            let needed_i32 = i32::try_from(needed).map_err(|_| {
+                anyhow::anyhow!("llama_token_to_piece piece size exceeds i32 limit")
+            })?;
             buf.resize(needed, 0);
             // SAFETY: `self.raw` is a live `LsEngine` handle and all passed pointers/slices remain valid for the duration of the FFI call.
             let n2 = unsafe {
@@ -652,7 +672,7 @@ impl StreamEngine {
                     self.raw.as_ptr(),
                     token,
                     buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len() as i32,
+                    needed_i32,
                 )
             };
             if n2 < 0 {
@@ -823,11 +843,40 @@ pub fn effective_mtp_draft_cap(
     }
 }
 
+fn is_host_memory_alloc_error(raw: &str) -> bool {
+    raw.contains("CPU ") || raw.contains("host ") || raw.contains("staging ")
+}
+
+fn is_context_init_error(raw: &str) -> bool {
+    raw.starts_with("llama_init_from_model failed")
+}
+
+fn is_engine_oom_error(raw: &str) -> bool {
+    raw.starts_with("failed to allocate ")
+}
+
+fn needs_gpu_oom_probe(raw: &str, use_gpu: bool) -> bool {
+    use_gpu && is_engine_oom_error(raw) && !is_host_memory_alloc_error(raw)
+}
+
 fn enrich_engine_create_error(raw: String, use_gpu: bool, gpu_mem: Option<(u64, u64)>) -> String {
-    if !raw.starts_with("failed to allocate ") {
+    if is_context_init_error(&raw) {
+        if use_gpu {
+            return format!(
+                "{raw}: context/KV-cache initialization failed (insufficient free GPU/unified memory \
+                 or unsupported KV-cache configuration); try reducing --ctx-size, setting --kv-cache-type f16, \
+                 or freeing GPU memory"
+            );
+        }
+        return format!(
+            "{raw}: context/KV-cache initialization failed (insufficient host memory or unsupported \
+             KV-cache configuration); try reducing --ctx-size or setting --kv-cache-type f16"
+        );
+    }
+    if !is_engine_oom_error(&raw) {
         return raw;
     }
-    if use_gpu {
+    if use_gpu && !is_host_memory_alloc_error(&raw) {
         if let Some((free_bytes, total_bytes)) = gpu_mem {
             let free_mib = free_bytes / (1024 * 1024);
             let total_mib = total_bytes / (1024 * 1024);
@@ -917,6 +966,39 @@ mod mtp_guard_tests {
             None,
         );
         assert!(cpu_oom.contains("insufficient host memory"), "{cpu_oom}");
+
+        // Host RAM / staging allocation errors with use_gpu=true must not misreport GPU OOM.
+        let host_with_gpu = enrich_engine_create_error(
+            "failed to allocate 4K-aligned host staging buffer".to_string(),
+            true,
+            Some((4096 * MIB, 8192 * MIB)),
+        );
+        assert!(
+            host_with_gpu.contains("insufficient host memory"),
+            "{host_with_gpu}"
+        );
+        assert!(!needs_gpu_oom_probe(
+            "failed to allocate CPU resident backend buffer",
+            true
+        ));
+        assert!(!needs_gpu_oom_probe("invalid gguf header", true));
+
+        // Generic llama_init_from_model failure can be KV-cache OOM or an unsupported quantized
+        // KV-cache configuration, so it avoids an unnecessary GPU probe and suggests both fixes.
+        let kv_init =
+            enrich_engine_create_error("llama_init_from_model failed".to_string(), true, None);
+        assert!(kv_init.contains("--kv-cache-type f16"), "{kv_init}");
+        assert!(kv_init.contains("--ctx-size"), "{kv_init}");
+        assert!(kv_init.contains("GPU/unified memory"), "{kv_init}");
+        assert!(!needs_gpu_oom_probe("llama_init_from_model failed", true));
+
+        let kv_init_cpu = enrich_engine_create_error(
+            "llama_init_from_model failed (reference)".to_string(),
+            false,
+            None,
+        );
+        assert!(kv_init_cpu.contains("host memory"), "{kv_init_cpu}");
+        assert!(kv_init_cpu.contains("--kv-cache-type f16"), "{kv_init_cpu}");
 
         let other = enrich_engine_create_error("invalid gguf header".to_string(), true, None);
         assert_eq!(other, "invalid gguf header");

@@ -124,6 +124,9 @@ enum Command {
     /// Internal on-demand isolated GPU worker subprocess (spawned automatically by parent coordinator).
     #[command(name = "_worker", hide = true)]
     Worker,
+    /// Internal one-shot GPU memory probe subprocess so isolated coordinators stay at 0 MB driver context.
+    #[command(name = "_probe_gpu", hide = true)]
+    ProbeGpu,
 }
 
 fn validate_cli(matches: &clap::ArgMatches) -> Result<()> {
@@ -388,6 +391,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(Command::ProbeGpu) = cli.command {
+        if let Some((free, total)) = layerstream_core::StreamEngine::probe_gpu_memory(true) {
+            println!("{free} {total}");
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
     if let Some(Command::Check { engine }) = cli.command {
         run_check_command(engine)?;
         return Ok(());
@@ -483,7 +494,8 @@ fn main() -> Result<()> {
                 | Command::Inspect { .. }
                 | Command::Check { .. }
                 | Command::Recommend { .. }
-                | Command::Tune { .. },
+                | Command::Tune { .. }
+                | Command::ProbeGpu,
             ) => {
                 unreachable!()
             }
@@ -520,6 +532,21 @@ async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
         .unwrap_or_else(hf::default_cache_dir);
     let use_gpu = !engine.no_gpu;
     let allow_slow = engine.allow_slow;
+    let parsed_profile: layerstream_core::ProfileOverride = engine
+        .profile
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid --profile '{}': {e}", engine.profile))?;
+    let initial_profile =
+        if engine.low_vram && parsed_profile == layerstream_core::ProfileOverride::Auto {
+            layerstream_core::ProfileOverride::Edge
+        } else {
+            parsed_profile
+        };
+
+    let initial_flags = mesh_adapter::InitialSettingsFlags {
+        low_vram: engine.low_vram,
+        explicit_batch_size: engine.batch_size.is_some(),
+    };
 
     let (managed_plans, config_error) = match managed_models::load_managed_model_plans() {
         Ok(plans) => (plans, None),
@@ -534,6 +561,8 @@ async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
         cache_root,
         use_gpu,
         allow_slow,
+        initial_profile,
+        initial_flags,
     };
 
     let (server_cfg, deferred) =

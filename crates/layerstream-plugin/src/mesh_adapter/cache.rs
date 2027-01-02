@@ -208,7 +208,10 @@ pub fn delete_cached_model(
         .with_context(|| format!("failed to remove cached GGUF '{relative_path}'"))?;
 
     // Remove matching `.commit` sidecar if present and prune empty parent repo dir.
-    let sidecar = canon_target.with_extension("gguf.commit");
+    // Append `.commit` to the exact filename so uppercase `.GGUF.commit` sidecars match.
+    let mut sidecar_os = canon_target.as_os_str().to_os_string();
+    sidecar_os.push(".commit");
+    let sidecar = PathBuf::from(sidecar_os);
     if sidecar.starts_with(&canon_root)
         && fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
     {
@@ -276,6 +279,20 @@ mod tests {
         assert!(!stale_file.exists());
         assert!(!stale_commit.exists());
         assert!(active_file.exists());
+
+        // Uppercase `.GGUF` files remove their matching `.GGUF.commit` sidecar.
+        let upper_file = repo_dir.join("UPPER.GGUF");
+        let upper_commit = repo_dir.join("UPPER.GGUF.commit");
+        fs::write(&upper_file, vec![3u8; 4096]).expect("write upper gguf");
+        fs::write(&upper_commit, "deadbeef\n").expect("write upper commit");
+        delete_cached_model(
+            dir.path(),
+            "org--demo@main/UPPER.GGUF",
+            std::slice::from_ref(&active_file),
+        )
+        .expect("delete uppercase gguf");
+        assert!(!upper_file.exists());
+        assert!(!upper_commit.exists());
     }
 
     #[cfg(unix)]

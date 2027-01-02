@@ -297,6 +297,12 @@ async fn coord_proxy_inference(
     let (mut sender, conn) = match http1::handshake(TokioIo::new(tcp)).await {
         Ok(pair) => pair,
         Err(err) => {
+            stop_worker_locked(
+                guard_holder.guard.as_mut().expect("guard present"),
+                &state.loaded,
+                &state.activity.worker_pid,
+            )
+            .await;
             return api_error(
                 StatusCode::BAD_GATEWAY,
                 format!("worker HTTP handshake failed: {err}"),
