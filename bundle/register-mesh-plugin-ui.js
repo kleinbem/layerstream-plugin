@@ -3048,8 +3048,12 @@ function fv(e, t) {
 				var l = i1(), u = aa(l);
 				(function(e, t) {
 					lt(t, !0), op(e, s_);
-					let n = /* @__PURE__ */ gt(() => t.status !== null && t.status.models.length === 0), r = /* @__PURE__ */ gt(() => t.status !== null && !t.status.tuned_profile_loaded), i = /* @__PURE__ */ gt(() => t.check ? t.check.models.find((e) => e.verdict === "no_direct_io" || e.verdict === "slow_storage") ?? null : null), a = /* @__PURE__ */ gt(() => `[runtime]
-mode = "on_demand"  # avoid keeping Skippy resident beside LayerStream
+					let n = /* @__PURE__ */ gt(() => t.status !== null && t.status.models.length === 0), r = /* @__PURE__ */ gt(() => t.status !== null && !t.status.tuned_profile_loaded), i = /* @__PURE__ */ gt(() => t.check ? t.check.models.find((e) => e.verdict === "no_direct_io" || e.verdict === "slow_storage") ?? null : null), a = /* @__PURE__ */ gt(() => `[[plugin]]
+name = "${t.status?.plugin_name ?? "layerstream"}"
+exclusive_gpu = true  # evicts on_demand native models during LayerStream requests
+
+[plugin.settings]
+idle_timeout_secs = 0  # reap worker synchronously before EOF for exclusive_gpu
 
 [[models]]
 model = "unsloth/Qwen3-30B-A3B-GGUF"
