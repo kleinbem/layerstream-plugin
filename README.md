@@ -67,25 +67,30 @@ mesh-llm plugins install Mesh-LLM/layerstream-plugin
 
 ### Recommended: Host-managed `[[models]]` (`model_assets.v1`, shared Hugging Face cache)
 
-On Mesh-LLM `>= 0.80.0`, configure `[[models]]` with `provider = "layerstream"` so `layerstream-plugin` shares `mesh-llm`'s Hugging Face cache, credentials, `HF_HUB_OFFLINE` policy, and `[models.source]` overrides (`repo`, `revision`, or `local_dir`) automatically — no duplicate GGUF download directory required. Setting `[runtime] mode = "on_demand"` prevents Mesh-LLM from also keeping its built-in Skippy model resident in VRAM beside LayerStream:
+On Mesh-LLM `>= 0.80.0`, configure `[[models]]` with `provider = "layerstream"` so `layerstream-plugin` shares `mesh-llm`'s Hugging Face cache, credentials, `HF_HUB_OFFLINE` policy, and `[models.source]` overrides (`repo`, `revision`, or `local_dir`) automatically — no duplicate GGUF download directory required. On memory-constrained GPUs (e.g., 8 GB Jetson Orin), enable Mesh-LLM's per-plugin `exclusive_gpu = true` VRAM handoff (paired with `idle_timeout_secs = 0` on LayerStream and `[models.lifecycle] load = "on_demand"` on any co-located native models, without CLI `--model`) so Mesh-LLM automatically unloads resident native models before routing to LayerStream and LayerStream reaps its worker synchronously before EOF:
 
 ```toml
-[runtime]
-mode = "on_demand"   # don't also keep a built-in model resident beside LayerStream
-
 [[plugin]]
 name = "layerstream"
-args = [
-  "--vram-budget-mb", "auto",
-  "--idle-timeout-secs", "60",
-]
+exclusive_gpu = true # evicts on_demand native models before routing to LayerStream
+
+[plugin.settings]
+vram_budget_mb = "auto"
+idle_timeout_secs = 0 # reap worker synchronously before EOF for exclusive_gpu handoff (or 60 when standalone)
 
 [[models]]
 model = "unsloth/Qwen3-30B-A3B-GGUF"
 provider = "layerstream"
 variant = "Qwen3-30B-A3B-Q4_K_M.gguf"
 
-# Optional overrides:
+# If you also run a native Skippy model on the same GPU, opt it into on-demand
+# lifecycle eviction so `exclusive_gpu = true` can unload it cleanly:
+# [[models]]
+# model = "Qwen3-4B-Q4_K_M"
+# [models.lifecycle]
+# load = "on_demand"
+
+# Optional LayerStream overrides:
 # [models.options]
 # file = "Q4_K_M/model-00001-of-00003.gguf" # auto-expands multi-part shards
 # alias = "qwen3-30b"                       # override advertised /v1/models ID
@@ -95,10 +100,6 @@ variant = "Qwen3-30B-A3B-Q4_K_M.gguf"
 # [models.source]
 # repo = "unsloth/Qwen3-30B-A3B-GGUF"       # optional if model is a short alias
 # revision = "main"                         # or local_dir = "/models/qwen3"
-#
-# [models.lifecycle]
-# load = "on_demand"
-# idle_timeout_secs = 60
 ```
 
 ### Direct CLI Arguments (older Mesh-LLM hosts or explicit local paths)

@@ -29,7 +29,7 @@
   });
 
   const starterStanza = $derived(
-    `[runtime]\nmode = "on_demand"  # avoid keeping Skippy resident beside LayerStream\n\n[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = "${status?.plugin_name ?? "layerstream"}"\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`,
+    `[[plugin]]\nname = "${status?.plugin_name ?? "layerstream"}"\nexclusive_gpu = true  # evicts on_demand native models during LayerStream requests\n\n[plugin.settings]\nidle_timeout_secs = 0  # reap worker synchronously before EOF for exclusive_gpu\n\n[[models]]\nmodel = "unsloth/Qwen3-30B-A3B-GGUF"\nprovider = "${status?.plugin_name ?? "layerstream"}"\nvariant = "Qwen3-30B-A3B-Q4_K_M.gguf"`,
   );
 </script>
 
