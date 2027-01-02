@@ -838,9 +838,13 @@ jobs:
                 notes_args=(--notes-file release-notes.md --generate-notes)
               fi
             fi
+            # Attach to the already-pushed, SHA-verified tag without --target:
+            # passing --target <sha> makes GitHub compare target_commitish against
+            # main and reject GITHUB_TOKEN with 403 whenever a workflow file changed
+            # on main while the release built (upstream: cli/cli#9514).
             gh release create "$TAG_NAME" \
               --repo "${GITHUB_REPOSITORY}" \
-              --target "$GITHUB_SHA" \
+              --verify-tag \
               --title "$TAG_NAME" \
               "${binary_assets[@]}" \
               artifacts/SHA256SUMS \
