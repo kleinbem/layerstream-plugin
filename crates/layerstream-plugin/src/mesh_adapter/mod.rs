@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use layerstream_core::{KvCacheType, ProfileOverride};
+use layerstream_core::{
+    HardwareProfile, KvCacheType, ProfileOverride, TunedProfile, default_tuning_dir,
+    hardware_fingerprint,
+};
 use layerstream_server::{
     AppState, InferenceTelemetry, ModelRegistry, ServerConfig, serve_with_state,
 };
@@ -51,6 +54,7 @@ pub struct ManagedStartupConfig {
     pub cache_root: PathBuf,
     pub use_gpu: bool,
     pub allow_slow: bool,
+    pub initial_profile: ProfileOverride,
 }
 
 impl Default for ManagedStartupConfig {
@@ -62,6 +66,7 @@ impl Default for ManagedStartupConfig {
             cache_root: layerstream_core::hf::default_cache_dir(),
             use_gpu: false,
             allow_slow: false,
+            initial_profile: ProfileOverride::Auto,
         }
     }
 }
@@ -150,6 +155,13 @@ impl BackendHandle {
         match self {
             Self::Isolated(c) => c.set_registry(registry),
             Self::InProcess(s) => s.read().set_registry(registry),
+        }
+    }
+
+    pub(crate) fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> T) -> T {
+        match self {
+            Self::Isolated(c) => c.update_registry(f),
+            Self::InProcess(s) => s.read().update_registry(f),
         }
     }
 
@@ -300,7 +312,9 @@ pub(crate) fn apply_settings_json(
     {
         if let Some(s) = val.as_str() {
             let s = s.trim();
-            if s.eq_ignore_ascii_case("auto") {
+            if s.is_empty() {
+                // Blank string leaves the current VRAM budget unchanged (matches other string settings).
+            } else if s.eq_ignore_ascii_case("auto") {
                 vram_update = Some((true, 0));
             } else if let Ok(mb) = s.parse::<u64>() {
                 vram_update = Some((false, mb.saturating_mul(1024 * 1024)));
@@ -334,16 +348,9 @@ pub(crate) fn apply_settings_json(
             .as_str()
             .ok_or_else(|| "invalid kv_cache_type setting: expected string".to_string())?
             .trim();
-        let kv = match s.to_ascii_lowercase().as_str() {
-            "f16" => KvCacheType::F16,
-            "q8_0" => KvCacheType::Q8_0,
-            "q4_0" => KvCacheType::Q4_0,
-            other => {
-                return Err(format!(
-                    "invalid kv_cache_type setting '{other}': expected f16, q8_0, or q4_0"
-                ));
-            }
-        };
+        let kv: KvCacheType = s.parse().map_err(|_| {
+            format!("invalid kv_cache_type setting '{s}': expected f16, q8_0, or q4_0")
+        })?;
         kv_update = Some(kv);
     }
 
@@ -400,6 +407,35 @@ pub(crate) fn apply_settings_json(
         }
     }
 
+    let effective_profile = profile_update.unwrap_or_else(|| *profile_override.read());
+    let effective_cache_dir = cache_dir_update
+        .clone()
+        .unwrap_or_else(|| cache_dir.read().clone());
+    let recompute_profile =
+        profile_update.is_some() || low_vram_update.is_some() || cache_dir_update.is_some();
+    let resolved_hw_and_tuning = if recompute_profile {
+        let cfg_snap = state.config_snapshot();
+        let reg_snap = state.registry_snapshot();
+        let probe_path = reg_snap
+            .list()
+            .first()
+            .map(|m| m.path.clone())
+            .or_else(|| {
+                deferred
+                    .as_ref()
+                    .and_then(DeferredPullPlan::storage_probe_path)
+            })
+            .unwrap_or(effective_cache_dir);
+        let hw = HardwareProfile::detect(&probe_path, cfg_snap.use_gpu, false, effective_profile);
+        let fp = hardware_fingerprint(&hw);
+        let saved_tuning = TunedProfile::load(&default_tuning_dir(), &fp)
+            .ok()
+            .flatten();
+        Some((hw, saved_tuning))
+    } else {
+        None
+    };
+
     // Apply all validated settings atomically.
     state.update_config(|cfg| {
         if let Some((auto, bytes)) = vram_update {
@@ -412,9 +448,25 @@ pub(crate) fn apply_settings_json(
         if let Some(kv) = kv_update {
             cfg.kv_cache_type = kv;
         }
-        if let Some(low_vram) = low_vram_update {
-            cfg.cpu_embeddings = low_vram;
-            cfg.stream_head = low_vram;
+        if let Some((ref hw, ref saved_tuning)) = resolved_hw_and_tuning {
+            if profile_update.is_some() || cache_dir_update.is_some() {
+                cfg.n_batch = hw.recommended_n_batch;
+                cfg.prefer_direct_io = saved_tuning
+                    .as_ref()
+                    .map(|t| t.best_prefer_direct_io)
+                    .unwrap_or(true);
+                cfg.io_threads = Some(
+                    saved_tuning
+                        .as_ref()
+                        .map(|t| t.best_io_threads)
+                        .unwrap_or(hw.recommended_io_threads),
+                );
+            }
+            if profile_update.is_some() || low_vram_update.is_some() {
+                let low_vram = low_vram_update.unwrap_or(false);
+                cfg.cpu_embeddings = low_vram || hw.recommended_cpu_embeddings;
+                cfg.stream_head = low_vram || hw.recommended_stream_head;
+            }
         }
         if let Some(allow_slow) = allow_slow_update {
             cfg.allow_slow = allow_slow;
@@ -433,15 +485,21 @@ pub(crate) fn apply_settings_json(
             d.cache_root = dir.clone();
         }
     }
-    if let Some(allow_slow) = allow_slow_update
-        && let Some(ref mut m) = *managed
-    {
-        m.allow_slow = allow_slow;
+    if let Some(allow_slow) = allow_slow_update {
+        if let Some(ref mut m) = *managed {
+            m.allow_slow = allow_slow;
+        }
+        if let Some(ref mut d) = *deferred {
+            d.allow_slow = allow_slow;
+        }
     }
-    if let Some(draft) = draft_update
-        && let Some(ref mut m) = *managed
-    {
-        m.default_draft_model = draft;
+    if let Some(draft) = draft_update {
+        if let Some(ref mut m) = *managed {
+            m.default_draft_model = draft.clone();
+        }
+        if let Some(ref mut d) = *deferred {
+            d.draft_model = draft;
+        }
     }
 
     Ok(())
@@ -502,7 +560,7 @@ pub fn build_plugin(
         .map(|p| p.cache_root.clone())
         .unwrap_or_else(|| managed_startup.cache_root.clone());
     let cache_dir = Arc::new(StdRwLock::new(initial_cache_dir));
-    let profile_override = Arc::new(StdRwLock::new(ProfileOverride::Auto));
+    let profile_override = Arc::new(StdRwLock::new(managed_startup.initial_profile));
     let caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
     let router = build_operation_router(
         plugin_name,
@@ -748,6 +806,7 @@ pub fn build_attached_plugin(
     attach_url: String,
     state: BackendHandle,
     cache_root: PathBuf,
+    initial_profile: ProfileOverride,
     status_pub_handle: StatusPublisherHandle,
 ) -> SimplePlugin {
     let plugin_name = std::env::var("MESH_LLM_PLUGIN_NAME")
@@ -777,7 +836,7 @@ pub fn build_attached_plugin(
 
     let negotiated_caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
     let cache_dir = Arc::new(StdRwLock::new(cache_root));
-    let profile_override = Arc::new(StdRwLock::new(ProfileOverride::Auto));
+    let profile_override = Arc::new(StdRwLock::new(initial_profile));
     let op_router = build_operation_router(
         plugin_name,
         attach_url.clone(),
@@ -858,6 +917,7 @@ struct LayerstreamPlugin {
     cli_attach_url: Option<String>,
     state: BackendHandle,
     cache_root: PathBuf,
+    initial_profile: ProfileOverride,
     status_pub_handle: StatusPublisherHandle,
 }
 
@@ -901,6 +961,7 @@ impl Plugin for LayerstreamPlugin {
                     settings_url,
                     self.state.clone(),
                     self.cache_root.clone(),
+                    self.initial_profile,
                     self.status_pub_handle.clone(),
                 );
                 *self.inner.write() = attached;
@@ -949,12 +1010,14 @@ pub async fn run_mesh_plugin(
     let prep_handle_slot = Arc::new(Mutex::new(None));
     let status_pub_handle = StatusPublisherHandle::default();
     let cache_root = managed_startup.cache_root.clone();
+    let initial_profile = managed_startup.initial_profile;
 
     let initial_plugin = if let Some(ref ext_url) = attach_url {
         build_attached_plugin(
             ext_url.clone(),
             state.clone(),
             cache_root.clone(),
+            initial_profile,
             status_pub_handle.clone(),
         )
     } else {
@@ -985,6 +1048,7 @@ pub async fn run_mesh_plugin(
         cli_attach_url: attach_url,
         state: state.clone(),
         cache_root,
+        initial_profile,
         status_pub_handle: status_pub_handle.clone(),
     };
 

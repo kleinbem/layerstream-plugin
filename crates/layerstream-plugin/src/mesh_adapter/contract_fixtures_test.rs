@@ -611,3 +611,83 @@ fn normalize_attach_url_and_extract_settings_validate_and_normalize() {
     );
     assert!(extract_settings_attach_url(r#"{"url":"ftp://bad"}"#).is_err());
 }
+
+#[test]
+fn apply_settings_json_recomputes_profile_preserves_edge_defaults_and_updates_deferred() {
+    use super::apply_settings_json;
+    use crate::config::DeferredPullPlan;
+    use layerstream_core::ProfileOverride;
+    use parking_lot::RwLock as StdRwLock;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = BackendHandle::in_process(AppState::new(sample_server_config()));
+    let cache_dir = StdRwLock::new(tmp.path().to_path_buf());
+    let profile_override = StdRwLock::new(ProfileOverride::Auto);
+    let mut managed = Some(ManagedStartupConfig {
+        cache_root: tmp.path().to_path_buf(),
+        ..ManagedStartupConfig::default()
+    });
+    let mut deferred = Some(DeferredPullPlan {
+        models: vec!["hf://org/repo:model.gguf".to_string()],
+        models_dir: None,
+        draft_model: None,
+        cache_root: tmp.path().to_path_buf(),
+        use_gpu: false,
+        allow_slow: false,
+    });
+
+    // Edge profile + schema default low_vram=false must compute Edge n_batch=256 and preserve
+    // edge cpu_embeddings/stream_head defaults; blank vram_budget_mb must not error.
+    apply_settings_json(
+        r#"{"vram_budget_mb":"   ","profile":"edge","low_vram":false,"allow_slow":true,"draft_model":"auto"}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("apply settings");
+
+    assert_eq!(*profile_override.read(), ProfileOverride::Edge);
+    let cfg = state.config_snapshot();
+    assert_eq!(cfg.n_batch, 256);
+    assert!(
+        cfg.stream_head,
+        "edge stream_head default must not be clobbered by schema default low_vram=false"
+    );
+    assert!(cfg.allow_slow);
+    assert!(cfg.vram_budget_auto);
+    assert_eq!(
+        managed
+            .as_ref()
+            .expect("managed")
+            .default_draft_model
+            .as_deref(),
+        Some("auto")
+    );
+    let def = deferred.as_ref().expect("deferred");
+    assert!(def.allow_slow, "allow_slow must propagate to deferred plan");
+    assert_eq!(
+        def.draft_model.as_deref(),
+        Some("auto"),
+        "draft_model must propagate to deferred plan"
+    );
+
+    // Explicit low_vram=true enables both cpu_embeddings and stream_head on any profile.
+    apply_settings_json(
+        r#"{"profile":"performance","low_vram":true}"#,
+        &state,
+        &cache_dir,
+        &profile_override,
+        &mut managed,
+        &mut deferred,
+    )
+    .expect("apply low_vram=true");
+    let cfg = state.config_snapshot();
+    assert!(cfg.cpu_embeddings && cfg.stream_head);
+    assert!(
+        cfg.n_batch >= 512,
+        "performance profile must raise n_batch above edge's 256, got {}",
+        cfg.n_batch
+    );
+}

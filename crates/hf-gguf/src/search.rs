@@ -3,13 +3,12 @@
 //! Strictly targets `https://huggingface.co/api/models` with `filter=gguf`, bounded
 //! timeouts, bounded response size, and zero credential forwarding.
 
-use std::fmt::Write as _;
 use std::io::Read;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DEFAULT_HF_ENDPOINT, HfError, Result};
+use crate::{DEFAULT_HF_ENDPOINT, HfError, Result, encode_url_path_component};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 8;
@@ -46,20 +45,8 @@ struct RawHfEntry {
     gated: serde_json::Value,
 }
 
-fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(&mut out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 fn build_gguf_search_url(endpoint: &str, query: &str, limit: usize) -> String {
-    let encoded = percent_encode_query(query.trim());
+    let encoded = encode_url_path_component(query.trim());
     let capped = limit.clamp(1, MAX_SEARCH_RESULTS);
     format!(
         "{}/api/models?search={encoded}&filter=gguf&sort=downloads&direction=-1&limit={capped}",
@@ -67,8 +54,8 @@ fn build_gguf_search_url(endpoint: &str, query: &str, limit: usize) -> String {
     )
 }
 
-fn parse_hf_search_entries(raw: &str) -> Result<Vec<HfSearchItem>> {
-    let entries: Vec<RawHfEntry> = serde_json::from_str(raw).map_err(|source| HfError::Json {
+fn parse_hf_search_entries(raw: &[u8]) -> Result<Vec<HfSearchItem>> {
+    let entries: Vec<RawHfEntry> = serde_json::from_slice(raw).map_err(|source| HfError::Json {
         context: "failed to parse Hugging Face search response".to_string(),
         source,
     })?;
@@ -102,14 +89,14 @@ fn parse_hf_search_entries(raw: &str) -> Result<Vec<HfSearchItem>> {
 ///
 /// # Errors
 ///
-/// Returns [`HfError::InvalidSpec`] if `query` is blank, [`HfError::Http`] on transport or
-/// non-2xx errors, or [`HfError::Json`] if the Hub response is malformed or exceeds 1 MiB.
+/// Returns [`HfError::InvalidSpec`] if `query` is blank, [`HfError::Http`] on transport,
+/// non-2xx, or >1 MiB response-size errors, or [`HfError::Json`] if the Hub response is malformed.
 pub fn search_hf_gguf_repos(query: &str, limit: usize) -> Result<Vec<HfSearchItem>> {
     search_hf_gguf_repos_at(DEFAULT_HF_ENDPOINT, query, limit)
 }
 
-/// Same as [`search_hf_gguf_repos`] against a caller-specified Hub base URL (useful for tests).
-pub fn search_hf_gguf_repos_at(
+/// Same as [`search_hf_gguf_repos`] against a caller-specified Hub base URL (for tests).
+pub(crate) fn search_hf_gguf_repos_at(
     endpoint: &str,
     query: &str,
     limit: usize,
@@ -144,11 +131,11 @@ pub fn search_hf_gguf_repos_at(
         )));
     }
 
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     resp.body_mut()
         .as_reader()
         .take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw)
         .map_err(|e| HfError::Http(format!("failed reading Hugging Face Hub response: {e}")))?;
     if raw.len() > MAX_RESPONSE_BYTES {
         return Err(HfError::Http(
@@ -186,7 +173,7 @@ mod tests {
           {"id":"meta-llama/Llama-3.3-70B-GGUF","downloads":120000,"likes":400,"pipeline_tag":"text-generation","gated":"manual"},
           {"id":"   ","downloads":1,"likes":0}
         ]"#;
-        let items = parse_hf_search_entries(raw).expect("parse entries");
+        let items = parse_hf_search_entries(raw.as_bytes()).expect("parse entries");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "unsloth/Qwen3-30B-A3B-GGUF");
         assert!(!items[0].gated);
@@ -230,6 +217,34 @@ mod tests {
 
         let err = search_hf_gguf_repos_at(&endpoint, "Qwen2.5", 10).expect_err("503 error");
         assert!(err.to_string().contains("HTTP 503"), "{err}");
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn search_reports_size_limit_cleanly_across_multibyte_utf8_boundary() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // Place a 4-byte UTF-8 sequence straddling the 1 MiB + 1 byte boundary.
+            let mut body = vec![b'a'; MAX_RESPONSE_BYTES - 1];
+            body.extend_from_slice("🦀".as_bytes());
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).expect("write header");
+            stream.write_all(&body).expect("write body");
+        });
+
+        let endpoint = format!("http://{addr}");
+        let err = search_hf_gguf_repos_at(&endpoint, "Qwen", 5).expect_err("exceeds 1 MiB");
+        assert!(
+            err.to_string().contains("exceeded 1 MiB limit"),
+            "unexpected error: {err}"
+        );
         handle.join().expect("join");
     }
 }

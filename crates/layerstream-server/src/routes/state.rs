@@ -314,6 +314,11 @@ impl AppState {
         *self.registry.write() = new_registry;
     }
 
+    pub fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> T) -> T {
+        let mut guard = self.registry.write();
+        f(&mut guard)
+    }
+
     pub fn set_loading_status(&self, status: Option<String>) {
         self.loading.write().0 = status;
     }

@@ -112,12 +112,19 @@ impl ModelRegistry {
         Ok(registry)
     }
 
-    pub fn register_file(
-        &mut self,
+    /// Opens and validates a GGUF file (rejecting secondary shards `*-00002-of-0000N.gguf`)
+    /// into a ready-to-insert [`ModelEntry`] without holding any registry lock.
+    pub fn prepare_file_entry(
         path: &Path,
         explicit_id: Option<String>,
         draft_path: Option<PathBuf>,
-    ) -> Result<()> {
+    ) -> Result<ModelEntry> {
+        if is_secondary_shard(path) {
+            bail!(
+                "cannot register secondary GGUF shard '{}'; register shard 00001 instead",
+                path.display()
+            );
+        }
         let id_source = resolve_preserving_symlink(path, "model path")?;
         let (canonical, index) = open_model_index(path, "model path")?;
         let canonical_draft = match draft_path {
@@ -136,25 +143,32 @@ impl ModelRegistry {
             }
             None => None,
         };
-        let is_explicit = explicit_id.is_some();
         let id = explicit_id.unwrap_or_else(|| derive_model_id(&id_source));
-        if !is_explicit && self.models.contains_key(&id) {
+        Ok(ModelEntry {
+            id,
+            path: canonical,
+            draft_path: canonical_draft,
+            meta: index.meta,
+        })
+    }
+
+    pub fn register_file(
+        &mut self,
+        path: &Path,
+        explicit_id: Option<String>,
+        draft_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let is_explicit = explicit_id.is_some();
+        let entry = Self::prepare_file_entry(path, explicit_id, draft_path)?;
+        if !is_explicit && self.models.contains_key(&entry.id) {
             tracing::warn!(
-                model_id = %id,
-                skipped_path = %canonical.display(),
+                model_id = %entry.id,
+                skipped_path = %entry.path.display(),
                 "directory discovery skipped model ID already registered explicitly"
             );
             return Ok(());
         }
-        self.models.insert(
-            id.clone(),
-            ModelEntry {
-                id,
-                path: canonical,
-                draft_path: canonical_draft,
-                meta: index.meta,
-            },
-        );
+        self.models.insert(entry.id.clone(), entry);
         Ok(())
     }
 
@@ -201,7 +215,7 @@ fn derive_model_id(path: &Path) -> String {
     stem.to_string()
 }
 
-fn is_secondary_shard(path: &Path) -> bool {
+pub fn is_secondary_shard(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };

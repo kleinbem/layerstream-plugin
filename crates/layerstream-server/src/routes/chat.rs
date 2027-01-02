@@ -115,7 +115,14 @@ pub(crate) fn resolve_disable_thinking(
 /// Appends an empty `<think></think>` prefill block when thinking is disabled so
 /// Qwen3 / DeepSeek-R1 style thinking models emit direct assistant content immediately.
 pub(crate) fn apply_thinking_prefill(mut prompt: String, disable_thinking: bool) -> String {
-    if disable_thinking && !prompt.ends_with("</think>\n") {
+    if !disable_thinking || prompt.ends_with("</think>\n") {
+        return prompt;
+    }
+    if prompt.ends_with("<think>\n") {
+        prompt.push_str("\n</think>\n");
+    } else if prompt.ends_with("<think>") {
+        prompt.push_str("\n\n</think>\n");
+    } else {
         prompt.push_str("<think>\n\n</think>\n");
     }
     prompt
@@ -232,21 +239,35 @@ impl ToolChoicePolicy {
         }
     }
 
-    fn filter_stream_deltas(&self, deltas: Vec<StreamDelta>) -> Vec<StreamDelta> {
-        match self {
-            Self::Auto | Self::Required => deltas,
-            Self::None => deltas
-                .into_iter()
-                .filter(|d| !matches!(d, StreamDelta::ToolCall { .. }))
-                .collect(),
-            Self::Named(expected) => deltas
-                .into_iter()
-                .filter(|d| match d {
-                    StreamDelta::ToolCall { name, .. } => name == expected,
-                    _ => true,
-                })
-                .collect(),
+    fn filter_stream_deltas(
+        &self,
+        deltas: Vec<StreamDelta>,
+        next_tool_call_index: &mut usize,
+    ) -> Vec<StreamDelta> {
+        let mut out = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            match delta {
+                StreamDelta::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    if self.allows_tool_call(&name) {
+                        let index = *next_tool_call_index;
+                        *next_tool_call_index += 1;
+                        out.push(StreamDelta::ToolCall {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                }
+                other => out.push(other),
+            }
         }
+        out
     }
 }
 
@@ -287,12 +308,6 @@ pub(crate) async fn chat_completions(
         Ok(v) => v,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
     };
-    // Acquire queue admission permit SYNCHRONOUSLY before returning 200 OK SSE headers so
-    // queue saturation always returns HTTP 503 Service Unavailable (never 200 OK + [DONE]).
-    let permit = match state.residency.try_acquire_admission() {
-        Ok(p) => p,
-        Err(err) => return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-    };
 
     let mut messages: Vec<ChatMessage> = match req
         .messages
@@ -326,6 +341,12 @@ pub(crate) async fn chat_completions(
     let (expects_json, grammar) = match compiled_rf {
         Some(c) => (c.expects_json, c.grammar),
         None => (false, None),
+    };
+    // Acquire queue admission permit SYNCHRONOUSLY after all 400 validation checks and before
+    // returning 200 OK SSE headers so invalid payloads always get 400 and queue saturation gets 503.
+    let permit = match state.residency.try_acquire_admission() {
+        Ok(p) => p,
+        Err(err) => return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
     let opts = GenerateOptions {
         max_tokens,
@@ -429,6 +450,7 @@ pub(crate) async fn chat_completions(
                 let t0 = std::time::Instant::now();
                 let mut tag_parser = StreamTagParser::new();
                 let mut emitted_tool_call = false;
+                let mut next_tool_call_index = 0usize;
                 let res = pair.target.generate_stream_with_cancel(
                     &prompt,
                     &opts,
@@ -449,8 +471,10 @@ pub(crate) async fn chat_completions(
                                 &mut shutdown_rx,
                             )
                         } else {
-                            let deltas =
-                                tool_choice_policy.filter_stream_deltas(tag_parser.push(piece));
+                            let deltas = tool_choice_policy.filter_stream_deltas(
+                                tag_parser.push(piece),
+                                &mut next_tool_call_index,
+                            );
                             if deltas
                                 .iter()
                                 .any(|d| matches!(d, StreamDelta::ToolCall { .. }))
@@ -482,8 +506,10 @@ pub(crate) async fn chat_completions(
                                 &pair.target,
                             );
                             let flushed_ok = if !expects_json {
-                                let flushed =
-                                    tool_choice_policy.filter_stream_deltas(tag_parser.flush());
+                                let flushed = tool_choice_policy.filter_stream_deltas(
+                                    tag_parser.flush(),
+                                    &mut next_tool_call_index,
+                                );
                                 if flushed
                                     .iter()
                                     .any(|d| matches!(d, StreamDelta::ToolCall { .. }))
@@ -785,24 +811,53 @@ mod tests {
                 .contains("You must call the `get_weather` tool.")
         );
 
-        let filtered = policy.filter_stream_deltas(vec![
-            StreamDelta::Content("hi".to_string()),
-            StreamDelta::ToolCall {
-                index: 0,
-                id: "call_1".to_string(),
-                name: "search_docs".to_string(),
-                arguments: "{}".to_string(),
-            },
-            StreamDelta::ToolCall {
-                index: 1,
-                id: "call_2".to_string(),
-                name: "get_weather".to_string(),
-                arguments: "{}".to_string(),
-            },
-        ]);
+        let mut next_idx = 0usize;
+        let filtered = policy.filter_stream_deltas(
+            vec![
+                StreamDelta::Content("hi".to_string()),
+                StreamDelta::ToolCall {
+                    index: 0,
+                    id: "call_1".to_string(),
+                    name: "search_docs".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                StreamDelta::ToolCall {
+                    index: 1,
+                    id: "call_2".to_string(),
+                    name: "get_weather".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ],
+            &mut next_idx,
+        );
         assert_eq!(filtered.len(), 2);
+        assert_eq!(next_idx, 1);
         assert!(
-            matches!(filtered[1], StreamDelta::ToolCall { ref name, .. } if name == "get_weather")
+            matches!(filtered[1], StreamDelta::ToolCall { index: 0, ref name, .. } if name == "get_weather"),
+            "kept tool call must be re-indexed contiguously from 0: {filtered:?}"
+        );
+    }
+
+    #[test]
+    fn apply_thinking_prefill_does_not_duplicate_open_think_tag() {
+        assert_eq!(
+            apply_thinking_prefill("<|im_start|>assistant\n".to_string(), true),
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
+        );
+        assert_eq!(
+            apply_thinking_prefill("<|im_start|>assistant\n<think>\n".to_string(), true),
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
+        );
+        assert_eq!(
+            apply_thinking_prefill("<|im_start|>assistant\n<think>".to_string(), true),
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
+        );
+        assert_eq!(
+            apply_thinking_prefill(
+                "<|im_start|>assistant\n<think>\n\n</think>\n".to_string(),
+                true
+            ),
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
         );
     }
 }
