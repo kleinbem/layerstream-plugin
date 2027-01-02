@@ -67,7 +67,7 @@ fn parse_gpu_probe_output(stdout: &str) -> Option<(u64, u64)> {
 
 /// Probes GPU memory without pinning a persistent CUDA/Vulkan driver context in the
 /// parent coordinator process when isolated worker mode is active.
-fn probe_gpu_memory_for_state(use_gpu: bool, isolated: bool) -> Option<(u64, u64)> {
+pub(crate) fn probe_gpu_memory_for_state(use_gpu: bool, isolated: bool) -> Option<(u64, u64)> {
     if !use_gpu {
         return None;
     }
@@ -905,25 +905,34 @@ fn register_cached_model(
         if let Some(existing) = registry.list().into_iter().find(|m| {
             std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()) == canon_target
         }) {
-            return Ok(RegisterCachedResponse {
-                model: ModelStatusEntry::from(existing),
-                already_registered: true,
-            });
+            return (
+                Ok(RegisterCachedResponse {
+                    model: ModelStatusEntry::from(existing),
+                    already_registered: true,
+                }),
+                false,
+            );
         }
         if let Some(conflict) = registry.get(&prepared.id) {
-            anyhow::bail!(
-                "model id '{}' is already registered for '{}'; pass an explicit id to register '{}'",
-                prepared.id,
-                conflict.path.display(),
-                relative_path
+            return (
+                Err(anyhow::anyhow!(
+                    "model id '{}' is already registered for '{}'; pass an explicit id to register '{}'",
+                    prepared.id,
+                    conflict.path.display(),
+                    relative_path
+                )),
+                false,
             );
         }
         let status_entry = ModelStatusEntry::from(&prepared);
         registry.register_entry(prepared);
-        Ok(RegisterCachedResponse {
-            model: status_entry,
-            already_registered: false,
-        })
+        (
+            Ok(RegisterCachedResponse {
+                model: status_entry,
+                already_registered: false,
+            }),
+            true,
+        )
     })
 }
 
@@ -1324,9 +1333,12 @@ mod tests {
         write_tiny_gguf(&dir_a.join("split-00001-of-00002.gguf"));
         write_tiny_gguf(&dir_a.join("split-00002-of-00002.gguf"));
 
-        let state = test_backend_handle();
+        let coord = crate::worker::WorkerCoordinator::new(test_backend_handle().config_snapshot())
+            .expect("isolated coordinator");
+        let state = BackendHandle::Isolated(coord.clone());
+        let gen0 = coord.registry_generation();
 
-        // Secondary shard is rejected cleanly.
+        // Secondary shard is rejected cleanly without bumping registry_generation.
         let shard_err =
             register_cached_model(&state, tmp.path(), "org-a/split-00002-of-00002.gguf", None)
                 .expect_err("secondary shard must be rejected");
@@ -1334,26 +1346,31 @@ mod tests {
             shard_err.to_string().contains("secondary GGUF shard"),
             "{shard_err}"
         );
+        assert_eq!(coord.registry_generation(), gen0);
 
-        // First registration succeeds; re-registering the same file is idempotent.
+        // First registration succeeds and increments registry_generation; duplicate is a no-op.
         let first =
             register_cached_model(&state, tmp.path(), "org-a/shared.gguf", None).expect("first");
         assert!(!first.already_registered);
         assert_eq!(first.model.id, "shared");
+        let gen1 = coord.registry_generation();
+        assert_eq!(gen1, gen0 + 1);
 
         let again =
             register_cached_model(&state, tmp.path(), "org-a/shared.gguf", None).expect("again");
         assert!(again.already_registered);
+        assert_eq!(coord.registry_generation(), gen1);
 
-        // Second file with colliding default ID fails explicitly instead of skipping/overwriting.
+        // Second file with colliding default ID fails without bumping registry_generation.
         let collision = register_cached_model(&state, tmp.path(), "org-b/shared.gguf", None)
             .expect_err("implicit ID collision must fail");
         assert!(
             collision.to_string().contains("already registered"),
             "{collision}"
         );
+        assert_eq!(coord.registry_generation(), gen1);
 
-        // Explicit colliding ID also fails instead of silently overwriting.
+        // Explicit colliding ID also fails without bumping registry_generation.
         let explicit_collision = register_cached_model(
             &state,
             tmp.path(),
@@ -1367,8 +1384,9 @@ mod tests {
                 .contains("already registered"),
             "{explicit_collision}"
         );
+        assert_eq!(coord.registry_generation(), gen1);
 
-        // Distinct explicit ID succeeds and preserves the first model atomically.
+        // Distinct explicit ID succeeds, increments generation, and preserves the first model.
         let second = register_cached_model(
             &state,
             tmp.path(),
@@ -1378,5 +1396,6 @@ mod tests {
         .expect("distinct explicit id");
         assert!(!second.already_registered);
         assert_eq!(state.registry_snapshot().len(), 2);
+        assert_eq!(coord.registry_generation(), gen1 + 1);
     }
 }

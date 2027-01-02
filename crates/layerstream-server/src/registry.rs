@@ -176,6 +176,12 @@ impl ModelRegistry {
         self.models.insert(entry.id.clone(), entry);
     }
 
+    pub fn set_draft_path(&mut self, id: &str, draft_path: PathBuf) {
+        if let Some(entry) = self.models.get_mut(id) {
+            entry.draft_path = Some(draft_path);
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&ModelEntry> {
         self.models.get(id)
     }

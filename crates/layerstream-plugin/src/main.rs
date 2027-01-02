@@ -543,6 +543,11 @@ async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
             parsed_profile
         };
 
+    let initial_flags = mesh_adapter::InitialSettingsFlags {
+        low_vram: engine.low_vram,
+        explicit_batch_size: engine.batch_size.is_some(),
+    };
+
     let (managed_plans, config_error) = match managed_models::load_managed_model_plans() {
         Ok(plans) => (plans, None),
         Err(err) => (Vec::new(), Some(format!("{err:#}"))),
@@ -557,6 +562,7 @@ async fn run_plugin_mode(engine: EngineArgs) -> Result<()> {
         use_gpu,
         allow_slow,
         initial_profile,
+        initial_flags,
     };
 
     let (server_cfg, deferred) =

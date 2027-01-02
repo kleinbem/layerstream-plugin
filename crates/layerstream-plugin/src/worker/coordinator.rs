@@ -219,11 +219,20 @@ impl WorkerCoordinator {
         self.registry_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> T) -> T {
+    /// Runs `f` under the registry write lock; `f` returns `(output, changed)` and
+    /// `registry_generation` is incremented only when `changed` is `true`.
+    pub fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> (T, bool)) -> T {
         let mut guard = self.registry.write();
-        let out = f(&mut guard);
-        self.registry_generation.fetch_add(1, Ordering::SeqCst);
+        let (out, changed) = f(&mut guard);
+        if changed {
+            self.registry_generation.fetch_add(1, Ordering::SeqCst);
+        }
         out
+    }
+
+    #[cfg(test)]
+    pub fn registry_generation(&self) -> u64 {
+        self.registry_generation.load(Ordering::SeqCst)
     }
 
     pub fn set_loading_status(&self, status: Option<String>) {

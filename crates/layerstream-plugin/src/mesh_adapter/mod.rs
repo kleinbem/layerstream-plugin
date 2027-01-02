@@ -8,7 +8,7 @@ pub mod cache;
 #[cfg(test)]
 mod contract_fixtures_test;
 pub mod manifest;
-mod ops;
+pub(crate) mod ops;
 mod telemetry;
 
 use std::path::PathBuf;
@@ -46,6 +46,14 @@ use telemetry::{StatusPublisherHandle, spawn_status_publisher};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PLUGIN_NAME: &str = "layerstream";
 
+/// Startup CLI hints retained across `InitializeRequest.settings_json` updates so
+/// omitted settings or unrelated updates (such as `cache_dir`) preserve explicit CLI choices.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InitialSettingsFlags {
+    pub low_vram: bool,
+    pub explicit_batch_size: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedStartupConfig {
     pub plans: Vec<ManagedModelPlan>,
@@ -55,6 +63,7 @@ pub struct ManagedStartupConfig {
     pub use_gpu: bool,
     pub allow_slow: bool,
     pub initial_profile: ProfileOverride,
+    pub initial_flags: InitialSettingsFlags,
 }
 
 impl Default for ManagedStartupConfig {
@@ -67,6 +76,7 @@ impl Default for ManagedStartupConfig {
             use_gpu: false,
             allow_slow: false,
             initial_profile: ProfileOverride::Auto,
+            initial_flags: InitialSettingsFlags::default(),
         }
     }
 }
@@ -158,10 +168,10 @@ impl BackendHandle {
         }
     }
 
-    pub(crate) fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> T) -> T {
+    pub(crate) fn update_registry<T>(&self, f: impl FnOnce(&mut ModelRegistry) -> (T, bool)) -> T {
         match self {
             Self::Isolated(c) => c.update_registry(f),
-            Self::InProcess(s) => s.read().update_registry(f),
+            Self::InProcess(s) => s.read().update_registry(|reg| f(reg).0),
         }
     }
 
@@ -282,6 +292,7 @@ pub(crate) fn apply_settings_json(
     state: &BackendHandle,
     cache_dir: &StdRwLock<PathBuf>,
     profile_override: &StdRwLock<ProfileOverride>,
+    settings_flags: &StdRwLock<InitialSettingsFlags>,
     managed: &mut Option<ManagedStartupConfig>,
     deferred: &mut Option<DeferredPullPlan>,
 ) -> std::result::Result<(), String> {
@@ -436,6 +447,9 @@ pub(crate) fn apply_settings_json(
         None
     };
 
+    let current_flags = *settings_flags.read();
+    let effective_low_vram = low_vram_update.unwrap_or(current_flags.low_vram);
+
     // Apply all validated settings atomically.
     state.update_config(|cfg| {
         if let Some((auto, bytes)) = vram_update {
@@ -450,7 +464,9 @@ pub(crate) fn apply_settings_json(
         }
         if let Some((ref hw, ref saved_tuning)) = resolved_hw_and_tuning {
             if profile_update.is_some() || cache_dir_update.is_some() {
-                cfg.n_batch = hw.recommended_n_batch;
+                if !current_flags.explicit_batch_size {
+                    cfg.n_batch = hw.recommended_n_batch;
+                }
                 cfg.prefer_direct_io = saved_tuning
                     .as_ref()
                     .map(|t| t.best_prefer_direct_io)
@@ -463,9 +479,8 @@ pub(crate) fn apply_settings_json(
                 );
             }
             if profile_update.is_some() || low_vram_update.is_some() {
-                let low_vram = low_vram_update.unwrap_or(false);
-                cfg.cpu_embeddings = low_vram || hw.recommended_cpu_embeddings;
-                cfg.stream_head = low_vram || hw.recommended_stream_head;
+                cfg.cpu_embeddings = effective_low_vram || hw.recommended_cpu_embeddings;
+                cfg.stream_head = effective_low_vram || hw.recommended_stream_head;
             }
         }
         if let Some(allow_slow) = allow_slow_update {
@@ -475,6 +490,9 @@ pub(crate) fn apply_settings_json(
 
     if let Some(prof) = profile_update {
         *profile_override.write() = prof;
+    }
+    if let Some(low_vram) = low_vram_update {
+        settings_flags.write().low_vram = low_vram;
     }
     if let Some(ref dir) = cache_dir_update {
         *cache_dir.write() = dir.clone();
@@ -489,16 +507,22 @@ pub(crate) fn apply_settings_json(
         if let Some(ref mut m) = *managed {
             m.allow_slow = allow_slow;
         }
-        if let Some(ref mut d) = *deferred {
-            d.allow_slow = allow_slow;
+        // Only apply non-default allow_slow=true to the deferred CLI plan so schema default
+        // allow_slow=false does not overwrite an explicit CLI --allow-slow flag.
+        if allow_slow && let Some(ref mut d) = *deferred {
+            d.allow_slow = true;
         }
     }
     if let Some(draft) = draft_update {
         if let Some(ref mut m) = *managed {
             m.default_draft_model = draft.clone();
         }
-        if let Some(ref mut d) = *deferred {
-            d.draft_model = draft;
+        // Treat blank draft_model="" (the schema default) as unset for the deferred CLI plan so
+        // it does not clear an explicit CLI --draft-model flag.
+        if let Some(non_empty_draft) = draft
+            && let Some(ref mut d) = *deferred
+        {
+            d.draft_model = Some(non_empty_draft);
         }
     }
 
@@ -561,6 +585,7 @@ pub fn build_plugin(
         .unwrap_or_else(|| managed_startup.cache_root.clone());
     let cache_dir = Arc::new(StdRwLock::new(initial_cache_dir));
     let profile_override = Arc::new(StdRwLock::new(managed_startup.initial_profile));
+    let settings_flags = Arc::new(StdRwLock::new(managed_startup.initial_flags));
     let caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
     let router = build_operation_router(
         plugin_name,
@@ -583,6 +608,7 @@ pub fn build_plugin(
     let init_caps = caps;
     let init_cache_dir = cache_dir;
     let init_profile = profile_override;
+    let init_flags = settings_flags;
     let init_managed_slot = managed_slot.clone();
     let init_deferred_slot = deferred_slot.clone();
 
@@ -625,6 +651,7 @@ pub fn build_plugin(
             let init_state = init_state.clone();
             let init_cache_dir = init_cache_dir.clone();
             let init_profile = init_profile.clone();
+            let init_flags = init_flags.clone();
             let init_managed_slot = init_managed_slot.clone();
             let init_deferred_slot = init_deferred_slot.clone();
             Box::pin(async move {
@@ -661,6 +688,7 @@ pub fn build_plugin(
                         &init_state,
                         &init_cache_dir,
                         &init_profile,
+                        &init_flags,
                         &mut managed_guard,
                         &mut deferred_guard,
                     )
@@ -807,6 +835,7 @@ pub fn build_attached_plugin(
     state: BackendHandle,
     cache_root: PathBuf,
     initial_profile: ProfileOverride,
+    initial_flags: InitialSettingsFlags,
     status_pub_handle: StatusPublisherHandle,
 ) -> SimplePlugin {
     let plugin_name = std::env::var("MESH_LLM_PLUGIN_NAME")
@@ -837,6 +866,7 @@ pub fn build_attached_plugin(
     let negotiated_caps = Arc::new(Mutex::new(NegotiatedCaps::default()));
     let cache_dir = Arc::new(StdRwLock::new(cache_root));
     let profile_override = Arc::new(StdRwLock::new(initial_profile));
+    let settings_flags = Arc::new(StdRwLock::new(initial_flags));
     let op_router = build_operation_router(
         plugin_name,
         attach_url.clone(),
@@ -850,6 +880,7 @@ pub fn build_attached_plugin(
     let init_state = state.clone();
     let init_cache_dir = cache_dir;
     let init_profile = profile_override;
+    let init_flags = settings_flags;
     let health_url = attach_url.clone();
     let startup_url = attach_url;
     let startup_state = state;
@@ -865,6 +896,7 @@ pub fn build_attached_plugin(
             let init_state = init_state.clone();
             let init_cache_dir = init_cache_dir.clone();
             let init_profile = init_profile.clone();
+            let init_flags = init_flags.clone();
             Box::pin(async move {
                 if request.host_protocol_version != PROTOCOL_VERSION {
                     return Err(PluginError::startup_disabled(format!(
@@ -879,6 +911,7 @@ pub fn build_attached_plugin(
                     &init_state,
                     &init_cache_dir,
                     &init_profile,
+                    &init_flags,
                     &mut no_managed,
                     &mut no_deferred,
                 )
@@ -918,6 +951,7 @@ struct LayerstreamPlugin {
     state: BackendHandle,
     cache_root: PathBuf,
     initial_profile: ProfileOverride,
+    initial_flags: InitialSettingsFlags,
     status_pub_handle: StatusPublisherHandle,
 }
 
@@ -962,6 +996,7 @@ impl Plugin for LayerstreamPlugin {
                     self.state.clone(),
                     self.cache_root.clone(),
                     self.initial_profile,
+                    self.initial_flags,
                     self.status_pub_handle.clone(),
                 );
                 *self.inner.write() = attached;
@@ -1011,6 +1046,7 @@ pub async fn run_mesh_plugin(
     let status_pub_handle = StatusPublisherHandle::default();
     let cache_root = managed_startup.cache_root.clone();
     let initial_profile = managed_startup.initial_profile;
+    let initial_flags = managed_startup.initial_flags;
 
     let initial_plugin = if let Some(ref ext_url) = attach_url {
         build_attached_plugin(
@@ -1018,6 +1054,7 @@ pub async fn run_mesh_plugin(
             state.clone(),
             cache_root.clone(),
             initial_profile,
+            initial_flags,
             status_pub_handle.clone(),
         )
     } else {
@@ -1049,6 +1086,7 @@ pub async fn run_mesh_plugin(
         state: state.clone(),
         cache_root,
         initial_profile,
+        initial_flags,
         status_pub_handle: status_pub_handle.clone(),
     };
 

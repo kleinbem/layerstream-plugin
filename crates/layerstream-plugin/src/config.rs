@@ -86,6 +86,42 @@ pub struct EngineArgs {
     pub max_draft_tokens: usize,
 }
 
+/// Returns true when a `--draft-model` / `[plugin.settings].draft_model` value requests
+/// automatic family-matched draft model discovery (`"auto"`, case-insensitive).
+pub fn is_auto_draft_spec(spec: &str) -> bool {
+    spec.trim().eq_ignore_ascii_case("auto")
+}
+
+/// Resolves `draft_model="auto"` for a single target GGUF using isolated GPU probing
+/// (never pinning a CUDA/Vulkan driver context in the parent coordinator process).
+pub fn resolve_auto_draft_for_target(
+    target_path: &std::path::Path,
+    cache_root: &std::path::Path,
+    use_gpu: bool,
+    cached_free_vram: &mut Option<Option<u64>>,
+) -> Result<Option<PathBuf>> {
+    let target = hf::ResolvedModel {
+        local_path: target_path.to_path_buf(),
+        source_uri: None,
+        resolved_repo: None,
+        selected_quant: None,
+    };
+    let resolved = hf::resolve_auto_draft_model_with_probe(
+        &target,
+        Some(cache_root.to_path_buf()),
+        None,
+        use_gpu,
+        None,
+        || {
+            *cached_free_vram.get_or_insert_with(|| {
+                crate::mesh_adapter::ops::probe_gpu_memory_for_state(true, true)
+                    .map(|(free, _)| free)
+            })
+        },
+    )?;
+    Ok(resolved.map(|m| m.local_path))
+}
+
 #[derive(Debug, Clone)]
 pub struct DeferredPullPlan {
     pub models: Vec<String>,
@@ -135,7 +171,9 @@ impl DeferredPullPlan {
         for spec in &self.models {
             resolved_models.push(hf::resolve_model_spec(spec, &self.cache_root)?);
         }
-        let resolved_draft = if self.has_sources() {
+        let auto_draft =
+            self.has_sources() && self.draft_model.as_deref().is_some_and(is_auto_draft_spec);
+        let resolved_draft = if self.has_sources() && !auto_draft {
             match self.draft_model.as_deref() {
                 Some(spec) => Some(hf::resolve_path_or_hf(spec, &self.cache_root)?),
                 None => None,
@@ -143,11 +181,29 @@ impl DeferredPullPlan {
         } else {
             None
         };
-        let registry = ModelRegistry::from_sources(
+        let mut registry = ModelRegistry::from_sources(
             &resolved_models,
             self.models_dir.as_deref(),
             resolved_draft,
         )?;
+        if auto_draft {
+            let targets: Vec<(String, PathBuf)> = registry
+                .list()
+                .into_iter()
+                .map(|m| (m.id.clone(), m.path.clone()))
+                .collect();
+            let mut cached_free_vram = None;
+            for (id, path) in targets {
+                if let Some(draft_path) = resolve_auto_draft_for_target(
+                    &path,
+                    &self.cache_root,
+                    self.use_gpu,
+                    &mut cached_free_vram,
+                )? {
+                    registry.set_draft_path(&id, draft_path);
+                }
+            }
+        }
         run_preflight_checks(&registry, self.use_gpu, self.allow_slow, false)?;
         Ok(registry)
     }
@@ -164,6 +220,7 @@ impl DeferredPullPlan {
         }
         let resolved_draft = if self.has_sources() {
             match self.draft_model.as_deref() {
+                Some(spec) if is_auto_draft_spec(spec) => None,
                 Some(spec) => match hf::resolve_path_or_hf_cached_only(spec, &self.cache_root) {
                     Some(path) => Some(path),
                     None => return Ok(None),
@@ -212,6 +269,7 @@ impl EngineArgs {
             return true;
         }
         if let Some(draft) = self.draft_model.as_deref()
+            && !is_auto_draft_spec(draft)
             && !hf::is_path_or_hf_cached(draft, &cache_root)
         {
             return true;

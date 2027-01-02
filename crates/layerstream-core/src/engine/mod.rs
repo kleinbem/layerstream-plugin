@@ -847,8 +847,12 @@ fn is_host_memory_alloc_error(raw: &str) -> bool {
     raw.contains("CPU ") || raw.contains("host ") || raw.contains("staging ")
 }
 
+fn is_context_init_error(raw: &str) -> bool {
+    raw.starts_with("llama_init_from_model failed")
+}
+
 fn is_engine_oom_error(raw: &str) -> bool {
-    raw.starts_with("failed to allocate ") || raw.starts_with("llama_init_from_model failed")
+    raw.starts_with("failed to allocate ")
 }
 
 fn needs_gpu_oom_probe(raw: &str, use_gpu: bool) -> bool {
@@ -856,6 +860,19 @@ fn needs_gpu_oom_probe(raw: &str, use_gpu: bool) -> bool {
 }
 
 fn enrich_engine_create_error(raw: String, use_gpu: bool, gpu_mem: Option<(u64, u64)>) -> String {
+    if is_context_init_error(&raw) {
+        if use_gpu {
+            return format!(
+                "{raw}: context/KV-cache initialization failed (insufficient free GPU/unified memory \
+                 or unsupported KV-cache configuration); try reducing --ctx-size, setting --kv-cache-type f16, \
+                 or freeing GPU memory"
+            );
+        }
+        return format!(
+            "{raw}: context/KV-cache initialization failed (insufficient host memory or unsupported \
+             KV-cache configuration); try reducing --ctx-size or setting --kv-cache-type f16"
+        );
+    }
     if !is_engine_oom_error(&raw) {
         return raw;
     }
@@ -966,14 +983,22 @@ mod mtp_guard_tests {
         ));
         assert!(!needs_gpu_oom_probe("invalid gguf header", true));
 
-        // KV-cache / context OOM in llama_init_from_model receives GPU memory guidance.
-        let kv_oom = enrich_engine_create_error(
-            "llama_init_from_model failed (out of memory)".to_string(),
-            true,
-            Some((256 * MIB, 8192 * MIB)),
+        // Generic llama_init_from_model failure can be KV-cache OOM or an unsupported quantized
+        // KV-cache configuration, so it avoids an unnecessary GPU probe and suggests both fixes.
+        let kv_init =
+            enrich_engine_create_error("llama_init_from_model failed".to_string(), true, None);
+        assert!(kv_init.contains("--kv-cache-type f16"), "{kv_init}");
+        assert!(kv_init.contains("--ctx-size"), "{kv_init}");
+        assert!(kv_init.contains("GPU/unified memory"), "{kv_init}");
+        assert!(!needs_gpu_oom_probe("llama_init_from_model failed", true));
+
+        let kv_init_cpu = enrich_engine_create_error(
+            "llama_init_from_model failed (reference)".to_string(),
+            false,
+            None,
         );
-        assert!(kv_oom.contains("~256 MiB free of 8192 MiB"), "{kv_oom}");
-        assert!(needs_gpu_oom_probe("llama_init_from_model failed", true));
+        assert!(kv_init_cpu.contains("host memory"), "{kv_init_cpu}");
+        assert!(kv_init_cpu.contains("--kv-cache-type f16"), "{kv_init_cpu}");
 
         let other = enrich_engine_create_error("invalid gguf header".to_string(), true, None);
         assert_eq!(other, "invalid gguf header");
