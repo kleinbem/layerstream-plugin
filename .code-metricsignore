@@ -1,0 +1,11 @@
+# Generated lockfiles, recorded benchmark JSONs, CI workflows, and vendored assets
+Cargo.lock
+bindings/python/Cargo.lock
+bindings/node/Cargo.lock
+flake.lock
+web-ui/package-lock.json
+bundle/**
+benchmarks/results/**
+.github/**
+licenses/**
+patches/**

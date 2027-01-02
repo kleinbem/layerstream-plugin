@@ -1,0 +1,23 @@
+{
+  "name": "layerstream-web-ui",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite build --watch",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json && node scripts/check-ui-tokens.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/svelte": "^5.4.2",
+    "jsdom": "^31.3.0",
+    "svelte": "^5.46.4",
+    "svelte-check": "^4.1.6",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

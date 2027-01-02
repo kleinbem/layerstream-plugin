@@ -1,0 +1,4 @@
+{
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell (96 GB, sm_120) on a Google Colab G4 VM (48 vCPU, 176 GB RAM, driver 580.82.07)",
+  "hardware_id": "colab-g4-rtx-pro-6000-96gb-cuda"
+}
